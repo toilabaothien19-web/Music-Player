@@ -127,7 +127,7 @@ impl UsbExclusiveSink {
         if self.detached || self.fd < 0 {
             return Err("USB device detached".to_string());
         }
-        let rc = unsafe { libc::ioctl(self.fd, req as libc::c_int, arg) };
+        let rc = unsafe { libc::ioctl(self.fd, req as _, arg) };
         if rc < 0 {
             let err = std::io::Error::last_os_error();
             Err(format!("usbdevfs ioctl 0x{req:X} failed: {err}"))
@@ -345,7 +345,7 @@ impl UsbExclusiveSink {
                 unsafe {
                     libc::ioctl(
                         self.fd,
-                        USBDEVFS_DISCARDURB as libc::c_int,
+                        USBDEVFS_DISCARDURB as _,
                         slot.header_and_descs.as_mut_ptr() as *mut c_void,
                     );
                 }

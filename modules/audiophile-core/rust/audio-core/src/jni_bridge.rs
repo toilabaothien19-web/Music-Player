@@ -57,7 +57,8 @@ mod android {
 
     pub fn emit_playback_state(playing: bool, pos_ms: u64, dur_ms: u64, ended: bool) {
         with_bridge((), |env, cls| {
-            let cls_obj: &JClass = cls.as_obj().into();
+            let local = env.new_local_ref(cls.as_obj())?;
+            let cls_obj = JClass::from(local);
             env.call_static_method(
                 cls_obj,
                 "onNativePlaybackState",
@@ -75,7 +76,8 @@ mod android {
 
     pub fn emit_track_transition(next_uri: &str) {
         with_bridge((), |env, cls| {
-            let cls_obj: &JClass = cls.as_obj().into();
+            let local = env.new_local_ref(cls.as_obj())?;
+            let cls_obj = JClass::from(local);
             let j_uri = env.new_string(next_uri)?;
             env.call_static_method(
                 cls_obj,
@@ -94,7 +96,8 @@ mod android {
         bit_perfect: bool,
     ) -> i32 {
         with_bridge(-1, |env, cls| {
-            let cls_obj: &JClass = cls.as_obj().into();
+            let local = env.new_local_ref(cls.as_obj())?;
+            let cls_obj = JClass::from(local);
             let res = env.call_static_method(
                 cls_obj,
                 "directOpen",
@@ -112,7 +115,8 @@ mod android {
 
     pub fn direct_audio_track_write(samples: &[i32]) -> i32 {
         with_bridge(-1, |env, cls| {
-            let cls_obj: &JClass = cls.as_obj().into();
+            let local = env.new_local_ref(cls.as_obj())?;
+            let cls_obj = JClass::from(local);
             let arr = env.new_int_array(samples.len() as i32)?;
             env.set_int_array_region(&arr, 0, samples)?;
             let res = env.call_static_method(
@@ -127,7 +131,8 @@ mod android {
 
     pub fn direct_audio_track_pause() {
         with_bridge((), |env, cls| {
-            let cls_obj: &JClass = cls.as_obj().into();
+            let local = env.new_local_ref(cls.as_obj())?;
+            let cls_obj = JClass::from(local);
             env.call_static_method(cls_obj, "directPause", "()V", &[])?;
             Ok(())
         });
@@ -135,7 +140,8 @@ mod android {
 
     pub fn direct_audio_track_close() {
         with_bridge((), |env, cls| {
-            let cls_obj: &JClass = cls.as_obj().into();
+            let local = env.new_local_ref(cls.as_obj())?;
+            let cls_obj = JClass::from(local);
             env.call_static_method(cls_obj, "directClose", "()V", &[])?;
             Ok(())
         });
@@ -143,7 +149,8 @@ mod android {
 
     pub fn compat_audio_track_open(sample_rate: i32, channels: i32, bit_depth: i32) -> i32 {
         with_bridge(-1, |env, cls| {
-            let cls_obj: &JClass = cls.as_obj().into();
+            let local = env.new_local_ref(cls.as_obj())?;
+            let cls_obj = JClass::from(local);
             let res = env.call_static_method(
                 cls_obj,
                 "compatOpen",
@@ -160,7 +167,8 @@ mod android {
 
     pub fn compat_audio_track_write(samples: &[i32]) -> i32 {
         with_bridge(-1, |env, cls| {
-            let cls_obj: &JClass = cls.as_obj().into();
+            let local = env.new_local_ref(cls.as_obj())?;
+            let cls_obj = JClass::from(local);
             let arr = env.new_int_array(samples.len() as i32)?;
             env.set_int_array_region(&arr, 0, samples)?;
             let res = env.call_static_method(
@@ -175,7 +183,8 @@ mod android {
 
     pub fn compat_audio_track_pause() {
         with_bridge((), |env, cls| {
-            let cls_obj: &JClass = cls.as_obj().into();
+            let local = env.new_local_ref(cls.as_obj())?;
+            let cls_obj = JClass::from(local);
             env.call_static_method(cls_obj, "compatPause", "()V", &[])?;
             Ok(())
         });
@@ -183,7 +192,8 @@ mod android {
 
     pub fn compat_audio_track_close() {
         with_bridge((), |env, cls| {
-            let cls_obj: &JClass = cls.as_obj().into();
+            let local = env.new_local_ref(cls.as_obj())?;
+            let cls_obj = JClass::from(local);
             env.call_static_method(cls_obj, "compatClose", "()V", &[])?;
             Ok(())
         });

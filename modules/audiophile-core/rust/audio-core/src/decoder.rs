@@ -7,7 +7,7 @@
 
 use std::collections::HashMap;
 use std::fs::File;
-use std::io::{BufReader, Read, Seek, SeekFrom};
+use std::io::{Read, Seek, SeekFrom};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread;
@@ -219,7 +219,7 @@ impl OpenTrack {
         } else {
             let file =
                 File::open(path_or_url).map_err(|e| format!("Failed to open file {path_or_url}: {e}"))?;
-            Box::new(BufReader::with_capacity(64 * 1024, file))
+            Box::new(file)
         };
 
         let ext = extension_hint(path_or_url);
