@@ -37,7 +37,7 @@ import { formatTotalDuration } from '@/lib/format';
 import { isEditable } from '@/lib/playlistEdits';
 import { useSharePicker } from '@/store/sharePicker';
 import { useAuthStore } from '@/store/auth';
-import { useAutoDownloads } from '@/store/autoDownloads';
+import { OFFLINE_QUOTA_PRESETS_MB, useAutoDownloads } from '@/store/autoDownloads';
 import { fromFiles, groupDownloadState, useDownloads } from '@/store/downloads';
 import { usePins } from '@/store/pins';
 import { useFolderSheet, usePlaylistFolders } from '@/store/playlistFolders';
@@ -612,6 +612,29 @@ export default function PlaylistScreen() {
                 </Text>
               </Pressable>
             ) : null}
+            {canDownload && !offline && autoDownload ? (
+              <View style={styles.quotaRow}>
+                {OFFLINE_QUOTA_PRESETS_MB.map((mb) => {
+                  const currentQuota = useAutoDownloads.getState().quotas[id] ?? 0;
+                  const active = currentQuota === mb;
+                  return (
+                    <Pressable
+                      key={mb}
+                      style={[styles.quotaChip, active && styles.quotaChipActive]}
+                      onPress={() => {
+                        useAutoDownloads.getState().setQuota(id, mb);
+                        void useAutoDownloads.getState().reconcileKnown(data.playlist, data.songs, false);
+                        toast(mb > 0 ? t('Storage limit: {mb} MB', { mb }) : t('Storage limit: Unlimited'));
+                      }}
+                    >
+                      <Text style={[styles.quotaText, active && styles.quotaTextActive]}>
+                        {mb <= 0 ? t('Unlimited') : mb >= 1024 ? `${mb / 1024} GB` : `${mb} MB`}
+                      </Text>
+                    </Pressable>
+                  );
+                })}
+              </View>
+            ) : null}
             {!offline ? (
               <Pressable
                 style={({ pressed }) => [styles.action, pressed && { opacity: 0.6 }]}
@@ -776,6 +799,22 @@ const styles = themed((colors) => ({
     paddingVertical: spacing.md,
   },
   actionText: { color: colors.text, fontSize: fontSize.md },
+  quotaRow: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    gap: spacing.xs + 2,
+    paddingHorizontal: spacing.lg,
+    paddingBottom: spacing.sm,
+  },
+  quotaChip: {
+    paddingVertical: 5,
+    paddingHorizontal: 10,
+    borderRadius: radius.pill,
+    backgroundColor: colors.cardHighlight,
+  },
+  quotaChipActive: { backgroundColor: colors.accent },
+  quotaText: { color: colors.textSecondary, fontSize: fontSize.xs, fontWeight: '600' },
+  quotaTextActive: { color: colors.onAccent },
   actionDivider: {
     height: StyleSheet.hairlineWidth,
     backgroundColor: colors.border,

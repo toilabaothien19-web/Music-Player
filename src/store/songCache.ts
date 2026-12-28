@@ -19,6 +19,8 @@ import { create } from 'zustand';
 import type { Song, SubsonicAuth } from '@/api/backend';
 import { header, isErrorBody } from '@/lib/errorBody';
 import { hashKey } from '@/lib/localLibrary';
+import { lookupBySong, storageSongKey } from '@/lib/mediaKey';
+import { serverProfileKey } from '@/lib/profileIdentity';
 import { bump, netTally } from '@/lib/perfLog';
 import { primaryUrl } from '@/lib/serverUrls';
 import * as Db from '@/lib/songCacheDb';
@@ -92,12 +94,19 @@ let running = false;
 /** Bumped by `clear`, so a fetch that outlived it doesn't write into the void. */
 let generation = 0;
 
+function cacheKeyFor(song: { id: string; _serverKey?: string }): string {
+  const auth = useAuthStore.getState().auth;
+  const primaryKey = auth ? serverProfileKey(auth) : undefined;
+  return storageSongKey(song.id, song._serverKey, primaryKey);
+}
+
 function cacheable(song: Song): boolean {
+  const key = cacheKeyFor(song);
   return (
     !song.url &&
     !song.localUri &&
-    !useDownloads.getState().files[song.id] &&
-    !useSongCache.getState().entries[song.id]
+    !useDownloads.getState().files[key] &&
+    !useSongCache.getState().entries[key]
   );
 }
 
@@ -114,16 +123,18 @@ function plain(song: Song): Song {
 }
 
 async function fetchOne(song: Song, target: Target): Promise<void> {
-  const { auth, offline } = useAuthStore.getState();
+  const { auth, offline, resolveAuthFor } = useAuthStore.getState();
   if (!auth || offline || !useSettings.getState().songCache || !cacheable(song)) return;
   // Silently, unlike a download: nobody asked for this one.
   if (useSettings.getState().downloadWifiOnly && useNetworkType.getState().cellular) return;
   if (freeBytes() < MIN_FREE_BYTES) return;
-  const dir = songCacheDir(auth);
+  const targetAuth = song._serverKey ? (resolveAuthFor(song._serverKey) ?? auth) : auth;
+  const dir = songCacheDir(targetAuth);
+  const entryKey = cacheKeyFor(song);
   const gen = generation;
-  const { url, ext, bitRate } = fileUrlFor(auth, song, target.bitRate, target.format);
+  const { url, ext, bitRate } = fileUrlFor(targetAuth, song, target.bitRate, target.format);
   await FileSystem.makeDirectoryAsync(`${dir}files/`, { intermediates: true }).catch(() => {});
-  const file = `${dir}files/${hashKey(song.id)}.${ext}`;
+  const file = `${dir}files/${hashKey(entryKey)}.${ext}`;
   try {
     const res = await FileSystem.downloadAsync(url, file);
     netTally('stream.view (cache)', Number(header(res.headers, 'content-length')) || 0);
@@ -135,12 +146,12 @@ async function fetchOne(song: Song, target: Target): Promise<void> {
     if (bytes <= 0 || bytes < expected) throw new Error('short');
     // The profile can have changed while it came down, and a download of it
     // can have finished in the meantime.
-    if (activeDir() !== dir || gen !== generation || useDownloads.getState().files[song.id]) {
+    if (gen !== generation || useDownloads.getState().files[entryKey]) {
       throw new Error('stale');
     }
     const now = Date.now();
     await Db.insert(dir, {
-      id: song.id,
+      id: entryKey,
       uri: file,
       bytes,
       bitRate,
@@ -149,7 +160,7 @@ async function fetchOne(song: Song, target: Target): Promise<void> {
       song: plain(song),
     });
     useSongCache.setState((st) => ({
-      entries: { ...st.entries, [song.id]: { uri: file, bytes, bitRate, playedAt: now } },
+      entries: { ...st.entries, [entryKey]: { uri: file, bytes, bitRate, playedAt: now } },
     }));
     bump('cache · stored a song');
     await useSongCache.getState().trim();
@@ -290,6 +301,13 @@ export async function clearSongCacheFor(auth: SubsonicAuth): Promise<void> {
 /** The file of a cached song, if there is one. */
 export function cachedUri(id: string): string | undefined {
   return useSongCache.getState().entries[id]?.uri;
+}
+
+/** Collision-free cached file lookup for multi-server songs. */
+export function cachedUriFor(song: { id: string; _serverKey?: string }): string | undefined {
+  const auth = useAuthStore.getState().auth;
+  const primaryKey = auth ? serverProfileKey(auth) : undefined;
+  return lookupBySong(useSongCache.getState().entries, song, primaryKey)?.uri;
 }
 
 // A song that gets downloaded no longer needs its cached copy.

@@ -350,6 +350,8 @@ export interface Artist {
   userRating?: number;
   /** See `Song._serverKey`. Only set while several servers are active. */
   _serverKey?: string;
+  /** Backing `(serverKey, artistId)` entries when merged across multiple servers. */
+  _mergedSources?: { id: string; serverKey: string }[];
 }
 
 export interface Playlist {

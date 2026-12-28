@@ -71,6 +71,7 @@ import { usePlayHistory } from '@/store/playHistory';
 import { useRecentSearches } from '@/store/recentSearches';
 import { useSavedQueues } from '@/store/savedQueues';
 import { APP_FONT_FAMILY, useSettings } from '@/store/settings';
+import { useSmartPlaylists } from '@/store/smartPlaylists';
 import { useSongCache } from '@/store/songCache';
 import { useSortPrefs } from '@/store/sortPrefs';
 import { colors, themeMode, useTheme } from '@/theme';
@@ -299,6 +300,7 @@ export default function RootLayout() {
       void usePins.getState().hydrate();
       void usePlaylistFolders.getState().hydrate();
       void useAutoDownloads.getState().hydrate();
+      void useSmartPlaylists.getState().hydrate();
       // The queues that were listened to: Home draws its shelf from these, so
       // they are read with the rest of what belongs to the profile.
       void useSavedQueues.getState().hydrate();
