@@ -1516,7 +1516,10 @@ export default function LibraryScreen() {
           up with the centred column; with a grid, the grid fills the width and
           so does this (#131). */}
       <View style={[styles.header, { paddingHorizontal: headerPad }]}>
-        <Text style={styles.heading}>{t('Your library')}</Text>
+        <View style={styles.headerLeft}>
+          <DrawerAvatarButton size={34} />
+          <Text style={styles.heading}>{t('Your library')}</Text>
+        </View>
         <View style={styles.headerActions}>
           <OfflineIndicator />
           <DownloadsIndicator />
