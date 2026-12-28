@@ -1,0 +1,147 @@
+name: Checks
+
+# Types, lint, unit tests, Rust audiophile core (cargo test + 16 KB aligned
+# arm64-v8a build), and standalone Android Release APK (signed with debug
+# keystore when no release secrets are set, embedding assets/index.android.bundle).
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: checks-${{ github.head_ref || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: pnpm/action-setup@v6
+        with:
+          version: 11
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - name: Types
+        run: pnpm typecheck
+      - name: Lint
+        if: always()
+        run: pnpm lint
+      - name: i18n check
+        if: always()
+        run: pnpm i18n:check
+      - name: Tests
+        if: always()
+        run: pnpm test
+
+  rust-core:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+      - name: Cache Cargo
+        uses: actions/cache@v5
+        with:
+          path: |
+            ~/.cargo/bin/
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            modules/audiophile-core/rust/audio-core/target/
+          key: cargo-${{ runner.os }}-${{ hashFiles('modules/audiophile-core/rust/audio-core/Cargo.toml') }}
+      - name: Run Rust unit tests
+        working-directory: modules/audiophile-core/rust/audio-core
+        run: cargo test --locked || cargo test
+      - name: Install cargo-ndk
+        run: command -v cargo-ndk >/dev/null || cargo install --locked cargo-ndk
+      - name: Setup Android NDK r27
+        run: |
+          NDK_VERSION="27.2.12479018"
+          if [ ! -d "$ANDROID_HOME/ndk/$NDK_VERSION" ]; then
+            yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;$NDK_VERSION"
+          fi
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/$NDK_VERSION" >> "$GITHUB_ENV"
+      - name: Build arm64-v8a libaudio_core.so (16 KB aligned)
+        run: bash modules/audiophile-core/scripts/build-rust.sh
+      - name: Verify libaudio_core.so has real usbdevfs support
+        run: |
+          SO="modules/audiophile-core/android/src/main/jniLibs/arm64-v8a/libaudio_core.so"
+          test -f "$SO"
+          if strings "$SO" | grep -Fq "usbdevfs is only available on Linux/Android"; then
+            echo "ERROR: libaudio_core.so compiled against usbdevfs stub!"
+            exit 1
+          fi
+          echo "Verified: libaudio_core.so compiled with native Android usbdevfs ioctl support."
+      - name: Upload libaudio_core.so
+        uses: actions/upload-artifact@v7
+        with:
+          name: libaudio-core-arm64-v8a
+          path: modules/audiophile-core/android/src/main/jniLibs/arm64-v8a/libaudio_core.so
+          retention-days: 7
+
+  android-debug-apk:
+    needs: [rust-core]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Download libaudio_core.so
+        uses: actions/download-artifact@v8
+        with:
+          name: libaudio-core-arm64-v8a
+          path: modules/audiophile-core/android/src/main/jniLibs/arm64-v8a
+      - uses: pnpm/action-setup@v6
+        with:
+          version: 11
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: pnpm
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: 17
+      - run: pnpm install --frozen-lockfile
+      - name: Prebuild (Android)
+        run: pnpm expo prebuild --clean -p android
+      - name: Build standalone Android Release APK (arm64-v8a, debug keystore fallback)
+        env:
+          EXPO_PUBLIC_COMMIT: ${{ github.sha }}
+        run: |
+          set -o pipefail
+          chmod +x android/gradlew
+          # RESONUS_KEYSTORE_FILE is unset here, so plugins/withReleaseSigning.js
+          # automatically signs the release APK with signingConfigs.debug.
+          if ! (cd android && ./gradlew assembleRelease --no-daemon -PreactNativeArchitectures=arm64-v8a) 2>&1 | tee /tmp/gradle.log; then
+            ERR_TAIL=$(grep -E "FAILURE:|What went wrong:|> |ERROR:|e: |Unresolved|Missing classes|duplicate|Duplicate|Exception" /tmp/gradle.log | tail -n 35 | tr '\n' ' ')
+            echo "::error title=Gradle assembleRelease failed::${ERR_TAIL:0:1200}"
+            {
+              echo "### Gradle failure excerpt"
+              echo '```'
+              tail -n 80 /tmp/gradle.log
+              echo '```'
+            } >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+      - name: Verify JS bundle and libaudio_core.so inside APK
+        run: |
+          APK="android/app/build/outputs/apk/release/app-release.apk"
+          test -f "$APK"
+          unzip -l "$APK" | grep "assets/index.android.bundle"
+          unzip -l "$APK" | grep "lib/arm64-v8a/libaudio_core.so"
+          cp "$APK" "music-player-arm64-v8a-${GITHUB_SHA::7}.apk"
+      - name: Upload standalone Release APK
+        uses: actions/upload-artifact@v7
+        with:
+          name: music-player-release-arm64-v8a
+          path: music-player-arm64-v8a-*.apk
+          retention-days: 7

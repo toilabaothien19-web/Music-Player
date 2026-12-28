@@ -1,0 +1,326 @@
+package expo.modules.audiophilecore
+
+import android.app.PendingIntent
+import android.content.BroadcastReceiver
+import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
+import android.hardware.usb.UsbConstants
+import android.hardware.usb.UsbDevice
+import android.hardware.usb.UsbDeviceConnection
+import android.hardware.usb.UsbInterface
+import android.hardware.usb.UsbManager
+import android.os.Build
+import org.json.JSONObject
+
+/**
+ * Manages USB Audio Class (`USB_CLASS_AUDIO`) DAC discovery, permission requests,
+ * exclusive interface claiming (`force = true` detaching kernel `snd-usb-audio`),
+ * safe per-DAC volume initialization, and instant attach/detach handling.
+ */
+class UsbDacManager(
+  private val context: Context,
+  private val volumeStore: DacVolumeStore,
+  private val onDacEvent: (attached: Boolean, connected: Boolean, dacInfo: Map<String, Any?>?, reason: String?) -> Unit,
+) {
+  private val usbManager: UsbManager? =
+    try {
+      context.getSystemService(Context.USB_SERVICE) as? UsbManager
+    } catch (_: Throwable) {
+      null
+    }
+  private val permissionAction = "${context.packageName}.USB_AUDIOPHILE_PERMISSION"
+
+  private var activeDevice: UsbDevice? = null
+  private var activeConnection: UsbDeviceConnection? = null
+  private var activeHasVolCtrl: Boolean = false
+  private val claimedInterfaces = mutableListOf<UsbInterface>()
+  private var pendingPermissionCallback: ((Boolean, UsbDevice?) -> Unit)? = null
+  private var receiverRegistered = false
+
+  private val usbReceiver = object : BroadcastReceiver() {
+    override fun onReceive(ctx: Context?, intent: Intent?) {
+      try {
+        val action = intent?.action ?: return
+        val device: UsbDevice? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+          intent.getParcelableExtra(UsbManager.EXTRA_DEVICE, UsbDevice::class.java)
+        } else {
+          @Suppress("DEPRECATION")
+          intent.getParcelableExtra(UsbManager.EXTRA_DEVICE)
+        }
+
+        when (action) {
+          permissionAction -> {
+            val granted = intent.getBooleanExtra(UsbManager.EXTRA_PERMISSION_GRANTED, false)
+            val cb = pendingPermissionCallback
+            pendingPermissionCallback = null
+            cb?.invoke(granted, device)
+          }
+          UsbManager.ACTION_USB_DEVICE_ATTACHED -> {
+            if (device != null && isUsbAudioDevice(device)) {
+              onDacEvent(true, false, deviceToMap(device, false), "attached")
+            }
+          }
+          UsbManager.ACTION_USB_DEVICE_DETACHED -> {
+            if (device != null && activeDevice?.deviceId == device.deviceId) {
+              // Immediately pause and discard URBs to avoid hanging kernel usbdevfs calls
+              if (NativeAudioCore.isLoaded) {
+                try {
+                  NativeAudioCore.nativePause()
+                  NativeAudioCore.nativeDetachUsbDac()
+                } catch (_: Throwable) {
+                  // ignore
+                }
+              }
+              AudiophilePlaybackService.stop(context)
+              releaseConnection()
+              onDacEvent(false, false, deviceToMap(device, false), "detached")
+            } else if (device != null && isUsbAudioDevice(device)) {
+              onDacEvent(false, false, deviceToMap(device, false), "detached")
+            }
+          }
+        }
+      } catch (_: Throwable) {
+        // Never crash the app from a USB broadcast callback.
+      }
+    }
+  }
+
+  fun register() {
+    if (receiverRegistered || usbManager == null) return
+    try {
+      val filter = IntentFilter().apply {
+        addAction(permissionAction)
+        addAction(UsbManager.ACTION_USB_DEVICE_ATTACHED)
+        addAction(UsbManager.ACTION_USB_DEVICE_DETACHED)
+      }
+      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+        // System USB broadcasts require RECEIVER_EXPORTED on Android 13+.
+        context.registerReceiver(usbReceiver, filter, Context.RECEIVER_EXPORTED)
+      } else {
+        context.registerReceiver(usbReceiver, filter)
+      }
+      receiverRegistered = true
+    } catch (_: Throwable) {
+      receiverRegistered = false
+    }
+  }
+
+  fun unregister() {
+    if (!receiverRegistered) return
+    try {
+      context.unregisterReceiver(usbReceiver)
+    } catch (_: Throwable) {
+      // ignore
+    }
+    receiverRegistered = false
+  }
+
+  fun activeVidPid(): String? = activeDevice?.let { formatVidPid(it) }
+
+  fun activeHasVolumeControl(): Boolean = activeDevice != null && activeHasVolCtrl
+
+  fun listAudioDacs(): List<Map<String, Any?>> {
+    val mgr = usbManager ?: return emptyList()
+    return try {
+      mgr.deviceList.values
+        .filter { isUsbAudioDevice(it) }
+        .map { dev -> deviceToMap(dev, activeDevice?.deviceId == dev.deviceId && activeConnection != null) }
+    } catch (_: Throwable) {
+      emptyList()
+    }
+  }
+
+  fun connect(vidPid: String?, onComplete: (Map<String, Any?>?, String?) -> Unit) {
+    val mgr = usbManager
+    if (mgr == null) {
+      onComplete(null, "USB Host service is unavailable on this device")
+      return
+    }
+    val candidates = try {
+      mgr.deviceList.values.filter { isUsbAudioDevice(it) }
+    } catch (t: Throwable) {
+      onComplete(null, t.message ?: "Failed to query USB devices")
+      return
+    }
+    val target = if (!vidPid.isNullOrBlank()) {
+      candidates.firstOrNull { formatVidPid(it).equals(vidPid, ignoreCase = true) }
+    } else {
+      candidates.firstOrNull()
+    }
+
+    if (target == null) {
+      onComplete(null, "No USB Audio DAC detected")
+      return
+    }
+
+    if (mgr.hasPermission(target)) {
+      openExclusive(mgr, target, onComplete)
+      return
+    }
+
+    pendingPermissionCallback = { granted, dev ->
+      if (granted && dev != null) {
+        openExclusive(mgr, dev, onComplete)
+      } else {
+        onComplete(null, "USB permission denied by user")
+      }
+    }
+
+    try {
+      val intent = Intent(permissionAction).setPackage(context.packageName)
+      val flags = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+        PendingIntent.FLAG_MUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+      } else {
+        PendingIntent.FLAG_UPDATE_CURRENT
+      }
+      val pi = PendingIntent.getBroadcast(context, target.deviceId, intent, flags)
+      mgr.requestPermission(target, pi)
+    } catch (t: Throwable) {
+      pendingPermissionCallback = null
+      onComplete(null, t.message ?: "Failed to request USB permission")
+    }
+  }
+
+  private fun openExclusive(
+    mgr: UsbManager,
+    device: UsbDevice,
+    onComplete: (Map<String, Any?>?, String?) -> Unit,
+  ) {
+    disconnect()
+    val conn = try {
+      mgr.openDevice(device)
+    } catch (_: Throwable) {
+      null
+    }
+    if (conn == null) {
+      onComplete(null, "Failed to open USB device connection")
+      return
+    }
+
+    // Claim all USB Audio interfaces with force=true to detach kernel snd-usb-audio driver
+    var claimedAny = false
+    for (i in 0 until device.interfaceCount) {
+      val iface = device.getInterface(i)
+      if (iface.interfaceClass == UsbConstants.USB_CLASS_AUDIO) {
+        if (conn.claimInterface(iface, true)) {
+          claimedInterfaces.add(iface)
+          claimedAny = true
+        }
+      }
+    }
+    if (!claimedAny) {
+      conn.close()
+      onComplete(null, "Could not claim USB audio interface exclusively")
+      return
+    }
+
+    val rawDesc = conn.rawDescriptors ?: ByteArray(0)
+    val name = device.productName ?: device.manufacturerName ?: "USB Audio DAC"
+    val vidPid = formatVidPid(device)
+
+    // Safe volume protection: first connection starts at safe attenuation (e.g. -20 dB)
+    val (initialDb, isFirst) = volumeStore.resolveInitialVolume(vidPid)
+
+    var uacVersion: String? = null
+    var hasVolCtrl = false
+    if (NativeAudioCore.isLoaded) {
+      try {
+        val resJson = NativeAudioCore.nativeAttachUsbDac(conn.fileDescriptor, rawDesc, name)
+        val obj = JSONObject(resJson)
+        if (obj.has("error")) {
+          releaseClaimed(conn)
+          onComplete(null, obj.optString("error"))
+          return
+        }
+        uacVersion = obj.optString("uacVersion")
+        hasVolCtrl = obj.optBoolean("hasVolumeControl", false)
+        NativeAudioCore.nativeSetHardwareVolumeDb(initialDb)
+      } catch (t: Throwable) {
+        releaseClaimed(conn)
+        onComplete(null, t.message ?: "Native USB attach failed")
+        return
+      }
+    }
+
+    activeDevice = device
+    activeConnection = conn
+    activeHasVolCtrl = hasVolCtrl
+
+    val info = deviceToMap(device, true).toMutableMap().apply {
+      put("uacVersion", uacVersion ?: "UAC")
+      put("hasVolumeControl", hasVolCtrl)
+      put("initialVolumeDb", initialDb.toDouble())
+      put("isFirstConnection", isFirst)
+    }
+
+    onDacEvent(true, true, info, "connected")
+    onComplete(info, null)
+  }
+
+  fun disconnect() {
+    val dev = activeDevice
+    if (NativeAudioCore.isLoaded) {
+      try {
+        NativeAudioCore.nativeDetachUsbDac()
+      } catch (_: Throwable) {
+        // ignore
+      }
+    }
+    AudiophilePlaybackService.stop(context)
+    releaseConnection()
+    if (dev != null) {
+      onDacEvent(true, false, deviceToMap(dev, false), "disconnected")
+    }
+  }
+
+  private fun releaseClaimed(conn: UsbDeviceConnection) {
+    for (iface in claimedInterfaces) {
+      try {
+        conn.releaseInterface(iface)
+      } catch (_: Throwable) {
+        // ignore
+      }
+    }
+    claimedInterfaces.clear()
+    try {
+      conn.close()
+    } catch (_: Throwable) {
+      // ignore
+    }
+  }
+
+  private fun releaseConnection() {
+    val conn = activeConnection
+    activeConnection = null
+    activeDevice = null
+    activeHasVolCtrl = false
+    if (conn != null) {
+      releaseClaimed(conn)
+    }
+  }
+
+  private fun isUsbAudioDevice(device: UsbDevice): Boolean {
+    if (device.deviceClass == UsbConstants.USB_CLASS_AUDIO) return true
+    for (i in 0 until device.interfaceCount) {
+      if (device.getInterface(i).interfaceClass == UsbConstants.USB_CLASS_AUDIO) {
+        return true
+      }
+    }
+    return false
+  }
+
+  private fun formatVidPid(device: UsbDevice): String =
+    String.format("%04X:%04X", device.vendorId, device.productId)
+
+  private fun deviceToMap(device: UsbDevice, connected: Boolean): Map<String, Any?> = mapOf(
+    "deviceId" to device.deviceId,
+    "vendorId" to device.vendorId,
+    "productId" to device.productId,
+    "vidPid" to formatVidPid(device),
+    "productName" to (device.productName ?: "USB Audio DAC"),
+    "manufacturerName" to (device.manufacturerName ?: "Unknown"),
+    "hasPermission" to (usbManager?.hasPermission(device) == true),
+    "connected" to connected,
+  )
+}

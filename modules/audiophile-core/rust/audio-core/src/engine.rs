@@ -1,0 +1,1272 @@
+//! Central thread-safe `AudioEngine` state machine coordinating:
+//! - Unified decoder (`symphonia` + native `.dsf`/`.dff`) with `rtrb` lock-free ring buffer
+//! - Gapless track preloading (`prepare_next`) — reconfigures DAC clock ONLY on rate/format change
+//! - 64-bit float (`f64`) DSP pipeline (Bit-Perfect bypass, PEQ, ReplayGain, Channel Balance, DoP, Resampler)
+//! - Multi-output sinks (`UsbExclusiveSink`, `DirectBitPerfectSink`, `OboeSink`, `AudioTrackSink`)
+//! - 440 Hz pure sine wave test tone mode for hardware verification
+//! - Signal Path & Diagnostics telemetry JSON
+
+use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use serde::Serialize;
+
+use crate::decoder::{
+    create_chunk_ring, sanitize_url_for_log, spawn_decoder_thread, DecodedChunk, OpenTrack,
+    PlaybackError, SourceKind, TrackFormat,
+};
+use crate::dsp::{
+    parse_autoeq_preset, Bs2bPreset, DopPacker, DspConfig, DspPipeline, PeqFilterSpec,
+    SignalStats, SineTestTone,
+};
+use crate::resampler::HighQualityResampler;
+use crate::sink::audio_track::AudioTrackSink;
+use crate::sink::direct_bit_perfect::DirectBitPerfectSink;
+use crate::sink::oboe::{OboeBackendPreference, OboeSink};
+use crate::sink::usb_exclusive::{UsbExclusiveConfig, UsbExclusiveSink};
+use crate::sink::{AudioSink, NegotiatedFormat, OutputMode, SinkTelemetry, StreamConfig};
+use crate::usb_uac::parse_usb_descriptors;
+
+const MAX_RECENT_LOGS: usize = 30;
+const STALL_TIMEOUT: Duration = Duration::from_secs(15);
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SignalPathSnapshot {
+    pub source_format: String,
+    pub source_codec: String,
+    pub source_sample_rate: u32,
+    pub source_bit_depth: u8,
+    pub source_bitrate_kbps: u32,
+    pub source_channels: u16,
+    pub source_path_or_server: String,
+    pub decoder: String,
+    pub dsp_status: String,
+    pub bit_perfect: bool,
+    pub bit_perfect_active: bool,
+    pub active_peq_bands: usize,
+    pub active_dsp_list: Vec<String>,
+    pub resampled: bool,
+    pub output_mode: String,
+    pub output_device_name: String,
+    pub output_backend: String,
+    pub output_sample_rate: u32,
+    pub output_bit_depth: u8,
+    pub is_dop: bool,
+    pub is_raw_dsd: bool,
+    pub feedback_hz: f64,
+    pub feedback_rate_hz: f64,
+    pub hardware_volume_db: f32,
+    pub urb_errors: u64,
+    pub underruns: u64,
+    pub audio_session_id: i32,
+    pub is_playing: bool,
+    pub test_tone: bool,
+    pub buffer_waterline_ms: u32,
+    pub iso_in_flight: u32,
+    pub iso_total_urbs: u32,
+    pub sample_peak_db: f64,
+    pub clipped_samples: u64,
+    pub invalid_samples: u64,
+    pub has_hardware_volume: bool,
+    pub usb_vid_pid: String,
+    pub uac_version: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DiagnosticsSnapshot {
+    pub usb_connected: bool,
+    pub usb_device_name: String,
+    pub uac_version: String,
+    pub descriptor_tree: String,
+    pub feedback_hz: f64,
+    pub urb_errors: u64,
+    pub underruns: u64,
+    pub active_alt_setting: Option<u8>,
+    pub active_endpoint: Option<u8>,
+    pub last_error: String,
+    pub last_error_code: String,
+    pub recent_logs: Vec<String>,
+}
+
+pub struct UsbConnectionInfo {
+    pub fd: i32,
+    pub raw_descriptors: Vec<u8>,
+    pub device_name: String,
+    pub descriptor_tree: String,
+    pub uac_version: String,
+    pub has_volume_control: bool,
+}
+
+struct EngineInner {
+    output_mode: OutputMode,
+    dsp_config: DspConfig,
+    usb_exclusive_cfg: UsbExclusiveConfig,
+    target_sample_rate: u32, // 0 = native/source
+    hardware_volume_db: f32,
+    usb_conn: Option<UsbConnectionInfo>,
+    active_track: Option<TrackFormat>,
+    negotiated: Option<NegotiatedFormat>,
+    next_track: Arc<Mutex<Option<OpenTrack>>>,
+    seek_request_ms: Arc<Mutex<Option<u64>>>,
+    stop_flag: Arc<AtomicBool>,
+    playback_thread: Option<thread::JoinHandle<()>>,
+    decoder_thread: Option<thread::JoinHandle<()>>,
+    position_ms: Arc<AtomicU64>,
+    is_playing: Arc<AtomicBool>,
+    is_paused: Arc<AtomicBool>,
+    test_tone_enabled: Arc<AtomicBool>,
+    crossfade_ms: Arc<AtomicU64>,
+    bit_perfect_flag: Arc<AtomicBool>,
+    signal_stats: Arc<Mutex<SignalStats>>,
+    buffer_waterline_ms: Arc<AtomicU64>,
+    telemetry: SinkTelemetry,
+    last_error: String,
+    last_error_code: String,
+    recent_logs: VecDeque<String>,
+}
+
+fn push_log(g: &mut EngineInner, line: impl Into<String>) {
+    let clean = sanitize_url_for_log(&line.into());
+    if g.recent_logs.len() >= MAX_RECENT_LOGS {
+        g.recent_logs.pop_front();
+    }
+    g.recent_logs.push_back(clean);
+}
+
+pub struct AudioEngine {
+    inner: Arc<Mutex<EngineInner>>,
+}
+
+impl Default for AudioEngine {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl AudioEngine {
+    pub fn new() -> Self {
+        Self {
+            inner: Arc::new(Mutex::new(EngineInner {
+                output_mode: OutputMode::Auto,
+                dsp_config: DspConfig::default(),
+                usb_exclusive_cfg: UsbExclusiveConfig::default(),
+                target_sample_rate: 0,
+                hardware_volume_db: -20.0,
+                usb_conn: None,
+                active_track: None,
+                negotiated: None,
+                next_track: Arc::new(Mutex::new(None)),
+                seek_request_ms: Arc::new(Mutex::new(None)),
+                stop_flag: Arc::new(AtomicBool::new(false)),
+                playback_thread: None,
+                decoder_thread: None,
+                position_ms: Arc::new(AtomicU64::new(0)),
+                is_playing: Arc::new(AtomicBool::new(false)),
+                is_paused: Arc::new(AtomicBool::new(false)),
+                test_tone_enabled: Arc::new(AtomicBool::new(false)),
+                crossfade_ms: Arc::new(AtomicU64::new(0)),
+                bit_perfect_flag: Arc::new(AtomicBool::new(true)),
+                signal_stats: Arc::new(Mutex::new(SignalStats::default())),
+                buffer_waterline_ms: Arc::new(AtomicU64::new(0)),
+                telemetry: SinkTelemetry::default(),
+                last_error: String::new(),
+                last_error_code: String::new(),
+                recent_logs: VecDeque::with_capacity(MAX_RECENT_LOGS),
+            })),
+        }
+    }
+
+    pub fn set_output_mode(&self, mode: OutputMode) {
+        if let Ok(mut g) = self.inner.lock() {
+            g.output_mode = mode;
+        }
+    }
+
+    pub fn set_bit_perfect(&self, enabled: bool) {
+        if let Ok(mut g) = self.inner.lock() {
+            g.dsp_config.bit_perfect = enabled;
+            g.bit_perfect_flag.store(enabled, Ordering::Relaxed);
+        }
+    }
+
+    pub fn set_digital_volume_db(&self, db: f64) {
+        if let Ok(mut g) = self.inner.lock() {
+            g.dsp_config.digital_volume_db = db.clamp(-96.0, 0.0);
+        }
+    }
+
+    pub fn set_crossfeed(&self, enabled: bool, preset_code: &str, cutoff_hz: f64, feed_db: f64) {
+        if let Ok(mut g) = self.inner.lock() {
+            let preset = Bs2bPreset::from_code(preset_code);
+            let (def_fc, def_fd) = preset.defaults();
+            g.dsp_config.crossfeed_enabled = enabled && preset != Bs2bPreset::Off;
+            g.dsp_config.crossfeed_preset = preset;
+            g.dsp_config.crossfeed_cutoff_hz = if preset == Bs2bPreset::Custom {
+                cutoff_hz.clamp(300.0, 2000.0)
+            } else {
+                def_fc
+            };
+            g.dsp_config.crossfeed_feed_db = if preset == Bs2bPreset::Custom {
+                feed_db.clamp(1.0, 15.0)
+            } else {
+                def_fd
+            };
+        }
+    }
+
+    pub fn set_convolver(&self, enabled: bool, ir_path: &str, ir_name: &str) {
+        if let Ok(mut g) = self.inner.lock() {
+            g.dsp_config.convolver_enabled = enabled && !ir_path.trim().is_empty();
+            g.dsp_config.convolver_ir_path = ir_path.trim().to_string();
+            g.dsp_config.convolver_ir_name = ir_name.trim().to_string();
+        }
+    }
+
+    pub fn set_skip_silence(&self, enabled: bool, threshold_db: f64, min_ms: u32) {
+        if let Ok(mut g) = self.inner.lock() {
+            g.dsp_config.skip_silence_enabled = enabled;
+            g.dsp_config.skip_silence_threshold_db = threshold_db.clamp(-70.0, -20.0);
+            g.dsp_config.skip_silence_min_ms = min_ms.clamp(100, 3000);
+        }
+    }
+
+    pub fn set_crossfade_sec(&self, sec: f64) {
+        if let Ok(mut g) = self.inner.lock() {
+            let clamped = sec.clamp(0.0, 12.0);
+            g.dsp_config.crossfade_sec = clamped;
+            g.crossfade_ms
+                .store((clamped * 1000.0).round() as u64, Ordering::Relaxed);
+        }
+    }
+
+    pub fn set_playback_speed(&self, speed: f64) {
+        if let Ok(mut g) = self.inner.lock() {
+            g.dsp_config.playback_speed = speed.clamp(0.5, 2.0);
+        }
+    }
+
+    pub fn set_peq(&self, enabled: bool, preamp_db: f64, filters: Vec<PeqFilterSpec>) {
+        if let Ok(mut g) = self.inner.lock() {
+            g.dsp_config.peq_enabled = enabled;
+            g.dsp_config.peq_preamp_db = preamp_db;
+            g.dsp_config.peq_filters = filters;
+        }
+    }
+
+    pub fn import_autoeq_preset(&self, text: &str) -> Result<String, String> {
+        let preset = parse_autoeq_preset(text)?;
+        let bands: Vec<serde_json::Value> = preset
+            .filters
+            .iter()
+            .map(|f| {
+                serde_json::json!({
+                    "enabled": f.enabled,
+                    "type": f.filter_type.to_apo_code(),
+                    "freq": f.freq_hz,
+                    "gain": f.gain_db,
+                    "q": f.q,
+                })
+            })
+            .collect();
+        self.set_peq(true, preset.preamp_db, preset.filters);
+        serde_json::to_string(&serde_json::json!({
+            "preampDb": preset.preamp_db,
+            "filters": bands,
+        }))
+        .map_err(|e| e.to_string())
+    }
+
+    pub fn set_replay_gain(&self, track_gain_db: f64, preamp_db: f64) {
+        if let Ok(mut g) = self.inner.lock() {
+            g.dsp_config.replay_gain_db = track_gain_db;
+            g.dsp_config.replay_gain_preamp_db = preamp_db;
+        }
+    }
+
+    pub fn set_channel_balance(&self, balance: f64) {
+        if let Ok(mut g) = self.inner.lock() {
+            g.dsp_config.channel_balance = balance.clamp(-1.0, 1.0);
+        }
+    }
+
+    pub fn set_target_sample_rate(&self, sample_rate: u32) {
+        if let Ok(mut g) = self.inner.lock() {
+            g.target_sample_rate = sample_rate;
+        }
+    }
+
+    pub fn set_hardware_volume_db(&self, db: f32) {
+        if let Ok(mut g) = self.inner.lock() {
+            g.hardware_volume_db = db.clamp(-127.0, 0.0);
+        }
+    }
+
+    pub fn set_digital_headroom_db(&self, db: f64) {
+        if let Ok(mut g) = self.inner.lock() {
+            g.dsp_config.digital_headroom_db = db.clamp(-12.0, 0.0);
+        }
+    }
+
+    pub fn set_tpdf_dither(&self, enabled: bool) {
+        if let Ok(mut g) = self.inner.lock() {
+            g.dsp_config.tpdf_dither_enabled = enabled;
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn set_usb_exclusive_options(
+        &self,
+        output_bit_depth: u8,
+        fg_buffer_ms: u32,
+        bg_buffer_ms: u32,
+        bit_depth_compat: bool,
+        channel_compat: bool,
+        delayed_usb_link: bool,
+        smooth_volume_handoff: bool,
+        volume_control_mode: &str,
+    ) {
+        if let Ok(mut g) = self.inner.lock() {
+            g.usb_exclusive_cfg = UsbExclusiveConfig {
+                target_bit_depth: output_bit_depth,
+                fg_buffer_ms: fg_buffer_ms.clamp(50, 500),
+                bg_buffer_ms: bg_buffer_ms.clamp(500, 3000),
+                bit_depth_compat,
+                channel_compat,
+                delayed_usb_link,
+                smooth_volume_handoff,
+                volume_control_mode: volume_control_mode.to_string(),
+            };
+        }
+    }
+
+    pub fn reset_signal_stats(&self) {
+        if let Ok(g) = self.inner.lock() {
+            if let Ok(mut stats) = g.signal_stats.lock() {
+                stats.reset();
+            }
+        }
+    }
+
+    pub fn attach_usb_dac(
+        &self,
+        fd: i32,
+        raw_descriptors: Vec<u8>,
+        device_name: String,
+    ) -> Result<String, String> {
+        let parsed = parse_usb_descriptors(&raw_descriptors)?;
+        let tree = parsed.format_descriptor_tree();
+        let uac_version = parsed.version.label().to_string();
+        let has_volume_control = parsed.has_volume_control();
+        if let Ok(mut g) = self.inner.lock() {
+            g.usb_conn = Some(UsbConnectionInfo {
+                fd,
+                raw_descriptors,
+                device_name,
+                descriptor_tree: tree.clone(),
+                uac_version: uac_version.clone(),
+                has_volume_control,
+            });
+            g.last_error.clear();
+        }
+        serde_json::to_string(&serde_json::json!({
+            "uacVersion": uac_version,
+            "descriptorTree": tree,
+            "hasVolumeControl": has_volume_control,
+            "clockSourceId": parsed.primary_clock_source_id(),
+        }))
+        .map_err(|e| e.to_string())
+    }
+
+    pub fn detach_usb_dac(&self) {
+        self.stop_threads();
+        if let Ok(mut g) = self.inner.lock() {
+            g.usb_conn = None;
+            g.is_playing.store(false, Ordering::SeqCst);
+            g.is_paused.store(true, Ordering::SeqCst);
+            g.telemetry.active_alt_setting = None;
+            g.telemetry.active_endpoint = None;
+            g.telemetry.iso_in_flight = 0;
+            g.telemetry.buffer_waterline_ms = 0;
+            g.telemetry.has_hardware_volume = false;
+            g.buffer_waterline_ms.store(0, Ordering::Relaxed);
+        }
+    }
+
+    fn stop_threads(&self) {
+        let (pb, dec) = {
+            let mut g = self.inner.lock().unwrap();
+            g.stop_flag.store(true, Ordering::SeqCst);
+            g.is_playing.store(false, Ordering::SeqCst);
+            (g.playback_thread.take(), g.decoder_thread.take())
+        };
+        if let Some(h) = dec {
+            let _ = h.join();
+        }
+        if let Some(h) = pb {
+            let _ = h.join();
+        }
+    }
+
+    fn build_sink(inner: &EngineInner) -> Box<dyn AudioSink> {
+        let try_usb = match inner.output_mode {
+            OutputMode::UsbExclusive => true,
+            OutputMode::Auto => inner.usb_conn.is_some(),
+            _ => false,
+        };
+
+        if try_usb {
+            if let Some(usb) = &inner.usb_conn {
+                if let Ok(mut sink) = UsbExclusiveSink::with_config(
+                    usb.fd,
+                    &usb.raw_descriptors,
+                    usb.device_name.clone(),
+                    inner.usb_exclusive_cfg.clone(),
+                ) {
+                    let _ = sink.set_hardware_volume_db(inner.hardware_volume_db);
+                    return Box::new(sink);
+                }
+            }
+        }
+
+        match inner.output_mode {
+            OutputMode::AndroidDirect => Box::new(DirectBitPerfectSink::new()),
+            OutputMode::Aaudio => Box::new(OboeSink::new(OboeBackendPreference::AaudioOnly)),
+            OutputMode::OpenslEs => Box::new(OboeSink::new(OboeBackendPreference::OpenslEsOnly)),
+            OutputMode::AudioTrack => Box::new(AudioTrackSink::new()),
+            OutputMode::Auto | OutputMode::UsbExclusive => {
+                Box::new(OboeSink::new(OboeBackendPreference::Auto))
+            }
+        }
+    }
+
+    pub fn play(&self, uri: &str, headers: HashMap<String, String>) -> Result<(), PlaybackError> {
+        self.stop_threads();
+        if let Ok(mut g) = self.inner.lock() {
+            g.last_error.clear();
+            g.last_error_code.clear();
+            push_log(&mut g, format!("Play requested: {uri}"));
+        }
+
+        let track = match OpenTrack::open(uri, &headers) {
+            Ok(t) => t,
+            Err(err) => {
+                if let Ok(mut g) = self.inner.lock() {
+                    g.last_error_code = err.code.clone();
+                    g.last_error = err.message.clone();
+                    g.is_playing.store(false, Ordering::SeqCst);
+                    push_log(&mut g, format!("[{}] {}", err.code, err.message));
+                }
+                #[cfg(target_os = "android")]
+                crate::jni_bridge::emit_playback_error(&err.code, &err.message);
+                return Err(err);
+            }
+        };
+        let info = track.info.clone();
+        if let Ok(mut g) = self.inner.lock() {
+            push_log(
+                &mut g,
+                format!(
+                    "Stream opened: {} {} Hz {}-bit {}ch",
+                    info.codec_name, info.sample_rate, info.bit_depth, info.channels
+                ),
+            );
+        }
+
+        let ring_slots = self
+            .inner
+            .lock()
+            .map(|g| ((g.usb_exclusive_cfg.bg_buffer_ms as usize) / 20).clamp(32, 256))
+            .unwrap_or(64);
+        let (producer, mut consumer) = create_chunk_ring(ring_slots);
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        let is_playing = Arc::new(AtomicBool::new(true));
+        let is_paused = Arc::new(AtomicBool::new(false));
+        let position_ms = Arc::new(AtomicU64::new(0));
+        let seek_req = Arc::new(Mutex::new(None));
+        let next_slot = Arc::new(Mutex::new(None));
+
+        let (cf_ms, bp_flag, sig_stats_arc, waterline_arc) = {
+            let g = self.inner.lock().unwrap();
+            g.bit_perfect_flag
+                .store(g.dsp_config.bit_perfect, Ordering::Relaxed);
+            g.crossfade_ms.store(
+                (g.dsp_config.crossfade_sec.clamp(0.0, 12.0) * 1000.0).round() as u64,
+                Ordering::Relaxed,
+            );
+            (
+                g.crossfade_ms.clone(),
+                g.bit_perfect_flag.clone(),
+                g.signal_stats.clone(),
+                g.buffer_waterline_ms.clone(),
+            )
+        };
+
+        let dec_handle = spawn_decoder_thread(
+            track,
+            producer,
+            stop_flag.clone(),
+            seek_req.clone(),
+            next_slot.clone(),
+            cf_ms,
+            bp_flag,
+        );
+
+        let engine_ref = self.inner.clone();
+        let pb_stop = stop_flag.clone();
+        let pb_playing = is_playing.clone();
+        let pb_paused = is_paused.clone();
+        let pb_pos = position_ms.clone();
+
+        let mut sink = {
+            let mut g = self.inner.lock().unwrap();
+            g.test_tone_enabled.store(false, Ordering::SeqCst);
+            g.active_track = Some(info.clone());
+            g.stop_flag = stop_flag;
+            g.is_playing = is_playing;
+            g.is_paused = is_paused;
+            g.position_ms = position_ms;
+            g.seek_request_ms = seek_req;
+            g.next_track = next_slot;
+            g.last_error.clear();
+            g.last_error_code.clear();
+            Self::build_sink(&g)
+        };
+
+        let pb_handle = thread::Builder::new()
+            .name("audiophile-output".to_string())
+            .spawn(move || {
+                let mut current_fmt = info;
+                let mut dsp = {
+                    let g = engine_ref.lock().unwrap();
+                    DspPipeline::new(
+                        g.dsp_config.clone(),
+                        current_fmt.sample_rate,
+                        current_fmt.channels as usize,
+                    )
+                };
+                let mut dop_packer = DopPacker::new(current_fmt.channels as usize);
+
+                let target_rate = {
+                    let g = engine_ref.lock().unwrap();
+                    if !g.dsp_config.bit_perfect && g.target_sample_rate > 0 {
+                        g.target_sample_rate
+                    } else {
+                        current_fmt.sample_rate
+                    }
+                };
+
+                let stream_cfg = StreamConfig {
+                    sample_rate: target_rate,
+                    bit_depth: if current_fmt.kind == SourceKind::Dsd {
+                        24
+                    } else {
+                        current_fmt.bit_depth.max(16)
+                    },
+                    channels: current_fmt.channels,
+                    is_dsd: current_fmt.kind == SourceKind::Dsd,
+                    bit_perfect: dsp.is_bit_perfect(),
+                };
+
+                let mut negotiated = match sink.open(&stream_cfg) {
+                    Ok(n) => n,
+                    Err(e) => {
+                        if let Ok(mut g) = engine_ref.lock() {
+                            g.last_error_code = "SINK_ERROR".to_string();
+                            g.last_error = e.clone();
+                            push_log(&mut g, format!("[SINK_ERROR] {e}"));
+                        }
+                        pb_playing.store(false, Ordering::SeqCst);
+                        #[cfg(target_os = "android")]
+                        {
+                            crate::jni_bridge::emit_playback_error("SINK_ERROR", &e);
+                            crate::jni_bridge::emit_playback_state(
+                                false,
+                                0,
+                                current_fmt.duration_ms,
+                                false,
+                            );
+                        }
+                        return;
+                    }
+                };
+
+                let mut resampler = if !dsp.is_bit_perfect()
+                    && negotiated.sample_rate != current_fmt.sample_rate
+                {
+                    HighQualityResampler::new(
+                        current_fmt.sample_rate,
+                        negotiated.sample_rate,
+                        current_fmt.channels as usize,
+                    )
+                    .ok()
+                } else {
+                    None
+                };
+
+                if let Ok(mut g) = engine_ref.lock() {
+                    g.negotiated = Some(negotiated.clone());
+                    push_log(
+                        &mut g,
+                        format!(
+                            "Sink opened: {} {} Hz {}-bit",
+                            negotiated.backend_label, negotiated.sample_rate, negotiated.bit_depth
+                        ),
+                    );
+                }
+
+                let mut frames_played: u64 = 0;
+                let mut last_vol_db: f32 = -999.0;
+                let mut i32_buf: Vec<i32> = Vec::with_capacity(4096);
+                let mut last_notify_ms: u64 = 0;
+                let mut emitted_first_frame = false;
+                let mut empty_wait_since: Option<Instant> = None;
+
+                while !pb_stop.load(Ordering::Relaxed) {
+                    if pb_paused.load(Ordering::Relaxed) {
+                        empty_wait_since = None;
+                        sink.pause();
+                        thread::sleep(Duration::from_millis(15));
+                        continue;
+                    }
+
+                    // Hot-sync DSP and hardware volume updates
+                    if let Ok(g) = engine_ref.lock() {
+                        let mut cfg = g.dsp_config.clone();
+                        cfg.output_bit_depth = negotiated.bit_depth;
+                        dsp.update_config(cfg);
+                        if (g.hardware_volume_db - last_vol_db).abs() > 0.05 {
+                            last_vol_db = g.hardware_volume_db;
+                            let _ = sink.set_hardware_volume_db(last_vol_db);
+                        }
+                    }
+
+                    let ring_slots = consumer.slots() as u64;
+                    let est_ring_ms = (ring_slots * 1024 * 1000) / (negotiated.sample_rate.max(1) as u64);
+                    let sink_tel = sink.telemetry();
+                    let combined_waterline = sink_tel.buffer_waterline_ms as u64 + est_ring_ms.min(500);
+                    waterline_arc.store(combined_waterline, Ordering::Relaxed);
+
+                    match consumer.pop() {
+                        Ok(DecodedChunk::PcmF64(mut samples)) => {
+                            empty_wait_since = None;
+                            dsp.process_interleaved_f64(&mut samples);
+                            let active_speed = {
+                                let g = engine_ref.lock().unwrap();
+                                if g.dsp_config.bit_perfect {
+                                    1.0
+                                } else {
+                                    g.dsp_config.playback_speed.clamp(0.5, 2.0)
+                                }
+                            };
+                            let samples = dsp.apply_time_dsp(samples);
+                            if samples.is_empty() {
+                                continue;
+                            }
+
+                            let processed = if let Some(rs) = resampler.as_mut() {
+                                rs.process(&samples).unwrap_or(samples)
+                            } else {
+                                samples
+                            };
+
+                            if let Ok(mut stats) = sig_stats_arc.lock() {
+                                stats.observe(&processed);
+                            }
+
+                            i32_buf.clear();
+                            i32_buf.reserve(processed.len());
+                            for s in processed {
+                                let clamped = s.clamp(-1.0, 1.0);
+                                i32_buf.push((clamped * 2_147_483_647.0) as i32);
+                            }
+
+                            let ch = negotiated.channels.max(1) as usize;
+                            match sink.write_pcm_i32(&i32_buf, negotiated.bit_depth) {
+                                Ok(written_frames) => {
+                                    let scaled = ((written_frames as f64) * active_speed).round() as u64;
+                                    frames_played += scaled.max(written_frames as u64 / 2);
+                                    let pos = frames_played * 1000
+                                        / (negotiated.sample_rate.max(1) as u64);
+                                    pb_pos.store(pos, Ordering::Relaxed);
+                                    if !emitted_first_frame && written_frames > 0 {
+                                        emitted_first_frame = true;
+                                        if let Ok(mut g) = engine_ref.lock() {
+                                            push_log(&mut g, "Playback started");
+                                        }
+                                        #[cfg(target_os = "android")]
+                                        crate::jni_bridge::emit_playback_state(
+                                            true,
+                                            pos,
+                                            current_fmt.duration_ms,
+                                            false,
+                                        );
+                                    }
+                                    let _ = ch;
+                                }
+                                Err(e) => {
+                                    if let Ok(mut g) = engine_ref.lock() {
+                                        g.last_error_code = "SINK_ERROR".to_string();
+                                        g.last_error = e.clone();
+                                        push_log(&mut g, format!("[SINK_ERROR] {e}"));
+                                    }
+                                    #[cfg(target_os = "android")]
+                                    {
+                                        crate::jni_bridge::emit_playback_error("SINK_ERROR", &e);
+                                        crate::jni_bridge::emit_playback_state(
+                                            false,
+                                            pb_pos.load(Ordering::Relaxed),
+                                            current_fmt.duration_ms,
+                                            false,
+                                        );
+                                    }
+                                    break;
+                                }
+                            }
+                        }
+                        Ok(DecodedChunk::DsdRaw(raw_dsd)) => {
+                            empty_wait_since = None;
+                            if negotiated.is_raw_dsd {
+                                match sink.write_raw_dsd(&raw_dsd) {
+                                    Ok(bytes) => {
+                                        let ch = negotiated.channels.max(1) as u64;
+                                        let dsd_bits = (bytes as u64 / ch) * 8;
+                                        frames_played += dsd_bits;
+                                        let pos = frames_played * 1000
+                                            / (current_fmt.dsd_sample_rate.max(1) as u64);
+                                        pb_pos.store(pos, Ordering::Relaxed);
+                                        if !emitted_first_frame && bytes > 0 {
+                                            emitted_first_frame = true;
+                                            if let Ok(mut g) = engine_ref.lock() {
+                                                push_log(&mut g, "Playback started (Raw DSD)");
+                                            }
+                                            #[cfg(target_os = "android")]
+                                            crate::jni_bridge::emit_playback_state(
+                                                true,
+                                                pos,
+                                                current_fmt.duration_ms,
+                                                false,
+                                            );
+                                        }
+                                    }
+                                    Err(e) => {
+                                        if let Ok(mut g) = engine_ref.lock() {
+                                            g.last_error_code = "SINK_ERROR".to_string();
+                                            g.last_error = e.clone();
+                                            push_log(&mut g, format!("[SINK_ERROR] {e}"));
+                                        }
+                                        #[cfg(target_os = "android")]
+                                        {
+                                            crate::jni_bridge::emit_playback_error("SINK_ERROR", &e);
+                                            crate::jni_bridge::emit_playback_state(
+                                                false,
+                                                pb_pos.load(Ordering::Relaxed),
+                                                current_fmt.duration_ms,
+                                                false,
+                                            );
+                                        }
+                                        break;
+                                    }
+                                }
+                            } else {
+                                // Pack DSD into 24-bit DoP with alternating 0x05/0xFA markers
+                                let dop_frames = dop_packer.pack_frames(&raw_dsd, &mut i32_buf, true);
+                                let _ = sink.write_pcm_i32(&i32_buf, 24);
+                                frames_played += dop_frames as u64;
+                                let pos = frames_played * 1000
+                                    / (negotiated.sample_rate.max(1) as u64);
+                                pb_pos.store(pos, Ordering::Relaxed);
+                                if !emitted_first_frame && dop_frames > 0 {
+                                    emitted_first_frame = true;
+                                    if let Ok(mut g) = engine_ref.lock() {
+                                        push_log(&mut g, "Playback started (DoP)");
+                                    }
+                                    #[cfg(target_os = "android")]
+                                    crate::jni_bridge::emit_playback_state(
+                                        true,
+                                        pos,
+                                        current_fmt.duration_ms,
+                                        false,
+                                    );
+                                }
+                            }
+                        }
+                        Ok(DecodedChunk::TrackBoundary {
+                            new_format,
+                            requires_clock_reconfig,
+                        }) => {
+                            empty_wait_since = None;
+                            // Only reconfigure DAC hardware clock when sample rate/format changes!
+                            if requires_clock_reconfig {
+                                let new_cfg = StreamConfig {
+                                    sample_rate: new_format.sample_rate,
+                                    bit_depth: if new_format.kind == SourceKind::Dsd {
+                                        24
+                                    } else {
+                                        new_format.bit_depth.max(16)
+                                    },
+                                    channels: new_format.channels,
+                                    is_dsd: new_format.kind == SourceKind::Dsd,
+                                    bit_perfect: dsp.is_bit_perfect(),
+                                };
+                                if let Ok(n) = sink.open(&new_cfg) {
+                                    negotiated = n;
+                                }
+                            }
+                            current_fmt = new_format.clone();
+                            frames_played = 0;
+                            pb_pos.store(0, Ordering::Relaxed);
+                            dsp.set_format(current_fmt.sample_rate, current_fmt.channels as usize);
+                            dop_packer = DopPacker::new(current_fmt.channels as usize);
+                            if let Ok(mut g) = engine_ref.lock() {
+                                g.active_track = Some(current_fmt.clone());
+                                g.negotiated = Some(negotiated.clone());
+                            }
+                            #[cfg(target_os = "android")]
+                            crate::jni_bridge::emit_track_transition(&new_format.uri);
+                        }
+                        Ok(DecodedChunk::Error { code, message }) => {
+                            if let Ok(mut g) = engine_ref.lock() {
+                                g.last_error_code = code.clone();
+                                g.last_error = message.clone();
+                                push_log(&mut g, format!("[{code}] {message}"));
+                            }
+                            pb_playing.store(false, Ordering::SeqCst);
+                            #[cfg(target_os = "android")]
+                            {
+                                crate::jni_bridge::emit_playback_error(&code, &message);
+                                crate::jni_bridge::emit_playback_state(
+                                    false,
+                                    pb_pos.load(Ordering::Relaxed),
+                                    current_fmt.duration_ms,
+                                    false,
+                                );
+                            }
+                            break;
+                        }
+                        Ok(DecodedChunk::EndOfStream) => {
+                            pb_playing.store(false, Ordering::SeqCst);
+                            #[cfg(target_os = "android")]
+                            crate::jni_bridge::emit_playback_state(
+                                false,
+                                pb_pos.load(Ordering::Relaxed),
+                                current_fmt.duration_ms,
+                                true,
+                            );
+                            break;
+                        }
+                        Err(_) => {
+                            let since = empty_wait_since.get_or_insert_with(Instant::now);
+                            if since.elapsed() >= STALL_TIMEOUT {
+                                let msg = "Audio stream stalled for 15s (Timeout)".to_string();
+                                if let Ok(mut g) = engine_ref.lock() {
+                                    g.last_error_code = "TIMEOUT".to_string();
+                                    g.last_error = msg.clone();
+                                    push_log(&mut g, format!("[TIMEOUT] {msg}"));
+                                }
+                                pb_playing.store(false, Ordering::SeqCst);
+                                #[cfg(target_os = "android")]
+                                {
+                                    crate::jni_bridge::emit_playback_error("TIMEOUT", &msg);
+                                    crate::jni_bridge::emit_playback_state(
+                                        false,
+                                        pb_pos.load(Ordering::Relaxed),
+                                        current_fmt.duration_ms,
+                                        false,
+                                    );
+                                }
+                                break;
+                            }
+                            thread::sleep(Duration::from_millis(2));
+                        }
+                    }
+
+                    let now_pos = pb_pos.load(Ordering::Relaxed);
+                    if let Ok(mut g) = engine_ref.lock() {
+                        g.telemetry = sink.telemetry();
+                    }
+                    if now_pos.saturating_sub(last_notify_ms) >= 250 {
+                        last_notify_ms = now_pos;
+                        #[cfg(target_os = "android")]
+                        crate::jni_bridge::emit_playback_state(
+                            true,
+                            now_pos,
+                            current_fmt.duration_ms,
+                            false,
+                        );
+                    }
+                }
+
+                sink.close();
+                pb_playing.store(false, Ordering::SeqCst);
+            })
+            .expect("Failed to spawn playback thread");
+
+        if let Ok(mut g) = self.inner.lock() {
+            g.decoder_thread = Some(dec_handle);
+            g.playback_thread = Some(pb_handle);
+        }
+        Ok(())
+    }
+
+    pub fn prepare_next(&self, uri: &str, headers: HashMap<String, String>) -> Result<(), PlaybackError> {
+        let track = OpenTrack::open(uri, &headers)?;
+        let slot = self.inner.lock().unwrap().next_track.clone();
+        if let Ok(mut g) = slot.lock() {
+            *g = Some(track);
+        }
+        Ok(())
+    }
+
+    pub fn stop(&self) {
+        self.stop_threads();
+        if let Ok(mut g) = self.inner.lock() {
+            g.is_paused.store(false, Ordering::SeqCst);
+            g.is_playing.store(false, Ordering::SeqCst);
+            g.active_track = None;
+            g.negotiated = None;
+            push_log(&mut g, "Playback stopped");
+        }
+    }
+
+    pub fn pause(&self) {
+        if let Ok(g) = self.inner.lock() {
+            g.is_paused.store(true, Ordering::SeqCst);
+            g.is_playing.store(false, Ordering::SeqCst);
+        }
+    }
+
+    pub fn resume(&self) {
+        if let Ok(g) = self.inner.lock() {
+            g.is_paused.store(false, Ordering::SeqCst);
+            g.is_playing.store(true, Ordering::SeqCst);
+        }
+    }
+
+    pub fn seek_to_ms(&self, ms: u64) {
+        if let Ok(g) = self.inner.lock() {
+            g.position_ms.store(ms, Ordering::Relaxed);
+            if let Ok(mut sr) = g.seek_request_ms.lock() {
+                *sr = Some(ms);
+            }
+        }
+    }
+
+    pub fn play_test_tone(&self, enabled: bool) -> Result<(), String> {
+        self.stop_threads();
+        if !enabled {
+            if let Ok(mut g) = self.inner.lock() {
+                g.test_tone_enabled.store(false, Ordering::SeqCst);
+            }
+            return Ok(());
+        }
+
+        let engine_ref = self.inner.clone();
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        let is_playing = Arc::new(AtomicBool::new(true));
+        let test_flag = Arc::new(AtomicBool::new(true));
+
+        let mut sink = {
+            let mut g = self.inner.lock().unwrap();
+            g.stop_flag = stop_flag.clone();
+            g.is_playing = is_playing.clone();
+            g.test_tone_enabled = test_flag.clone();
+            Self::build_sink(&g)
+        };
+
+        let handle = thread::Builder::new()
+            .name("audiophile-test-tone".to_string())
+            .spawn(move || {
+                let cfg = StreamConfig {
+                    sample_rate: 48_000,
+                    bit_depth: 24,
+                    channels: 2,
+                    is_dsd: false,
+                    bit_perfect: true,
+                };
+                if let Ok(n) = sink.open(&cfg) {
+                    if let Ok(mut g) = engine_ref.lock() {
+                        g.negotiated = Some(n);
+                    }
+                    let mut tone = SineTestTone::new(440.0, 48_000, -12.0);
+                    let mut f64_buf = vec![0.0f64; 1024 * 2];
+                    let mut i32_buf = vec![0i32; 1024 * 2];
+                    while !stop_flag.load(Ordering::Relaxed) {
+                        tone.fill_interleaved_f64(&mut f64_buf, 2);
+                        for (dst, &src) in i32_buf.iter_mut().zip(f64_buf.iter()) {
+                            *dst = (src * 2_147_483_647.0) as i32;
+                        }
+                        if sink.write_pcm_i32(&i32_buf, 24).is_err() {
+                            break;
+                        }
+                        if let Ok(mut g) = engine_ref.lock() {
+                            g.telemetry = sink.telemetry();
+                        }
+                    }
+                }
+                sink.close();
+                is_playing.store(false, Ordering::SeqCst);
+                test_flag.store(false, Ordering::SeqCst);
+            })
+            .expect("Failed to spawn test tone thread");
+
+        if let Ok(mut g) = self.inner.lock() {
+            g.playback_thread = Some(handle);
+        }
+        Ok(())
+    }
+
+    pub fn signal_path_json(&self) -> String {
+        let g = self.inner.lock().unwrap();
+        let track = g.active_track.as_ref();
+        let neg = g.negotiated.as_ref();
+        let bp = g.dsp_config.bit_perfect;
+        let active_peq = if bp || !g.dsp_config.peq_enabled {
+            0
+        } else {
+            g.dsp_config.peq_filters.iter().filter(|f| f.enabled).count()
+        };
+        let source_rate = track.map(|t| t.sample_rate).unwrap_or(0);
+        let out_rate = neg.map(|n| n.sample_rate).unwrap_or(0);
+        let resampled = source_rate > 0 && out_rate > 0 && source_rate != out_rate;
+        let is_dop = neg.map(|n| n.is_dop).unwrap_or(false);
+        let is_raw_dsd = neg.map(|n| n.is_raw_dsd).unwrap_or(false);
+
+        let mut active_dsp_list = Vec::new();
+        if !bp {
+            if g.dsp_config.digital_volume_db < -0.05 {
+                active_dsp_list.push(format!(
+                    "Digital Volume ({:.1} dB)",
+                    g.dsp_config.digital_volume_db
+                ));
+            }
+            if g.dsp_config.digital_headroom_db < -0.05 {
+                active_dsp_list.push(format!(
+                    "Digital Headroom ({:.1} dB)",
+                    g.dsp_config.digital_headroom_db
+                ));
+            }
+            if g.dsp_config.tpdf_dither_enabled && neg.map(|n| n.bit_depth).unwrap_or(24) == 16 {
+                active_dsp_list.push("TPDF Dither (16-bit)".to_string());
+            }
+            if active_peq > 0 {
+                active_dsp_list.push(format!("Parametric EQ ({active_peq} bands)"));
+            }
+            let rg_total = g.dsp_config.replay_gain_db + g.dsp_config.replay_gain_preamp_db;
+            if rg_total.abs() > 0.05 {
+                active_dsp_list.push(format!("ReplayGain ({rg_total:+.1} dB)"));
+            }
+            if g.dsp_config.crossfeed_enabled && g.dsp_config.crossfeed_preset != Bs2bPreset::Off {
+                active_dsp_list.push(format!(
+                    "BS2B Crossfeed ({}, {:.0} Hz / {:.1} dB)",
+                    g.dsp_config.crossfeed_preset.label(),
+                    g.dsp_config.crossfeed_cutoff_hz,
+                    g.dsp_config.crossfeed_feed_db
+                ));
+            }
+            if g.dsp_config.convolver_enabled && !g.dsp_config.convolver_ir_path.is_empty() {
+                let ir_label = if g.dsp_config.convolver_ir_name.is_empty() {
+                    "IR"
+                } else {
+                    g.dsp_config.convolver_ir_name.as_str()
+                };
+                active_dsp_list.push(format!("FIR Convolver ({ir_label})"));
+            }
+            if g.dsp_config.skip_silence_enabled {
+                active_dsp_list.push(format!(
+                    "Skip Silence ({:.0} dB)",
+                    g.dsp_config.skip_silence_threshold_db
+                ));
+            }
+            if g.dsp_config.crossfade_sec >= 0.5 {
+                active_dsp_list.push(format!("Crossfade ({:.1}s)", g.dsp_config.crossfade_sec));
+            }
+            if (g.dsp_config.playback_speed - 1.0).abs() >= 0.01 {
+                active_dsp_list.push(format!("Playback Speed ({:.2}x)", g.dsp_config.playback_speed));
+            }
+            if g.dsp_config.channel_balance.abs() > 0.01 {
+                let side = if g.dsp_config.channel_balance < 0.0 { "L" } else { "R" };
+                let pct = (g.dsp_config.channel_balance.abs() * 100.0).round() as i32;
+                active_dsp_list.push(format!("Channel Balance ({side} {pct}%)"));
+            }
+            if resampled {
+                active_dsp_list.push(format!(
+                    "Resampler ({:.1} → {:.1} kHz)",
+                    source_rate as f64 / 1000.0,
+                    out_rate as f64 / 1000.0
+                ));
+            }
+        }
+        if is_dop {
+            active_dsp_list.push("DoP Packer (0x05/0xFA)".to_string());
+        }
+
+        let bit_perfect_active = bp
+            && !resampled
+            && neg.map(|n| n.is_bit_perfect).unwrap_or(false)
+            && active_peq == 0;
+
+        let dsp_status = if bit_perfect_active {
+            "Bit-Perfect Bypass (100% DSP Off)".to_string()
+        } else if !active_dsp_list.is_empty() {
+            format!("64-bit DSP ({})", active_dsp_list.join(", "))
+        } else if bp {
+            "Bit-Perfect Bypass (Requested)".to_string()
+        } else {
+            "64-bit DSP (Active)".to_string()
+        };
+
+        let output_mode = if let Some(usb) = &g.usb_conn {
+            if matches!(g.output_mode, OutputMode::Auto | OutputMode::UsbExclusive) {
+                if usb.uac_version.contains("UAC2") {
+                    "USB EXCLUSIVE (UAC2)".to_string()
+                } else if usb.uac_version.contains("UAC1") {
+                    "USB EXCLUSIVE (UAC1)".to_string()
+                } else {
+                    "USB EXCLUSIVE".to_string()
+                }
+            } else {
+                g.output_mode.label().to_uppercase()
+            }
+        } else {
+            match g.output_mode {
+                OutputMode::AndroidDirect => "DIRECT BIT-PERFECT".to_string(),
+                OutputMode::Aaudio => "AAUDIO".to_string(),
+                OutputMode::OpenslEs => "OPENSL ES".to_string(),
+                OutputMode::AudioTrack => "AUDIOTRACK".to_string(),
+                OutputMode::UsbExclusive => "USB EXCLUSIVE".to_string(),
+                OutputMode::Auto => {
+                    if let Some(n) = neg {
+                        if n.backend_label.contains("OpenSL") {
+                            "OPENSL ES".to_string()
+                        } else if n.backend_label.contains("AAudio") {
+                            "AAUDIO".to_string()
+                        } else {
+                            n.backend_label.to_uppercase()
+                        }
+                    } else {
+                        "AUTO".to_string()
+                    }
+                }
+            }
+        };
+
+        let output_device_name = if let Some(usb) = &g.usb_conn {
+            if matches!(g.output_mode, OutputMode::Auto | OutputMode::UsbExclusive) {
+                usb.device_name.clone()
+            } else {
+                neg.map(|n| n.backend_label.clone())
+                    .unwrap_or_else(|| "—".to_string())
+            }
+        } else {
+            neg.map(|n| n.backend_label.clone())
+                .unwrap_or_else(|| "—".to_string())
+        };
+
+        let codec = track
+            .map(|t| t.codec_name.clone())
+            .unwrap_or_else(|| "Idle".to_string());
+
+        let (sample_peak_db, clipped_samples, invalid_samples) = g
+            .signal_stats
+            .lock()
+            .map(|s| (s.peak_dbfs(), s.clipped_samples, s.invalid_samples))
+            .unwrap_or((-120.0, 0, 0));
+        let waterline_ms = g.buffer_waterline_ms.load(Ordering::Relaxed) as u32;
+        let has_hw_vol = g
+            .usb_conn
+            .as_ref()
+            .map(|u| u.has_volume_control)
+            .unwrap_or(g.telemetry.has_hardware_volume);
+        let uac_version = g
+            .usb_conn
+            .as_ref()
+            .map(|u| u.uac_version.clone())
+            .unwrap_or_default();
+
+        let snap = SignalPathSnapshot {
+            source_format: codec.clone(),
+            source_codec: codec,
+            source_sample_rate: source_rate,
+            source_bit_depth: track.map(|t| t.bit_depth).unwrap_or(0),
+            source_bitrate_kbps: track.map(|t| t.bitrate_kbps).unwrap_or(0),
+            source_channels: track.map(|t| t.channels).unwrap_or(0),
+            source_path_or_server: track
+                .map(|t| t.source_path_or_server.clone())
+                .unwrap_or_default(),
+            decoder: match track.map(|t| &t.kind) {
+                Some(SourceKind::Dsd) => "Native DSD Reader".to_string(),
+                Some(SourceKind::Pcm) => "Symphonia Lossless".to_string(),
+                None => "—".to_string(),
+            },
+            dsp_status,
+            bit_perfect: bp,
+            bit_perfect_active,
+            active_peq_bands: active_peq,
+            active_dsp_list,
+            resampled,
+            output_mode,
+            output_device_name,
+            output_backend: neg
+                .map(|n| n.backend_label.clone())
+                .unwrap_or_else(|| "—".to_string()),
+            output_sample_rate: out_rate,
+            output_bit_depth: neg.map(|n| n.bit_depth).unwrap_or(0),
+            is_dop,
+            is_raw_dsd,
+            feedback_hz: g.telemetry.feedback_hz,
+            feedback_rate_hz: g.telemetry.feedback_hz,
+            hardware_volume_db: g.hardware_volume_db,
+            urb_errors: g.telemetry.urb_errors,
+            underruns: g.telemetry.underruns,
+            audio_session_id: g.telemetry.audio_session_id,
+            is_playing: g.is_playing.load(Ordering::Relaxed),
+            test_tone: g.test_tone_enabled.load(Ordering::Relaxed),
+            buffer_waterline_ms: waterline_ms.max(g.telemetry.buffer_waterline_ms),
+            iso_in_flight: g.telemetry.iso_in_flight,
+            iso_total_urbs: g.telemetry.iso_total_urbs,
+            sample_peak_db,
+            clipped_samples,
+            invalid_samples,
+            has_hardware_volume: has_hw_vol,
+            usb_vid_pid: String::new(),
+            uac_version,
+        };
+        serde_json::to_string(&snap).unwrap_or_else(|_| "{}".to_string())
+    }
+
+    pub fn diagnostics_json(&self) -> String {
+        let g = self.inner.lock().unwrap();
+        let snap = DiagnosticsSnapshot {
+            usb_connected: g.usb_conn.is_some(),
+            usb_device_name: g
+                .usb_conn
+                .as_ref()
+                .map(|u| u.device_name.clone())
+                .unwrap_or_default(),
+            uac_version: g
+                .usb_conn
+                .as_ref()
+                .map(|u| u.uac_version.clone())
+                .unwrap_or_else(|| "—".to_string()),
+            descriptor_tree: g
+                .usb_conn
+                .as_ref()
+                .map(|u| u.descriptor_tree.clone())
+                .unwrap_or_else(|| "No USB DAC connected.".to_string()),
+            feedback_hz: g.telemetry.feedback_hz,
+            urb_errors: g.telemetry.urb_errors,
+            underruns: g.telemetry.underruns,
+            active_alt_setting: g.telemetry.active_alt_setting,
+            active_endpoint: g.telemetry.active_endpoint,
+            last_error: g.last_error.clone(),
+            last_error_code: g.last_error_code.clone(),
+            recent_logs: g.recent_logs.iter().cloned().collect(),
+        };
+        serde_json::to_string(&snap).unwrap_or_else(|_| "{}".to_string())
+    }
+}

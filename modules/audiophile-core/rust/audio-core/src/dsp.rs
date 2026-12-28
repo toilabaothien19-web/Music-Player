@@ -1,0 +1,1739 @@
+//! 64-bit float (`f64`) audiophile DSP pipeline:
+//! - True Bit-Perfect bypass (100% DSP bypassed, bit-for-bit untouched)
+//! - Cascaded RBJ Biquad IIR Parametric EQ (Direct Form II Transposed, `f64`)
+//! - AutoEQ / EqualizerAPO text preset parser
+//! - ReplayGain + Preamp
+//! - Channel Balance (L/R)
+//! - DoP (DSD over PCM) 24-bit packer with alternating `0x05` / `0xFA` markers
+//! - 440 Hz pure sine wave test tone generator
+
+use std::f64::consts::PI;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FilterType {
+    Peaking,
+    LowShelf,
+    HighShelf,
+    LowPass,
+    HighPass,
+    BandPass,
+    Notch,
+    AllPass,
+}
+
+impl FilterType {
+    pub fn from_apo_code(code: &str) -> Option<Self> {
+        match code.to_ascii_uppercase().as_str() {
+            "PK" | "PEAKING" => Some(FilterType::Peaking),
+            "LSC" | "LS" | "LOWSHELF" => Some(FilterType::LowShelf),
+            "HSC" | "HS" | "HIGHSHELF" => Some(FilterType::HighShelf),
+            "LP" | "LPQ" | "LOWPASS" => Some(FilterType::LowPass),
+            "HP" | "HPQ" | "HIGHPASS" => Some(FilterType::HighPass),
+            "BP" | "BANDPASS" => Some(FilterType::BandPass),
+            "NO" | "NOTCH" => Some(FilterType::Notch),
+            "AP" | "ALLPASS" => Some(FilterType::AllPass),
+            _ => None,
+        }
+    }
+
+    pub fn to_apo_code(&self) -> &'static str {
+        match self {
+            FilterType::Peaking => "PK",
+            FilterType::LowShelf => "LSC",
+            FilterType::HighShelf => "HSC",
+            FilterType::LowPass => "LP",
+            FilterType::HighPass => "HP",
+            FilterType::BandPass => "BP",
+            FilterType::Notch => "NO",
+            FilterType::AllPass => "AP",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct PeqFilterSpec {
+    pub enabled: bool,
+    pub filter_type: FilterType,
+    pub freq_hz: f64,
+    pub gain_db: f64,
+    pub q: f64,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct PeqPreset {
+    pub preamp_db: f64,
+    pub filters: Vec<PeqFilterSpec>,
+}
+
+/// Parses EqualizerAPO / AutoEQ parametric EQ preset text.
+///
+/// Supported directives:
+/// - `Preamp: -6.2 dB`
+/// - `Filter 1: ON PK Fc 105 Hz Gain 3.1 dB Q 0.70`
+/// - `Filter 2: ON LSC Fc 105 Hz Gain 2.5 dB Q 0.71`
+/// - `Filter 3: OFF HSC Fc 10000 Hz Gain -1.5 dB Q 0.70`
+/// - Comments starting with `#` and blank lines are ignored.
+pub fn parse_autoeq_preset(text: &str) -> Result<PeqPreset, String> {
+    let mut preamp_db = 0.0f64;
+    let mut filters = Vec::new();
+
+    for (line_idx, raw_line) in text.lines().enumerate() {
+        let line = raw_line.split('#').next().unwrap_or("").trim();
+        if line.is_empty() {
+            continue;
+        }
+
+        if let Some(rest) = strip_prefix_ci(line, "preamp:") {
+            let token = rest
+                .split_whitespace()
+                .next()
+                .ok_or_else(|| format!("Line {}: missing Preamp value", line_idx + 1))?;
+            preamp_db = token
+                .parse::<f64>()
+                .map_err(|_| format!("Line {}: invalid Preamp value '{}'", line_idx + 1, token))?;
+            continue;
+        }
+
+        if line.to_ascii_lowercase().starts_with("filter") {
+            let after_colon = line
+                .split_once(':')
+                .map(|(_, rhs)| rhs.trim())
+                .ok_or_else(|| format!("Line {}: missing ':' in filter directive", line_idx + 1))?;
+            let tokens: Vec<&str> = after_colon.split_whitespace().collect();
+            if tokens.len() < 4 {
+                return Err(format!("Line {}: incomplete filter definition", line_idx + 1));
+            }
+            let enabled = match tokens[0].to_ascii_uppercase().as_str() {
+                "ON" => true,
+                "OFF" => false,
+                other => {
+                    return Err(format!(
+                        "Line {}: expected ON or OFF, got '{}'",
+                        line_idx + 1,
+                        other
+                    ))
+                }
+            };
+            let filter_type = FilterType::from_apo_code(tokens[1]).ok_or_else(|| {
+                format!(
+                    "Line {}: unsupported filter type '{}'",
+                    line_idx + 1,
+                    tokens[1]
+                )
+            })?;
+
+            let mut freq_hz: Option<f64> = None;
+            let mut gain_db = 0.0f64;
+            let mut q = 0.7071f64;
+
+            let mut i = 2usize;
+            while i < tokens.len() {
+                match tokens[i].to_ascii_lowercase().as_str() {
+                    "fc" => {
+                        if let Some(v) = tokens.get(i + 1) {
+                            freq_hz = Some(v.parse::<f64>().map_err(|_| {
+                                format!("Line {}: invalid Fc '{}'", line_idx + 1, v)
+                            })?);
+                            i += 2;
+                            continue;
+                        }
+                    }
+                    "gain" => {
+                        if let Some(v) = tokens.get(i + 1) {
+                            gain_db = v.parse::<f64>().map_err(|_| {
+                                format!("Line {}: invalid Gain '{}'", line_idx + 1, v)
+                            })?;
+                            i += 2;
+                            continue;
+                        }
+                    }
+                    "q" => {
+                        if let Some(v) = tokens.get(i + 1) {
+                            q = v.parse::<f64>().map_err(|_| {
+                                format!("Line {}: invalid Q '{}'", line_idx + 1, v)
+                            })?;
+                            i += 2;
+                            continue;
+                        }
+                    }
+                    _ => {}
+                }
+                i += 1;
+            }
+
+            let freq = freq_hz
+                .ok_or_else(|| format!("Line {}: missing Fc frequency", line_idx + 1))?;
+            if freq <= 0.0 || q <= 0.0 {
+                return Err(format!(
+                    "Line {}: Fc and Q must be positive",
+                    line_idx + 1
+                ));
+            }
+
+            filters.push(PeqFilterSpec {
+                enabled,
+                filter_type,
+                freq_hz: freq,
+                gain_db,
+                q,
+            });
+        }
+    }
+
+    if filters.is_empty() && preamp_db == 0.0 {
+        return Err("No valid Preamp or Filter lines found in preset".to_string());
+    }
+
+    Ok(PeqPreset { preamp_db, filters })
+}
+
+fn strip_prefix_ci<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
+    if s.len() >= prefix.len() && s[..prefix.len()].eq_ignore_ascii_case(prefix) {
+        Some(&s[prefix.len()..])
+    } else {
+        None
+    }
+}
+
+/// 64-bit float Direct Form II Transposed Biquad IIR filter (RBJ Audio EQ Cookbook).
+#[derive(Debug, Clone)]
+pub struct BiquadFilter {
+    b0: f64,
+    b1: f64,
+    b2: f64,
+    a1: f64,
+    a2: f64,
+    z1: Vec<f64>,
+    z2: Vec<f64>,
+}
+
+impl BiquadFilter {
+    pub fn from_spec(spec: &PeqFilterSpec, sample_rate: f64, channels: usize) -> Self {
+        let nyquist = sample_rate * 0.495;
+        let fc = spec.freq_hz.clamp(1.0, nyquist.max(10.0));
+        let q = spec.q.clamp(0.05, 50.0);
+        let a = 10.0_f64.powf(spec.gain_db / 40.0);
+        let w0 = 2.0 * PI * fc / sample_rate.max(1.0);
+        let cos_w0 = w0.cos();
+        let sin_w0 = w0.sin();
+        let alpha = sin_w0 / (2.0 * q);
+
+        let (b0, b1, b2, a0, a1, a2) = match spec.filter_type {
+            FilterType::Peaking => (
+                1.0 + alpha * a,
+                -2.0 * cos_w0,
+                1.0 - alpha * a,
+                1.0 + alpha / a,
+                -2.0 * cos_w0,
+                1.0 - alpha / a,
+            ),
+            FilterType::LowShelf => {
+                let two_sqrt_a_alpha = 2.0 * a.sqrt() * alpha;
+                (
+                    a * ((a + 1.0) - (a - 1.0) * cos_w0 + two_sqrt_a_alpha),
+                    2.0 * a * ((a - 1.0) - (a + 1.0) * cos_w0),
+                    a * ((a + 1.0) - (a - 1.0) * cos_w0 - two_sqrt_a_alpha),
+                    (a + 1.0) + (a - 1.0) * cos_w0 + two_sqrt_a_alpha,
+                    -2.0 * ((a - 1.0) + (a + 1.0) * cos_w0),
+                    (a + 1.0) + (a - 1.0) * cos_w0 - two_sqrt_a_alpha,
+                )
+            }
+            FilterType::HighShelf => {
+                let two_sqrt_a_alpha = 2.0 * a.sqrt() * alpha;
+                (
+                    a * ((a + 1.0) + (a - 1.0) * cos_w0 + two_sqrt_a_alpha),
+                    -2.0 * a * ((a - 1.0) + (a + 1.0) * cos_w0),
+                    a * ((a + 1.0) + (a - 1.0) * cos_w0 - two_sqrt_a_alpha),
+                    (a + 1.0) - (a - 1.0) * cos_w0 + two_sqrt_a_alpha,
+                    2.0 * ((a - 1.0) - (a + 1.0) * cos_w0),
+                    (a + 1.0) - (a - 1.0) * cos_w0 - two_sqrt_a_alpha,
+                )
+            }
+            FilterType::LowPass => (
+                (1.0 - cos_w0) * 0.5,
+                1.0 - cos_w0,
+                (1.0 - cos_w0) * 0.5,
+                1.0 + alpha,
+                -2.0 * cos_w0,
+                1.0 - alpha,
+            ),
+            FilterType::HighPass => (
+                (1.0 + cos_w0) * 0.5,
+                -(1.0 + cos_w0),
+                (1.0 + cos_w0) * 0.5,
+                1.0 + alpha,
+                -2.0 * cos_w0,
+                1.0 - alpha,
+            ),
+            FilterType::BandPass => (
+                alpha,
+                0.0,
+                -alpha,
+                1.0 + alpha,
+                -2.0 * cos_w0,
+                1.0 - alpha,
+            ),
+            FilterType::Notch => (
+                1.0,
+                -2.0 * cos_w0,
+                1.0,
+                1.0 + alpha,
+                -2.0 * cos_w0,
+                1.0 - alpha,
+            ),
+            FilterType::AllPass => (
+                1.0 - alpha,
+                -2.0 * cos_w0,
+                1.0 + alpha,
+                1.0 + alpha,
+                -2.0 * cos_w0,
+                1.0 - alpha,
+            ),
+        };
+
+        let inv_a0 = 1.0 / a0;
+        Self {
+            b0: b0 * inv_a0,
+            b1: b1 * inv_a0,
+            b2: b2 * inv_a0,
+            a1: a1 * inv_a0,
+            a2: a2 * inv_a0,
+            z1: vec![0.0; channels.max(1)],
+            z2: vec![0.0; channels.max(1)],
+        }
+    }
+
+    #[inline]
+    pub fn process_sample(&mut self, ch: usize, x: f64) -> f64 {
+        let y = self.b0 * x + self.z1[ch];
+        self.z1[ch] = self.b1 * x - self.a1 * y + self.z2[ch];
+        self.z2[ch] = self.b2 * x - self.a2 * y;
+        y
+    }
+
+    pub fn reset(&mut self) {
+        self.z1.fill(0.0);
+        self.z2.fill(0.0);
+    }
+}
+
+#[inline]
+pub fn db_to_linear(db: f64) -> f64 {
+    10.0_f64.powf(db / 20.0)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Bs2bPreset {
+    Off,
+    Default,
+    ChuMoy,
+    JanMeier,
+    Custom,
+}
+
+impl Bs2bPreset {
+    pub fn from_code(code: &str) -> Self {
+        match code.to_ascii_lowercase().as_str() {
+            "default" => Bs2bPreset::Default,
+            "chu_moy" | "chumoy" => Bs2bPreset::ChuMoy,
+            "jan_meier" | "janmeier" => Bs2bPreset::JanMeier,
+            "custom" => Bs2bPreset::Custom,
+            _ => Bs2bPreset::Off,
+        }
+    }
+
+    pub fn label(&self) -> &'static str {
+        match self {
+            Bs2bPreset::Off => "Off",
+            Bs2bPreset::Default => "Default",
+            Bs2bPreset::ChuMoy => "Chu Moy",
+            Bs2bPreset::JanMeier => "Jan Meier",
+            Bs2bPreset::Custom => "Custom",
+        }
+    }
+
+    pub fn defaults(&self) -> (f64, f64) {
+        match self {
+            Bs2bPreset::ChuMoy => (700.0, 6.0),
+            Bs2bPreset::JanMeier => (650.0, 9.5),
+            Bs2bPreset::Default | Bs2bPreset::Off | Bs2bPreset::Custom => (700.0, 4.5),
+        }
+    }
+}
+
+/// 64-bit float Bauer Stereophonic-to-Binaural (BS2B) crossfeed network.
+///
+/// Splits L/R into low- and high-frequency bands with a 1-pole filter at `cutoff_hz`,
+/// then blends opposite-channel lows attenuated by `feed_db` while keeping highs untouched
+/// so imaging stays natural on headphones and mono DC gain remains strictly 1.0.
+#[derive(Debug, Clone)]
+pub struct Bs2bCrossfeed {
+    enabled: bool,
+    alpha: f64,
+    feed_mix: f64,
+    lo_l: f64,
+    lo_r: f64,
+}
+
+impl Bs2bCrossfeed {
+    pub fn new(enabled: bool, cutoff_hz: f64, feed_db: f64, sample_rate: f64) -> Self {
+        let fc = cutoff_hz.clamp(300.0, 2000.0);
+        let fd = feed_db.clamp(1.0, 15.0);
+        let sr = sample_rate.max(1000.0);
+        let alpha = (-2.0 * PI * fc / sr).exp();
+        let feed_lin = db_to_linear(-fd);
+        let feed_mix = feed_lin / (1.0 + feed_lin);
+        Self {
+            enabled,
+            alpha,
+            feed_mix,
+            lo_l: 0.0,
+            lo_r: 0.0,
+        }
+    }
+
+    pub fn configure(&mut self, enabled: bool, cutoff_hz: f64, feed_db: f64, sample_rate: f64) {
+        let fc = cutoff_hz.clamp(300.0, 2000.0);
+        let fd = feed_db.clamp(1.0, 15.0);
+        let sr = sample_rate.max(1000.0);
+        self.enabled = enabled;
+        self.alpha = (-2.0 * PI * fc / sr).exp();
+        let feed_lin = db_to_linear(-fd);
+        self.feed_mix = feed_lin / (1.0 + feed_lin);
+    }
+
+    pub fn reset(&mut self) {
+        self.lo_l = 0.0;
+        self.lo_r = 0.0;
+    }
+
+    #[inline]
+    pub fn process_stereo(&mut self, l: f64, r: f64) -> (f64, f64) {
+        if !self.enabled {
+            return (l, r);
+        }
+        let a = self.alpha;
+        let one_minus_a = 1.0 - a;
+        self.lo_l = one_minus_a * l + a * self.lo_l;
+        self.lo_r = one_minus_a * r + a * self.lo_r;
+        let hi_l = l - self.lo_l;
+        let hi_r = r - self.lo_r;
+        let g = self.feed_mix;
+        let out_l = (1.0 - g) * self.lo_l + g * self.lo_r + hi_l;
+        let out_r = (1.0 - g) * self.lo_r + g * self.lo_l + hi_r;
+        (out_l, out_r)
+    }
+}
+
+/// Pure-Rust iterative radix-2 Cooley-Tukey FFT (zero external C dependencies).
+pub fn fft_in_place(buf: &mut [(f64, f64)], inverse: bool) {
+    let n = buf.len();
+    if n <= 1 || !n.is_power_of_two() {
+        return;
+    }
+    // Bit-reversal permutation
+    let mut j = 0usize;
+    for i in 1..n {
+        let mut bit = n >> 1;
+        while j & bit != 0 {
+            j ^= bit;
+            bit >>= 1;
+        }
+        j ^= bit;
+        if i < j {
+            buf.swap(i, j);
+        }
+    }
+    let sign = if inverse { 1.0 } else { -1.0 };
+    let mut len = 2usize;
+    while len <= n {
+        let ang = sign * 2.0 * PI / (len as f64);
+        let wlen = (ang.cos(), ang.sin());
+        let half = len / 2;
+        for i in (0..n).step_by(len) {
+            let mut w = (1.0, 0.0);
+            for k in 0..half {
+                let u = buf[i + k];
+                let t = buf[i + k + half];
+                let v = (w.0 * t.0 - w.1 * t.1, w.0 * t.1 + w.1 * t.0);
+                buf[i + k] = (u.0 + v.0, u.1 + v.1);
+                buf[i + k + half] = (u.0 - v.0, u.1 - v.1);
+                let nw = (w.0 * wlen.0 - w.1 * wlen.1, w.0 * wlen.1 + w.1 * wlen.0);
+                w = nw;
+            }
+        }
+        len <<= 1;
+    }
+    if inverse {
+        let inv_n = 1.0 / (n as f64);
+        for x in buf.iter_mut() {
+            x.0 *= inv_n;
+            x.1 *= inv_n;
+        }
+    }
+}
+
+const MAX_IR_SAMPLES: usize = 65_536;
+const CONV_BLOCK: usize = 512;
+const CONV_FFT: usize = CONV_BLOCK * 2;
+
+#[derive(Debug, Clone)]
+pub struct ImpulseResponse {
+    pub sample_rate: u32,
+    pub left: Vec<f64>,
+    pub right: Vec<f64>,
+}
+
+/// Parses a RIFF/WAVE impulse response file (mono or stereo; PCM 16/24/32-bit or IEEE float32).
+pub fn load_wav_ir(bytes: &[u8]) -> Result<ImpulseResponse, String> {
+    if bytes.len() < 44 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WAVE" {
+        return Err("Invalid WAV header".to_string());
+    }
+    let mut pos = 12usize;
+    let mut format_code: u16 = 0;
+    let mut channels: u16 = 0;
+    let mut sample_rate: u32 = 0;
+    let mut bits_per_sample: u16 = 0;
+    let mut data_slice: Option<&[u8]> = None;
+
+    while pos + 8 <= bytes.len() {
+        let id = &bytes[pos..pos + 4];
+        let size = u32::from_le_bytes([
+            bytes[pos + 4],
+            bytes[pos + 5],
+            bytes[pos + 6],
+            bytes[pos + 7],
+        ]) as usize;
+        pos += 8;
+        if pos + size > bytes.len() {
+            break;
+        }
+        let chunk = &bytes[pos..pos + size];
+        if id == b"fmt " && chunk.len() >= 16 {
+            let tag = u16::from_le_bytes([chunk[0], chunk[1]]);
+            channels = u16::from_le_bytes([chunk[2], chunk[3]]);
+            sample_rate = u32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]);
+            bits_per_sample = u16::from_le_bytes([chunk[14], chunk[15]]);
+            format_code = if tag == 0xFFFE && chunk.len() >= 26 {
+                u16::from_le_bytes([chunk[24], chunk[25]])
+            } else {
+                tag
+            };
+        } else if id == b"data" {
+            data_slice = Some(chunk);
+        }
+        pos += size + (size & 1);
+    }
+
+    let data = data_slice.ok_or_else(|| "WAV file missing data chunk".to_string())?;
+    if channels == 0 || sample_rate == 0 {
+        return Err("WAV file missing valid fmt chunk".to_string());
+    }
+    let bytes_per_sample = (bits_per_sample / 8) as usize;
+    if bytes_per_sample == 0 {
+        return Err("Unsupported WAV bit depth".to_string());
+    }
+    let frame_bytes = bytes_per_sample * (channels as usize);
+    let total_frames = (data.len() / frame_bytes).min(MAX_IR_SAMPLES);
+    if total_frames == 0 {
+        return Err("WAV impulse response is empty".to_string());
+    }
+
+    let read_sample = |slice: &[u8]| -> Result<f64, String> {
+        match (format_code, bits_per_sample) {
+            (1, 16) => Ok(i16::from_le_bytes([slice[0], slice[1]]) as f64 / 32_768.0),
+            (1, 24) => {
+                let raw = ((slice[0] as i32) | ((slice[1] as i32) << 8) | ((slice[2] as i32) << 16))
+                    << 8;
+                Ok((raw >> 8) as f64 / 8_388_608.0)
+            }
+            (1, 32) => {
+                Ok(i32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]) as f64
+                    / 2_147_483_648.0)
+            }
+            (3, 32) => {
+                let v = f32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]) as f64;
+                if v.is_finite() { Ok(v) } else { Ok(0.0) }
+            }
+            _ => Err(format!(
+                "Unsupported WAV format (code={format_code}, bits={bits_per_sample})"
+            )),
+        }
+    };
+
+    let mut left = Vec::with_capacity(total_frames);
+    let mut right = Vec::with_capacity(total_frames);
+    let mut peak = 0.0f64;
+
+    for f in 0..total_frames {
+        let base = f * frame_bytes;
+        let l = read_sample(&data[base..base + bytes_per_sample])?;
+        let r = if channels >= 2 {
+            read_sample(&data[base + bytes_per_sample..base + 2 * bytes_per_sample])?
+        } else {
+            l
+        };
+        peak = peak.max(l.abs()).max(r.abs());
+        left.push(l);
+        right.push(r);
+    }
+
+    if peak > 1.0 {
+        let inv = 1.0 / peak;
+        for s in left.iter_mut() {
+            *s *= inv;
+        }
+        for s in right.iter_mut() {
+            *s *= inv;
+        }
+    }
+
+    Ok(ImpulseResponse {
+        sample_rate,
+        left,
+        right,
+    })
+}
+
+/// Uniform partitioned overlap-add FFT FIR convolver (`f64`, stereo).
+#[derive(Debug, Clone)]
+pub struct FirConvolver {
+    ir_fft_l: Vec<Vec<(f64, f64)>>,
+    ir_fft_r: Vec<Vec<(f64, f64)>>,
+    fdl_l: Vec<Vec<(f64, f64)>>,
+    fdl_r: Vec<Vec<(f64, f64)>>,
+    fdl_idx: usize,
+    in_l: Vec<f64>,
+    in_r: Vec<f64>,
+    in_pos: usize,
+    out_l: Vec<f64>,
+    out_r: Vec<f64>,
+    overlap_l: Vec<f64>,
+    overlap_r: Vec<f64>,
+    scratch: Vec<(f64, f64)>,
+    accum: Vec<(f64, f64)>,
+}
+
+impl FirConvolver {
+    pub fn from_ir(ir: &ImpulseResponse) -> Self {
+        let max_len = ir.left.len().max(ir.right.len()).max(1);
+        let num_parts = (max_len + CONV_BLOCK - 1) / CONV_BLOCK;
+        let mut ir_fft_l = Vec::with_capacity(num_parts);
+        let mut ir_fft_r = Vec::with_capacity(num_parts);
+
+        for p in 0..num_parts {
+            let start = p * CONV_BLOCK;
+            let mut bl = vec![(0.0, 0.0); CONV_FFT];
+            let mut br = vec![(0.0, 0.0); CONV_FFT];
+            for i in 0..CONV_BLOCK {
+                if let Some(&v) = ir.left.get(start + i) {
+                    bl[i].0 = v;
+                }
+                if let Some(&v) = ir.right.get(start + i) {
+                    br[i].0 = v;
+                }
+            }
+            fft_in_place(&mut bl, false);
+            fft_in_place(&mut br, false);
+            ir_fft_l.push(bl);
+            ir_fft_r.push(br);
+        }
+
+        let fdl_l = (0..num_parts).map(|_| vec![(0.0, 0.0); CONV_FFT]).collect();
+        let fdl_r = (0..num_parts).map(|_| vec![(0.0, 0.0); CONV_FFT]).collect();
+
+        Self {
+            ir_fft_l,
+            ir_fft_r,
+            fdl_l,
+            fdl_r,
+            fdl_idx: 0,
+            in_l: vec![0.0; CONV_BLOCK],
+            in_r: vec![0.0; CONV_BLOCK],
+            in_pos: 0,
+            out_l: vec![0.0; CONV_BLOCK],
+            out_r: vec![0.0; CONV_BLOCK],
+            overlap_l: vec![0.0; CONV_BLOCK],
+            overlap_r: vec![0.0; CONV_BLOCK],
+            scratch: vec![(0.0, 0.0); CONV_FFT],
+            accum: vec![(0.0, 0.0); CONV_FFT],
+        }
+    }
+
+    pub fn load_path(path: &str) -> Result<Self, String> {
+        let bytes = std::fs::read(path).map_err(|e| format!("Failed to read IR file: {e}"))?;
+        let ir = load_wav_ir(&bytes)?;
+        Ok(Self::from_ir(&ir))
+    }
+
+    pub fn reset(&mut self) {
+        for slot in &mut self.fdl_l {
+            slot.fill((0.0, 0.0));
+        }
+        for slot in &mut self.fdl_r {
+            slot.fill((0.0, 0.0));
+        }
+        self.fdl_idx = 0;
+        self.in_l.fill(0.0);
+        self.in_r.fill(0.0);
+        self.in_pos = 0;
+        self.out_l.fill(0.0);
+        self.out_r.fill(0.0);
+        self.overlap_l.fill(0.0);
+        self.overlap_r.fill(0.0);
+    }
+
+    fn process_block(&mut self) {
+        let parts = self.ir_fft_l.len();
+        if parts == 0 {
+            return;
+        }
+        // Left channel
+        for i in 0..CONV_BLOCK {
+            self.scratch[i] = (self.in_l[i], 0.0);
+            self.scratch[CONV_BLOCK + i] = (0.0, 0.0);
+        }
+        fft_in_place(&mut self.scratch, false);
+        self.fdl_l[self.fdl_idx].copy_from_slice(&self.scratch);
+        self.accum.fill((0.0, 0.0));
+        for p in 0..parts {
+            let slot = (self.fdl_idx + parts - p) % parts;
+            let x = &self.fdl_l[slot];
+            let h = &self.ir_fft_l[p];
+            for k in 0..CONV_FFT {
+                self.accum[k].0 += x[k].0 * h[k].0 - x[k].1 * h[k].1;
+                self.accum[k].1 += x[k].0 * h[k].1 + x[k].1 * h[k].0;
+            }
+        }
+        fft_in_place(&mut self.accum, true);
+        for i in 0..CONV_BLOCK {
+            self.out_l[i] = self.accum[i].0 + self.overlap_l[i];
+            self.overlap_l[i] = self.accum[CONV_BLOCK + i].0;
+        }
+
+        // Right channel
+        for i in 0..CONV_BLOCK {
+            self.scratch[i] = (self.in_r[i], 0.0);
+            self.scratch[CONV_BLOCK + i] = (0.0, 0.0);
+        }
+        fft_in_place(&mut self.scratch, false);
+        self.fdl_r[self.fdl_idx].copy_from_slice(&self.scratch);
+        self.accum.fill((0.0, 0.0));
+        for p in 0..parts {
+            let slot = (self.fdl_idx + parts - p) % parts;
+            let x = &self.fdl_r[slot];
+            let h = &self.ir_fft_r[p];
+            for k in 0..CONV_FFT {
+                self.accum[k].0 += x[k].0 * h[k].0 - x[k].1 * h[k].1;
+                self.accum[k].1 += x[k].0 * h[k].1 + x[k].1 * h[k].0;
+            }
+        }
+        fft_in_place(&mut self.accum, true);
+        for i in 0..CONV_BLOCK {
+            self.out_r[i] = self.accum[i].0 + self.overlap_r[i];
+            self.overlap_r[i] = self.accum[CONV_BLOCK + i].0;
+        }
+
+        self.fdl_idx = (self.fdl_idx + 1) % parts;
+    }
+
+    #[inline]
+    pub fn process_stereo(&mut self, l: f64, r: f64) -> (f64, f64) {
+        let out = (self.out_l[self.in_pos], self.out_r[self.in_pos]);
+        self.in_l[self.in_pos] = l;
+        self.in_r[self.in_pos] = r;
+        self.in_pos += 1;
+        if self.in_pos == CONV_BLOCK {
+            self.process_block();
+            self.in_pos = 0;
+        }
+        out
+    }
+}
+
+/// RMS-based Skip Silence processor with 20 ms windows and click-free fades.
+#[derive(Debug, Clone)]
+pub struct SkipSilenceProcessor {
+    enabled: bool,
+    threshold_lin: f64,
+    min_frames: usize,
+    sample_rate: u32,
+    channels: usize,
+    window_frames: usize,
+    buf: Vec<f64>,
+    silent_frames: usize,
+    skipping: bool,
+    fade_in_remaining: usize,
+    fade_len: usize,
+}
+
+impl SkipSilenceProcessor {
+    pub fn new(enabled: bool, threshold_db: f64, min_ms: u32, sample_rate: u32, channels: usize) -> Self {
+        let sr = sample_rate.max(1);
+        let ch = channels.max(1);
+        let threshold_lin = db_to_linear(threshold_db.clamp(-70.0, -20.0));
+        let min_frames = ((sr as u64) * (min_ms.clamp(100, 3000) as u64) / 1000) as usize;
+        let window_frames = ((sr as usize) * 20 / 1000).max(16);
+        let fade_len = ((sr as usize) * 5 / 1000).max(8);
+        Self {
+            enabled,
+            threshold_lin,
+            min_frames,
+            sample_rate: sr,
+            channels: ch,
+            window_frames,
+            buf: Vec::new(),
+            silent_frames: 0,
+            skipping: false,
+            fade_in_remaining: 0,
+            fade_len,
+        }
+    }
+
+    pub fn configure(&mut self, enabled: bool, threshold_db: f64, min_ms: u32, sample_rate: u32, channels: usize) {
+        let sr = sample_rate.max(1);
+        let ch = channels.max(1);
+        self.enabled = enabled;
+        self.threshold_lin = db_to_linear(threshold_db.clamp(-70.0, -20.0));
+        self.min_frames = ((sr as u64) * (min_ms.clamp(100, 3000) as u64) / 1000) as usize;
+        if self.sample_rate != sr || self.channels != ch {
+            self.sample_rate = sr;
+            self.channels = ch;
+            self.window_frames = ((sr as usize) * 20 / 1000).max(16);
+            self.fade_len = ((sr as usize) * 5 / 1000).max(8);
+            self.reset();
+        }
+    }
+
+    pub fn reset(&mut self) {
+        self.buf.clear();
+        self.silent_frames = 0;
+        self.skipping = false;
+        self.fade_in_remaining = 0;
+    }
+
+    pub fn process_chunk(&mut self, samples: Vec<f64>) -> Vec<f64> {
+        if !self.enabled {
+            return samples;
+        }
+        let ch = self.channels;
+        self.buf.extend_from_slice(&samples);
+        let win_samples = self.window_frames * ch;
+        let mut out = Vec::with_capacity(self.buf.len());
+        let mut offset = 0usize;
+
+        while offset + win_samples <= self.buf.len() {
+            let win = &self.buf[offset..offset + win_samples];
+            let sum_sq: f64 = win.iter().map(|&s| s * s).sum();
+            let rms = (sum_sq / (win.len() as f64)).sqrt();
+            let is_silent = rms < self.threshold_lin;
+
+            if is_silent {
+                self.silent_frames = self.silent_frames.saturating_add(self.window_frames);
+                if self.silent_frames >= self.min_frames {
+                    if !self.skipping {
+                        // Gentle fade-out on the window entering skip mode.
+                        let frames = self.window_frames;
+                        let flen = self.fade_len.min(frames);
+                        for f in 0..frames {
+                            let gain = if f < frames - flen {
+                                1.0
+                            } else {
+                                (frames - 1 - f) as f64 / (flen.max(1) as f64)
+                            };
+                            for c in 0..ch {
+                                out.push(win[f * ch + c] * gain);
+                            }
+                        }
+                        self.skipping = true;
+                    }
+                    // Drop silent window while skipping.
+                } else {
+                    out.extend_from_slice(win);
+                }
+            } else {
+                if self.skipping {
+                    self.fade_in_remaining = self.fade_len;
+                    self.skipping = false;
+                }
+                self.silent_frames = 0;
+                if self.fade_in_remaining > 0 {
+                    for f in 0..self.window_frames {
+                        let gain = if self.fade_in_remaining > 0 {
+                            let done = self.fade_len - self.fade_in_remaining;
+                            self.fade_in_remaining -= 1;
+                            done as f64 / (self.fade_len.max(1) as f64)
+                        } else {
+                            1.0
+                        };
+                        for c in 0..ch {
+                            out.push(win[f * ch + c] * gain);
+                        }
+                    }
+                } else {
+                    out.extend_from_slice(win);
+                }
+            }
+            offset += win_samples;
+        }
+
+        if offset > 0 {
+            self.buf.drain(0..offset);
+        }
+        out
+    }
+}
+
+/// Click-free `f64` cubic Hermite playback speed scaler (`0.5x..=2.0x`).
+#[derive(Debug, Clone)]
+pub struct PlaybackSpeedProcessor {
+    speed: f64,
+    channels: usize,
+    hist: Vec<[f64; 4]>,
+    phase: f64,
+}
+
+impl PlaybackSpeedProcessor {
+    pub fn new(speed: f64, channels: usize) -> Self {
+        let ch = channels.max(1);
+        Self {
+            speed: speed.clamp(0.5, 2.0),
+            channels: ch,
+            hist: vec![[0.0; 4]; ch],
+            phase: 0.0,
+        }
+    }
+
+    pub fn configure(&mut self, speed: f64, channels: usize) {
+        self.speed = speed.clamp(0.5, 2.0);
+        let ch = channels.max(1);
+        if self.channels != ch {
+            self.channels = ch;
+            self.reset();
+        }
+    }
+
+    pub fn reset(&mut self) {
+        self.hist = vec![[0.0; 4]; self.channels.max(1)];
+        self.phase = 0.0;
+    }
+
+    pub fn is_unity(&self) -> bool {
+        (self.speed - 1.0).abs() < 0.005
+    }
+
+    #[inline]
+    fn hermite(y0: f64, y1: f64, y2: f64, y3: f64, t: f64) -> f64 {
+        let c0 = y1;
+        let c1 = 0.5 * (y2 - y0);
+        let c2 = y0 - 2.5 * y1 + 2.0 * y2 - 0.5 * y3;
+        let c3 = 0.5 * (y3 - y0) + 1.5 * (y1 - y2);
+        ((c3 * t + c2) * t + c1) * t + c0
+    }
+
+    pub fn process_chunk(&mut self, samples: Vec<f64>) -> Vec<f64> {
+        if self.is_unity() || samples.is_empty() {
+            return samples;
+        }
+        let ch = self.channels.max(1);
+        let in_frames = samples.len() / ch;
+        let est = ((in_frames as f64) / self.speed).ceil() as usize + 4;
+        let mut out = Vec::with_capacity(est * ch);
+
+        for frame in samples.chunks_exact(ch) {
+            for c in 0..ch {
+                let h = &mut self.hist[c];
+                h[0] = h[1];
+                h[1] = h[2];
+                h[2] = h[3];
+                h[3] = frame[c];
+            }
+            while self.phase < 1.0 {
+                let t = self.phase;
+                for c in 0..ch {
+                    let h = &self.hist[c];
+                    out.push(Self::hermite(h[0], h[1], h[2], h[3], t).clamp(-1.0, 1.0));
+                }
+                self.phase += self.speed;
+            }
+            self.phase -= 1.0;
+        }
+        out
+    }
+}
+
+/// Fast deterministic xorshift64 PRNG for triangular PDF (TPDF) 16-bit dithering.
+#[derive(Debug, Clone)]
+pub struct TpdfDither {
+    state: u64,
+}
+
+impl Default for TpdfDither {
+    fn default() -> Self {
+        Self::new(0x9E37_79B9_7F4A_7C15)
+    }
+}
+
+impl TpdfDither {
+    pub fn new(seed: u64) -> Self {
+        Self {
+            state: if seed == 0 { 0xA5A5_5A5A_1234_5678 } else { seed },
+        }
+    }
+
+    #[inline]
+    fn next_uniform(&mut self) -> f64 {
+        let mut x = self.state;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        self.state = x;
+        // Convert top 53 bits to [-0.5, +0.5]
+        let u = ((x >> 11) as f64) * (1.0 / ((1u64 << 53) as f64));
+        u - 0.5
+    }
+
+    #[inline]
+    pub fn next_tpdf_lsb(&mut self) -> f64 {
+        // Sum of two uniform [-0.5, 0.5] yields triangular PDF in [-1.0, 1.0]
+        self.next_uniform() + self.next_uniform()
+    }
+}
+
+/// Real-time read-only signal monitor tracking Sample Peak Hold, clipping, and NaN/Inf samples.
+#[derive(Debug, Clone, Default)]
+pub struct SignalStats {
+    pub sample_peak_linear: f64,
+    pub clipped_samples: u64,
+    pub invalid_samples: u64,
+}
+
+impl SignalStats {
+    pub fn observe(&mut self, samples: &[f64]) {
+        for &s in samples {
+            if !s.is_finite() {
+                self.invalid_samples = self.invalid_samples.saturating_add(1);
+                continue;
+            }
+            let a = s.abs();
+            if a > self.sample_peak_linear {
+                self.sample_peak_linear = a;
+            }
+            if a > 1.0 {
+                self.clipped_samples = self.clipped_samples.saturating_add(1);
+            }
+        }
+    }
+
+    pub fn peak_dbfs(&self) -> f64 {
+        if self.sample_peak_linear <= 1e-6 {
+            -120.0
+        } else {
+            20.0 * self.sample_peak_linear.log10()
+        }
+    }
+
+    pub fn reset(&mut self) {
+        self.sample_peak_linear = 0.0;
+        self.clipped_samples = 0;
+        self.invalid_samples = 0;
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct DspConfig {
+    pub bit_perfect: bool,
+    pub peq_enabled: bool,
+    pub peq_preamp_db: f64,
+    pub peq_filters: Vec<PeqFilterSpec>,
+    pub replay_gain_db: f64,
+    pub replay_gain_preamp_db: f64,
+    pub digital_volume_db: f64,
+    pub digital_headroom_db: f64,
+    pub tpdf_dither_enabled: bool,
+    pub output_bit_depth: u8,
+    /// -1.0 = full left, 0.0 = center, +1.0 = full right
+    pub channel_balance: f64,
+    pub crossfeed_enabled: bool,
+    pub crossfeed_preset: Bs2bPreset,
+    pub crossfeed_cutoff_hz: f64,
+    pub crossfeed_feed_db: f64,
+    pub convolver_enabled: bool,
+    pub convolver_ir_path: String,
+    pub convolver_ir_name: String,
+    pub skip_silence_enabled: bool,
+    pub skip_silence_threshold_db: f64,
+    pub skip_silence_min_ms: u32,
+    pub crossfade_sec: f64,
+    pub playback_speed: f64,
+}
+
+impl Default for DspConfig {
+    fn default() -> Self {
+        Self {
+            bit_perfect: true,
+            peq_enabled: false,
+            peq_preamp_db: 0.0,
+            peq_filters: Vec::new(),
+            replay_gain_db: 0.0,
+            replay_gain_preamp_db: 0.0,
+            digital_volume_db: 0.0,
+            digital_headroom_db: 0.0,
+            tpdf_dither_enabled: false,
+            output_bit_depth: 24,
+            channel_balance: 0.0,
+            crossfeed_enabled: false,
+            crossfeed_preset: Bs2bPreset::Off,
+            crossfeed_cutoff_hz: 700.0,
+            crossfeed_feed_db: 4.5,
+            convolver_enabled: false,
+            convolver_ir_path: String::new(),
+            convolver_ir_name: String::new(),
+            skip_silence_enabled: false,
+            skip_silence_threshold_db: -45.0,
+            skip_silence_min_ms: 300,
+            crossfade_sec: 0.0,
+            playback_speed: 1.0,
+        }
+    }
+}
+
+pub struct DspPipeline {
+    config: DspConfig,
+    sample_rate: f64,
+    channels: usize,
+    biquads: Vec<BiquadFilter>,
+    preamp_linear: f64,
+    rg_linear: f64,
+    digital_vol_linear: f64,
+    headroom_linear: f64,
+    dither: TpdfDither,
+    gain_left: f64,
+    gain_right: f64,
+    crossfeed: Bs2bCrossfeed,
+    convolver: Option<FirConvolver>,
+    loaded_ir_path: String,
+    skip_silence: SkipSilenceProcessor,
+    speed_proc: PlaybackSpeedProcessor,
+}
+
+impl DspPipeline {
+    pub fn new(config: DspConfig, sample_rate: u32, channels: usize) -> Self {
+        let sr = sample_rate.max(1);
+        let ch = channels.max(1);
+        let mut p = Self {
+            crossfeed: Bs2bCrossfeed::new(
+                config.crossfeed_enabled,
+                config.crossfeed_cutoff_hz,
+                config.crossfeed_feed_db,
+                sr as f64,
+            ),
+            convolver: None,
+            loaded_ir_path: String::new(),
+            skip_silence: SkipSilenceProcessor::new(
+                config.skip_silence_enabled,
+                config.skip_silence_threshold_db,
+                config.skip_silence_min_ms,
+                sr,
+                ch,
+            ),
+            speed_proc: PlaybackSpeedProcessor::new(config.playback_speed, ch),
+            config,
+            sample_rate: sr as f64,
+            channels: ch,
+            biquads: Vec::new(),
+            preamp_linear: 1.0,
+            rg_linear: 1.0,
+            digital_vol_linear: 1.0,
+            headroom_linear: 1.0,
+            dither: TpdfDither::default(),
+            gain_left: 1.0,
+            gain_right: 1.0,
+        };
+        p.rebuild();
+        p
+    }
+
+    pub fn update_config(&mut self, config: DspConfig) {
+        self.config = config;
+        self.rebuild();
+    }
+
+    pub fn set_format(&mut self, sample_rate: u32, channels: usize) {
+        let sr = sample_rate.max(1) as f64;
+        let ch = channels.max(1);
+        if (self.sample_rate - sr).abs() > 0.5 || self.channels != ch {
+            self.sample_rate = sr;
+            self.channels = ch;
+            self.rebuild();
+        }
+    }
+
+    pub fn is_bit_perfect(&self) -> bool {
+        self.config.bit_perfect
+    }
+
+    pub fn active_filter_count(&self) -> usize {
+        if self.config.bit_perfect || !self.config.peq_enabled {
+            0
+        } else {
+            self.biquads.len()
+        }
+    }
+
+    fn rebuild(&mut self) {
+        self.biquads.clear();
+        if self.config.peq_enabled {
+            for spec in &self.config.peq_filters {
+                if spec.enabled {
+                    self.biquads
+                        .push(BiquadFilter::from_spec(spec, self.sample_rate, self.channels));
+                }
+            }
+            self.preamp_linear = db_to_linear(self.config.peq_preamp_db);
+        } else {
+            self.preamp_linear = 1.0;
+        }
+        self.rg_linear = db_to_linear(self.config.replay_gain_db + self.config.replay_gain_preamp_db);
+        self.digital_vol_linear = if self.config.digital_volume_db <= -95.5 {
+            0.0
+        } else if self.config.digital_volume_db < -0.01 {
+            db_to_linear(self.config.digital_volume_db)
+        } else {
+            1.0
+        };
+        let headroom_db = self.config.digital_headroom_db.clamp(-12.0, 0.0);
+        self.headroom_linear = if headroom_db < -0.01 {
+            db_to_linear(headroom_db)
+        } else {
+            1.0
+        };
+        let bal = self.config.channel_balance.clamp(-1.0, 1.0);
+        self.gain_left = if bal > 0.0 { 1.0 - bal } else { 1.0 };
+        self.gain_right = if bal < 0.0 { 1.0 + bal } else { 1.0 };
+
+        let cf_on = self.config.crossfeed_enabled && self.config.crossfeed_preset != Bs2bPreset::Off;
+        self.crossfeed.configure(
+            cf_on,
+            self.config.crossfeed_cutoff_hz,
+            self.config.crossfeed_feed_db,
+            self.sample_rate,
+        );
+
+        if self.config.convolver_enabled && !self.config.convolver_ir_path.is_empty() {
+            if self.loaded_ir_path != self.config.convolver_ir_path {
+                match FirConvolver::load_path(&self.config.convolver_ir_path) {
+                    Ok(c) => {
+                        self.convolver = Some(c);
+                        self.loaded_ir_path = self.config.convolver_ir_path.clone();
+                    }
+                    Err(_) => {
+                        self.convolver = None;
+                        self.loaded_ir_path.clear();
+                    }
+                }
+            }
+        } else {
+            self.convolver = None;
+            self.loaded_ir_path.clear();
+        }
+
+        self.skip_silence.configure(
+            self.config.skip_silence_enabled,
+            self.config.skip_silence_threshold_db,
+            self.config.skip_silence_min_ms,
+            self.sample_rate as u32,
+            self.channels,
+        );
+        self.speed_proc
+            .configure(self.config.playback_speed, self.channels);
+    }
+
+    pub fn reset(&mut self) {
+        for bq in &mut self.biquads {
+            bq.reset();
+        }
+        self.crossfeed.reset();
+        if let Some(conv) = &mut self.convolver {
+            conv.reset();
+        }
+        self.skip_silence.reset();
+        self.speed_proc.reset();
+    }
+
+    /// Processes interleaved `f64` samples in place.
+    /// When `bit_perfect == true`, returns immediately without touching a single bit.
+    pub fn process_interleaved_f64(&mut self, samples: &mut [f64]) {
+        if self.config.bit_perfect {
+            return;
+        }
+        let ch_count = self.channels;
+        let combined_gain =
+            self.preamp_linear * self.rg_linear * self.digital_vol_linear * self.headroom_linear;
+        let apply_tpdf_16 =
+            self.config.tpdf_dither_enabled && self.config.output_bit_depth == 16;
+        const LSB_16: f64 = 1.0 / 32_768.0;
+
+        for frame in samples.chunks_exact_mut(ch_count) {
+            for (ch, s) in frame.iter_mut().enumerate() {
+                let mut v = *s * combined_gain;
+                if self.config.peq_enabled {
+                    for bq in &mut self.biquads {
+                        v = bq.process_sample(ch, v);
+                    }
+                }
+                *s = v;
+            }
+            if ch_count >= 2 {
+                let (mut l, mut r) = self.crossfeed.process_stereo(frame[0], frame[1]);
+                if let Some(conv) = &mut self.convolver {
+                    let (cl, cr) = conv.process_stereo(l, r);
+                    l = cl;
+                    r = cr;
+                }
+                let mut out_l = l * self.gain_left;
+                let mut out_r = r * self.gain_right;
+                if apply_tpdf_16 {
+                    out_l += self.dither.next_tpdf_lsb() * LSB_16;
+                    out_r += self.dither.next_tpdf_lsb() * LSB_16;
+                }
+                frame[0] = out_l.clamp(-1.0, 1.0);
+                frame[1] = out_r.clamp(-1.0, 1.0);
+                for s in frame.iter_mut().skip(2) {
+                    let mut v = *s;
+                    if apply_tpdf_16 {
+                        v += self.dither.next_tpdf_lsb() * LSB_16;
+                    }
+                    *s = v.clamp(-1.0, 1.0);
+                }
+            } else {
+                let mut v = frame[0];
+                if apply_tpdf_16 {
+                    v += self.dither.next_tpdf_lsb() * LSB_16;
+                }
+                frame[0] = v.clamp(-1.0, 1.0);
+            }
+        }
+    }
+
+    /// Applies time-domain DSP (Skip Silence and Playback Speed).
+    /// When `bit_perfect == true`, returns the original buffer untouched.
+    pub fn apply_time_dsp(&mut self, samples: Vec<f64>) -> Vec<f64> {
+        if self.config.bit_perfect {
+            return samples;
+        }
+        let after_silence = self.skip_silence.process_chunk(samples);
+        self.speed_proc.process_chunk(after_silence)
+    }
+
+    /// Byte-level Bit-Perfect check: returns `true` if raw bytes must pass completely unmodified.
+    pub fn should_bypass_raw(&self) -> bool {
+        self.config.bit_perfect
+    }
+}
+
+/// DoP (DSD over PCM) packer: encapsulates 16 bits of DSD per channel inside 24-bit PCM samples
+/// using alternating `0x05` / `0xFA` markers in the MSB byte (DSD v1.1 standard).
+#[derive(Debug, Clone)]
+pub struct DopPacker {
+    channels: usize,
+    marker_toggle: bool,
+}
+
+impl DopPacker {
+    pub fn new(channels: usize) -> Self {
+        Self {
+            channels: channels.max(1),
+            marker_toggle: false,
+        }
+    }
+
+    pub fn reset(&mut self) {
+        self.marker_toggle = false;
+    }
+
+    /// Packs interleaved MSB-first DSD bytes (`2 * channels` bytes per DoP frame) into
+    /// signed 32-bit PCM words carrying the 24-bit DoP sample in bits [23:0] (or shifted left 8
+    /// if `left_align_32` is true for 32-bit USB slots).
+    pub fn pack_frames(
+        &mut self,
+        dsd_interleaved: &[u8],
+        out_i32: &mut Vec<i32>,
+        left_align_32: bool,
+    ) -> usize {
+        let ch = self.channels;
+        let bytes_per_dop_frame = ch * 2;
+        let dop_frames = dsd_interleaved.len() / bytes_per_dop_frame;
+        out_i32.clear();
+        out_i32.reserve(dop_frames * ch);
+
+        for f in 0..dop_frames {
+            let marker: u32 = if self.marker_toggle { 0xFA } else { 0x05 };
+            self.marker_toggle = !self.marker_toggle;
+            let base = f * bytes_per_dop_frame;
+            for c in 0..ch {
+                let dsd_msb = dsd_interleaved[base + c] as u32;
+                let dsd_lsb = dsd_interleaved[base + ch + c] as u32;
+                let dop24 = (marker << 16) | (dsd_msb << 8) | dsd_lsb;
+                let sample = if left_align_32 {
+                    (dop24 << 8) as i32
+                } else {
+                    let shifted = (dop24 << 8) as i32;
+                    shifted >> 8
+                };
+                out_i32.push(sample);
+            }
+        }
+        dop_frames
+    }
+}
+
+/// 440 Hz pure sine wave test tone generator (in `f64`, safe -12 dBFS level).
+#[derive(Debug, Clone)]
+pub struct SineTestTone {
+    freq_hz: f64,
+    sample_rate: f64,
+    amplitude: f64,
+    phase: f64,
+}
+
+impl SineTestTone {
+    pub fn new(freq_hz: f64, sample_rate: u32, dbfs: f64) -> Self {
+        Self {
+            freq_hz,
+            sample_rate: sample_rate.max(1) as f64,
+            amplitude: db_to_linear(dbfs).clamp(0.0, 0.9),
+            phase: 0.0,
+        }
+    }
+
+    pub fn set_sample_rate(&mut self, sample_rate: u32) {
+        self.sample_rate = sample_rate.max(1) as f64;
+    }
+
+    pub fn fill_interleaved_f64(&mut self, out: &mut [f64], channels: usize) {
+        let ch = channels.max(1);
+        let inc = 2.0 * PI * self.freq_hz / self.sample_rate;
+        for frame in out.chunks_exact_mut(ch) {
+            let v = (self.phase).sin() * self.amplitude;
+            self.phase = (self.phase + inc) % (2.0 * PI);
+            for s in frame.iter_mut() {
+                *s = v;
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn build_pcm16_wav(sample_rate: u32, channels: u16, samples: &[i16]) -> Vec<u8> {
+        let data_len = (samples.len() * 2) as u32;
+        let riff_len = 36 + data_len;
+        let byte_rate = sample_rate * channels as u32 * 2;
+        let block_align = channels * 2;
+        let mut out = Vec::with_capacity(44 + data_len as usize);
+        out.extend_from_slice(b"RIFF");
+        out.extend_from_slice(&riff_len.to_le_bytes());
+        out.extend_from_slice(b"WAVE");
+        out.extend_from_slice(b"fmt ");
+        out.extend_from_slice(&16u32.to_le_bytes());
+        out.extend_from_slice(&1u16.to_le_bytes());
+        out.extend_from_slice(&channels.to_le_bytes());
+        out.extend_from_slice(&sample_rate.to_le_bytes());
+        out.extend_from_slice(&byte_rate.to_le_bytes());
+        out.extend_from_slice(&block_align.to_le_bytes());
+        out.extend_from_slice(&16u16.to_le_bytes());
+        out.extend_from_slice(b"data");
+        out.extend_from_slice(&data_len.to_le_bytes());
+        for &s in samples {
+            out.extend_from_slice(&s.to_le_bytes());
+        }
+        out
+    }
+
+    #[test]
+    fn parses_autoeq_equalizerapo_preset() {
+        let text = r#"
+            # AutoEQ preset for IEM
+            Preamp: -6.2 dB
+            Filter 1: ON LSC Fc 105 Hz Gain 3.8 dB Q 0.70
+            Filter 2: ON PK Fc 250 Hz Gain -1.5 dB Q 1.20
+            Filter 3: OFF PK Fc 1000 Hz Gain 5.0 dB Q 2.00
+            Filter 4: ON HSC Fc 10000 Hz Gain -2.1 dB Q 0.71
+            Filter 5: ON LP Fc 18000 Hz Gain 0.0 dB Q 0.707
+        "#;
+        let preset = parse_autoeq_preset(text).expect("parse autoeq");
+        assert!((preset.preamp_db - (-6.2)).abs() < 1e-9);
+        assert_eq!(preset.filters.len(), 5);
+        assert_eq!(preset.filters[0].filter_type, FilterType::LowShelf);
+        assert!(preset.filters[0].enabled);
+        assert!(!preset.filters[2].enabled);
+        assert_eq!(preset.filters[3].filter_type, FilterType::HighShelf);
+        assert_eq!(preset.filters[4].filter_type, FilterType::LowPass);
+    }
+
+    #[test]
+    fn rejects_empty_or_malformed_preset() {
+        assert!(parse_autoeq_preset("# only comment\n\n").is_err());
+        assert!(parse_autoeq_preset("Filter 1: ON XYZ Fc 100 Hz Gain 1 dB Q 1").is_err());
+    }
+
+    #[test]
+    fn bit_perfect_is_exact_identity() {
+        let cfg = DspConfig {
+            bit_perfect: true,
+            peq_enabled: true,
+            peq_preamp_db: -12.0,
+            peq_filters: vec![PeqFilterSpec {
+                enabled: true,
+                filter_type: FilterType::Peaking,
+                freq_hz: 1000.0,
+                gain_db: 9.0,
+                q: 1.0,
+            }],
+            replay_gain_db: -6.0,
+            replay_gain_preamp_db: -3.0,
+            digital_volume_db: -10.0,
+            channel_balance: 0.75,
+            crossfeed_enabled: true,
+            crossfeed_preset: Bs2bPreset::ChuMoy,
+            skip_silence_enabled: true,
+            playback_speed: 1.5,
+            ..DspConfig::default()
+        };
+        let mut dsp = DspPipeline::new(cfg, 48_000, 2);
+        let original = vec![0.123456789, -0.987654321, 0.5, -0.25, 0.0, 0.75];
+        let mut buf = original.clone();
+        dsp.process_interleaved_f64(&mut buf);
+        for (a, b) in original.iter().zip(buf.iter()) {
+            assert_eq!(a.to_bits(), b.to_bits());
+        }
+        let time_out = dsp.apply_time_dsp(original.clone());
+        assert_eq!(time_out.len(), original.len());
+        assert_eq!(dsp.active_filter_count(), 0);
+    }
+
+    #[test]
+    fn peq_and_balance_and_replaygain_apply_when_not_bit_perfect() {
+        let cfg = DspConfig {
+            bit_perfect: false,
+            peq_enabled: true,
+            peq_preamp_db: -6.0,
+            peq_filters: vec![PeqFilterSpec {
+                enabled: true,
+                filter_type: FilterType::Peaking,
+                freq_hz: 1000.0,
+                gain_db: 6.0,
+                q: 1.0,
+            }],
+            channel_balance: 0.5,
+            ..DspConfig::default()
+        };
+        let mut dsp = DspPipeline::new(cfg, 48_000, 2);
+        let mut buf = vec![0.5, 0.5, -0.5, -0.5, 0.25, 0.25];
+        dsp.process_interleaved_f64(&mut buf);
+        assert_eq!(dsp.active_filter_count(), 1);
+        assert!(buf[1].abs() > buf[0].abs());
+    }
+
+    #[test]
+    fn bs2b_crossfeed_blends_channels_and_bypasses_in_bit_perfect() {
+        let mut cf = Bs2bCrossfeed::new(true, 700.0, 4.5, 48_000.0);
+        let mut last = (0.0, 0.0);
+        for _ in 0..4000 {
+            last = cf.process_stereo(1.0, 0.0);
+        }
+        assert!(last.1 > 0.25, "expected right bleed from left DC, got {}", last.1);
+        assert!((last.0 + last.1 - 1.0).abs() < 1e-4, "expected unity sum, got {}", last.0 + last.1);
+
+        let cfg = DspConfig {
+            bit_perfect: true,
+            crossfeed_enabled: true,
+            crossfeed_preset: Bs2bPreset::JanMeier,
+            ..DspConfig::default()
+        };
+        let mut dsp = DspPipeline::new(cfg, 48_000, 2);
+        let mut buf = vec![1.0, 0.0, 1.0, 0.0];
+        dsp.process_interleaved_f64(&mut buf);
+        assert_eq!(buf[1], 0.0);
+    }
+
+    #[test]
+    fn convolver_loads_wav_ir_and_convolves_impulse() {
+        // Dirac delta at sample 0 with gain 0.5
+        let mut ir_samples = vec![0i16; 64];
+        ir_samples[0] = 16_384; // ~0.5
+        let wav = build_pcm16_wav(48_000, 1, &ir_samples);
+        let ir = load_wav_ir(&wav).expect("load wav ir");
+        assert_eq!(ir.sample_rate, 48_000);
+        assert_eq!(ir.left.len(), 64);
+        assert!((ir.left[0] - 0.5).abs() < 1e-3);
+
+        let mut conv = FirConvolver::from_ir(&ir);
+        let mut out_l = Vec::new();
+        for i in 0..(CONV_BLOCK * 3) {
+            let x = if i == 10 { 0.8 } else { 0.0 };
+            let (yl, _) = conv.process_stereo(x, x);
+            out_l.push(yl);
+        }
+        // Output appears delayed by one block due to block overlap-add
+        let expected_idx = CONV_BLOCK + 10;
+        assert!(
+            (out_l[expected_idx] - 0.4).abs() < 1e-2,
+            "expected ~0.4 at {expected_idx}, got {}",
+            out_l[expected_idx]
+        );
+    }
+
+    #[test]
+    fn skip_silence_drops_long_silence_and_keeps_audio() {
+        let mut proc = SkipSilenceProcessor::new(true, -40.0, 200, 48_000, 2);
+        // 0.8s of silence followed by 0.1s of tone
+        let mut input = vec![0.0f64; 38_400 * 2];
+        for i in 0..4_800 {
+            let s = (2.0 * PI * 440.0 * (i as f64) / 48_000.0).sin() * 0.5;
+            input.push(s);
+            input.push(s);
+        }
+        let out = proc.process_chunk(input.clone());
+        // Expect 200ms allowed silence (19200 samples) + 100ms tone (9600 samples) = 28800 samples.
+        assert!(out.len() < input.len() / 2, "expected silence trimmed: {} vs {}", out.len(), input.len());
+        let peak = out.iter().fold(0.0f64, |m, v| m.max(v.abs()));
+        assert!(peak > 0.3, "expected tone preserved, peak={peak}");
+    }
+
+    #[test]
+    fn playback_speed_scales_length_and_bypasses_in_bit_perfect() {
+        let mut sp = PlaybackSpeedProcessor::new(2.0, 2);
+        let input: Vec<f64> = (0..1000).flat_map(|i| {
+            let v = (i as f64 * 0.05).sin() * 0.5;
+            [v, v]
+        }).collect();
+        let out = sp.process_chunk(input.clone());
+        let out_frames = out.len() / 2;
+        assert!((490..=510).contains(&out_frames), "expected ~500 frames at 2x, got {out_frames}");
+
+        let cfg = DspConfig {
+            bit_perfect: true,
+            playback_speed: 2.0,
+            ..DspConfig::default()
+        };
+        let mut dsp = DspPipeline::new(cfg, 48_000, 2);
+        let bp_out = dsp.apply_time_dsp(input.clone());
+        assert_eq!(bp_out.len(), input.len());
+    }
+
+    #[test]
+    fn dop_packer_alternates_0x05_and_0xfa_markers() {
+        let mut packer = DopPacker::new(2);
+        let dsd = [
+            0x11, 0x22, 0x33, 0x44,
+            0x55, 0x66, 0x77, 0x88,
+            0x99, 0xAA, 0xBB, 0xCC,
+        ];
+        let mut out = Vec::new();
+        let n = packer.pack_frames(&dsd, &mut out, false);
+        assert_eq!(n, 3);
+        assert_eq!(out[0] as u32 & 0x00FF_FFFF, 0x0005_1133);
+        assert_eq!(out[1] as u32 & 0x00FF_FFFF, 0x0005_2244);
+        assert_eq!(out[2] as u32 & 0x00FF_FFFF, 0x00FA_5577);
+        assert_eq!(out[3] as u32 & 0x00FF_FFFF, 0x00FA_6688);
+        assert_eq!(out[4] as u32 & 0x00FF_FFFF, 0x0005_99BB);
+        assert_eq!(out[5] as u32 & 0x00FF_FFFF, 0x0005_AACC);
+    }
+
+    #[test]
+    fn sine_test_tone_generates_440hz_safe_level() {
+        let mut tone = SineTestTone::new(440.0, 48_000, -12.0);
+        let mut buf = vec![0.0; 48_000 * 2];
+        tone.fill_interleaved_f64(&mut buf, 2);
+        let peak = buf.iter().fold(0.0f64, |m, v| m.max(v.abs()));
+        let expected_amp = db_to_linear(-12.0);
+        assert!((peak - expected_amp).abs() < 0.01);
+        let crossings = (1..48_000)
+            .filter(|&i| buf[(i - 1) * 2] <= 0.0 && buf[i * 2] > 0.0)
+            .count();
+        assert!((439..=441).contains(&crossings), "crossings={crossings}");
+    }
+
+    #[test]
+    fn digital_headroom_attenuates_and_bypasses_in_bit_perfect() {
+        let mut dsp_on = DspPipeline::new(
+            DspConfig {
+                bit_perfect: false,
+                digital_headroom_db: -6.0,
+                ..DspConfig::default()
+            },
+            48_000,
+            2,
+        );
+        let mut samples = vec![0.8f64, -0.8f64, 0.5f64, -0.5f64];
+        dsp_on.process_interleaved_f64(&mut samples);
+        let expected = 0.8 * db_to_linear(-6.0);
+        assert!((samples[0] - expected).abs() < 1e-6);
+        assert!((samples[1] + expected).abs() < 1e-6);
+
+        let mut dsp_bp = DspPipeline::new(
+            DspConfig {
+                bit_perfect: true,
+                digital_headroom_db: -6.0,
+                ..DspConfig::default()
+            },
+            48_000,
+            2,
+        );
+        let orig = vec![0.8f64, -0.8f64, 0.5f64, -0.5f64];
+        let mut bp_samples = orig.clone();
+        dsp_bp.process_interleaved_f64(&mut bp_samples);
+        assert_eq!(bp_samples, orig);
+    }
+
+    #[test]
+    fn tpdf_dither_adds_sub_lsb_noise_on_16bit_and_bypasses_in_bit_perfect() {
+        let mut dsp = DspPipeline::new(
+            DspConfig {
+                bit_perfect: false,
+                tpdf_dither_enabled: true,
+                output_bit_depth: 16,
+                ..DspConfig::default()
+            },
+            48_000,
+            2,
+        );
+        let mut buf = vec![0.0f64; 256];
+        dsp.process_interleaved_f64(&mut buf);
+        let max_abs = buf.iter().fold(0.0f64, |m, v| m.max(v.abs()));
+        assert!(max_abs > 0.0, "expected non-zero TPDF dither");
+        assert!(max_abs <= (1.0 / 32_768.0) + 1e-12, "dither exceeded 1 LSB: {max_abs}");
+
+        let mut dsp_bp = DspPipeline::new(
+            DspConfig {
+                bit_perfect: true,
+                tpdf_dither_enabled: true,
+                output_bit_depth: 16,
+                ..DspConfig::default()
+            },
+            48_000,
+            2,
+        );
+        let mut bp_buf = vec![0.0f64; 256];
+        dsp_bp.process_interleaved_f64(&mut bp_buf);
+        assert!(bp_buf.iter().all(|&v| v == 0.0));
+    }
+
+    #[test]
+    fn signal_stats_tracks_peak_clipping_and_invalid_samples_and_resets() {
+        let mut stats = SignalStats::default();
+        stats.observe(&[0.5, -0.75, 1.25, f64::NAN, f64::INFINITY, -1.1]);
+        assert!((stats.sample_peak_linear - 1.25).abs() < 1e-9);
+        assert!(stats.peak_dbfs() > 1.8 && stats.peak_dbfs() < 2.1);
+        assert_eq!(stats.clipped_samples, 2);
+        assert_eq!(stats.invalid_samples, 2);
+        stats.reset();
+        assert_eq!(stats.clipped_samples, 0);
+        assert_eq!(stats.invalid_samples, 0);
+        assert_eq!(stats.peak_dbfs(), -120.0);
+    }
+}

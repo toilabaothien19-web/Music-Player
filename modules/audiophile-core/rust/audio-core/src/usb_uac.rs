@@ -1,0 +1,913 @@
+//! UAC1 (1.00) and UAC2 (2.00) USB descriptor parser and asynchronous feedback rate math.
+//!
+//! Operates directly on raw USB configuration descriptor bytes returned by
+//! `UsbDeviceConnection.getRawDescriptors()` on Android. Pure `std` implementation
+//! so unit tests run both on host and in CI without external crates.
+
+use std::fmt::Write as _;
+
+pub const USB_DESC_DEVICE: u8 = 0x01;
+pub const USB_DESC_CONFIG: u8 = 0x02;
+pub const USB_DESC_INTERFACE: u8 = 0x04;
+pub const USB_DESC_ENDPOINT: u8 = 0x05;
+pub const USB_DESC_IAD: u8 = 0x0B;
+pub const USB_DESC_CS_INTERFACE: u8 = 0x24;
+pub const USB_DESC_CS_ENDPOINT: u8 = 0x25;
+
+pub const USB_CLASS_AUDIO: u8 = 0x01;
+pub const USB_SUBCLASS_AUDIOCONTROL: u8 = 0x01;
+pub const USB_SUBCLASS_AUDIOSTREAMING: u8 = 0x02;
+
+// AudioControl CS_INTERFACE subtypes
+pub const AC_HEADER: u8 = 0x01;
+pub const AC_INPUT_TERMINAL: u8 = 0x02;
+pub const AC_OUTPUT_TERMINAL: u8 = 0x03;
+pub const AC_FEATURE_UNIT: u8 = 0x06;
+pub const AC_CLOCK_SOURCE: u8 = 0x0A;
+pub const AC_CLOCK_SELECTOR: u8 = 0x0B;
+
+// AudioStreaming CS_INTERFACE subtypes
+pub const AS_GENERAL: u8 = 0x01;
+pub const AS_FORMAT_TYPE: u8 = 0x02;
+
+// UAC2 format bits / UAC1 format tags
+pub const UAC1_FORMAT_PCM: u16 = 0x0001;
+pub const UAC1_FORMAT_DSD: u16 = 0x0010;
+pub const UAC2_FORMAT_PCM: u32 = 0x0000_0001;
+pub const UAC2_FORMAT_RAW_DATA: u32 = 0x8000_0000;
+pub const UAC2_FORMAT_DSD_NATIVE_BIT: u32 = 0x0000_0004;
+pub const UAC2_FORMAT_DSD_DOP_BIT: u32 = 0x0000_0010;
+
+// Endpoint attributes
+pub const EP_TYPE_MASK: u8 = 0x03;
+pub const EP_TYPE_ISOCH: u8 = 0x01;
+pub const EP_SYNC_MASK: u8 = 0x0C;
+pub const EP_SYNC_NONE: u8 = 0x00;
+pub const EP_SYNC_ASYNC: u8 = 0x04;
+pub const EP_SYNC_ADAPTIVE: u8 = 0x08;
+pub const EP_SYNC_SYNC: u8 = 0x0C;
+pub const EP_USAGE_MASK: u8 = 0x30;
+pub const EP_USAGE_DATA: u8 = 0x00;
+pub const EP_USAGE_FEEDBACK: u8 = 0x10;
+pub const EP_USAGE_IMPLICIT_FEEDBACK: u8 = 0x20;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UacVersion {
+    Uac1,
+    Uac2,
+}
+
+impl UacVersion {
+    pub fn label(&self) -> &'static str {
+        match self {
+            UacVersion::Uac1 => "UAC1 (1.0)",
+            UacVersion::Uac2 => "UAC2 (2.0)",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SyncType {
+    None,
+    Asynchronous,
+    Adaptive,
+    Synchronous,
+}
+
+impl SyncType {
+    fn from_bm_attributes(attr: u8) -> Self {
+        match attr & EP_SYNC_MASK {
+            EP_SYNC_ASYNC => SyncType::Asynchronous,
+            EP_SYNC_ADAPTIVE => SyncType::Adaptive,
+            EP_SYNC_SYNC => SyncType::Synchronous,
+            _ => SyncType::None,
+        }
+    }
+
+    pub fn label(&self) -> &'static str {
+        match self {
+            SyncType::None => "None",
+            SyncType::Asynchronous => "Async",
+            SyncType::Adaptive => "Adaptive",
+            SyncType::Synchronous => "Sync",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClockSource {
+    pub id: u8,
+    pub attributes: u8,
+    pub controls: u8,
+    pub assoc_terminal: u8,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FeatureUnit {
+    pub id: u8,
+    pub source_id: u8,
+    pub has_mute: bool,
+    pub has_volume: bool,
+    pub channels: u8,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IsoEndpoint {
+    pub address: u8,
+    pub is_in: bool,
+    pub max_packet_size: u16,
+    pub interval: u8,
+    pub sync_type: SyncType,
+    pub is_feedback: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SampleRateRange {
+    pub min: u32,
+    pub max: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AudioStreamingAltSetting {
+    pub interface_num: u8,
+    pub alt_setting: u8,
+    pub terminal_link: u8,
+    pub channels: u8,
+    pub subslot_size: u8,
+    pub bit_resolution: u8,
+    pub format_type: u8,
+    pub format_tag: u32,
+    pub is_raw_dsd: bool,
+    pub discrete_rates: Vec<u32>,
+    pub rate_ranges: Vec<SampleRateRange>,
+    pub out_endpoint: Option<IsoEndpoint>,
+    pub feedback_endpoint: Option<IsoEndpoint>,
+}
+
+impl AudioStreamingAltSetting {
+    pub fn supports_rate(&self, rate: u32) -> bool {
+        if self.discrete_rates.is_empty() && self.rate_ranges.is_empty() {
+            // UAC2 relies on Clock Source RANGE queries when rates are not enumerated in descriptors.
+            return true;
+        }
+        if self.discrete_rates.contains(&rate) {
+            return true;
+        }
+        self.rate_ranges.iter().any(|r| rate >= r.min && rate <= r.max)
+    }
+
+    pub fn effective_bits(&self) -> u8 {
+        if self.bit_resolution > 0 {
+            self.bit_resolution
+        } else {
+            self.subslot_size.saturating_mul(8)
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UsbAudioDescriptor {
+    pub version: UacVersion,
+    pub ac_interface: u8,
+    pub clock_sources: Vec<ClockSource>,
+    pub feature_units: Vec<FeatureUnit>,
+    pub alt_settings: Vec<AudioStreamingAltSetting>,
+}
+
+impl UsbAudioDescriptor {
+    /// Selects the best matching AudioStreaming alt-setting for a target sample rate and bit depth.
+    /// Priority: Raw DSD (when `want_dsd`), exact/higher subslot PCM (`32 > 24 > 16`).
+    pub fn select_alt_setting(
+        &self,
+        sample_rate: u32,
+        bit_depth: u8,
+        want_dsd: bool,
+    ) -> Option<&AudioStreamingAltSetting> {
+        let candidates: Vec<&AudioStreamingAltSetting> = self
+            .alt_settings
+            .iter()
+            .filter(|alt| alt.out_endpoint.is_some() && alt.supports_rate(sample_rate))
+            .collect();
+
+        if candidates.is_empty() {
+            return None;
+        }
+
+        if want_dsd {
+            if let Some(dsd_alt) = candidates.iter().copied().find(|a| a.is_raw_dsd) {
+                return Some(dsd_alt);
+            }
+        }
+
+        // Prefer non-DSD PCM alt settings matching or exceeding desired bit depth.
+        let mut pcm: Vec<&AudioStreamingAltSetting> = candidates
+            .into_iter()
+            .filter(|a| !a.is_raw_dsd)
+            .collect();
+        if pcm.is_empty() {
+            return None;
+        }
+
+        pcm.sort_by_key(|a| {
+            let bits = a.effective_bits();
+            let enough_bits = if bits >= bit_depth { 0u8 } else { 1u8 };
+            let exact_bits = if bits == bit_depth { 0u8 } else { 1u8 };
+            let prefer_async = match a.out_endpoint.as_ref().map(|e| e.sync_type) {
+                Some(SyncType::Asynchronous) => 0u8,
+                _ => 1u8,
+            };
+            (enough_bits, exact_bits, std::cmp::Reverse(a.subslot_size), prefer_async)
+        });
+
+        pcm.into_iter().next()
+    }
+
+    pub fn primary_clock_source_id(&self) -> Option<u8> {
+        self.clock_sources.first().map(|c| c.id)
+    }
+
+    pub fn primary_volume_feature_unit(&self) -> Option<&FeatureUnit> {
+        self.feature_units
+            .iter()
+            .find(|fu| fu.has_volume)
+            .or_else(|| self.feature_units.first())
+    }
+
+    pub fn has_volume_control(&self) -> bool {
+        self.feature_units.iter().any(|fu| fu.has_volume)
+    }
+
+    /// Formats a human-readable UAC descriptor tree for the Diagnostics screen.
+    pub fn format_descriptor_tree(&self) -> String {
+        let mut out = String::new();
+        let _ = writeln!(out, "USB Audio Device: {}", self.version.label());
+        let _ = writeln!(out, "├─ AudioControl IF #{}", self.ac_interface);
+
+        for cs in &self.clock_sources {
+            let _ = writeln!(
+                out,
+                "│  ├─ ClockSource ID={} attr=0x{:02X} ctrl=0x{:02X} assocTerm={}",
+                cs.id, cs.attributes, cs.controls, cs.assoc_terminal
+            );
+        }
+
+        for fu in &self.feature_units {
+            let _ = writeln!(
+                out,
+                "│  ├─ FeatureUnit ID={} src={} ch={} mute={} vol={}",
+                fu.id, fu.source_id, fu.channels, fu.has_mute, fu.has_volume
+            );
+        }
+
+        for (idx, alt) in self.alt_settings.iter().enumerate() {
+            let branch = if idx + 1 == self.alt_settings.len() { "└─" } else { "├─" };
+            let kind = if alt.is_raw_dsd { "Raw DSD" } else { "PCM" };
+            let _ = writeln!(
+                out,
+                "{} AS IF #{} Alt {} [{}] {}ch {}-bit (subslot {}B) term={} tag=0x{:08X}",
+                branch,
+                alt.interface_num,
+                alt.alt_setting,
+                kind,
+                alt.channels,
+                alt.bit_resolution,
+                alt.subslot_size,
+                alt.terminal_link,
+                alt.format_tag
+            );
+            let pad = if idx + 1 == self.alt_settings.len() { "   " } else { "│  " };
+            if !alt.discrete_rates.is_empty() {
+                let rates: Vec<String> = alt.discrete_rates.iter().map(|r| r.to_string()).collect();
+                let _ = writeln!(out, "{}├─ Rates: [{}] Hz", pad, rates.join(", "));
+            } else if !alt.rate_ranges.is_empty() {
+                let ranges: Vec<String> = alt
+                    .rate_ranges
+                    .iter()
+                    .map(|r| format!("{}-{}", r.min, r.max))
+                    .collect();
+                let _ = writeln!(out, "{}├─ Rate Ranges: [{}] Hz", pad, ranges.join(", "));
+            } else {
+                let _ = writeln!(out, "{}├─ Rates: (queried via Clock Source RANGE)", pad);
+            }
+            if let Some(ep) = &alt.out_endpoint {
+                let _ = writeln!(
+                    out,
+                    "{}├─ OUT EP 0x{:02X} maxPkt={} bInterval={} sync={}",
+                    pad,
+                    ep.address,
+                    ep.max_packet_size,
+                    ep.interval,
+                    ep.sync_type.label()
+                );
+            }
+            if let Some(fb) = &alt.feedback_endpoint {
+                let _ = writeln!(
+                    out,
+                    "{}└─ FB  IN EP 0x{:02X} maxPkt={} bInterval={}",
+                    pad, fb.address, fb.max_packet_size, fb.interval
+                );
+            }
+        }
+
+        out
+    }
+}
+
+/// Parses raw USB descriptors (starting from Device or Config descriptor) into a structured
+/// UAC1/UAC2 descriptor model.
+pub fn parse_usb_descriptors(raw: &[u8]) -> Result<UsbAudioDescriptor, String> {
+    if raw.len() < 2 {
+        return Err("USB rawDescriptors buffer is too short".to_string());
+    }
+
+    let mut version = UacVersion::Uac1;
+    let mut ac_interface: Option<u8> = None;
+    let mut clock_sources = Vec::new();
+    let mut feature_units = Vec::new();
+    let mut alt_settings: Vec<AudioStreamingAltSetting> = Vec::new();
+
+    let mut cur_class: u8 = 0;
+    let mut cur_subclass: u8 = 0;
+    let mut cur_as_idx: Option<usize> = None;
+    let mut config_seen: u32 = 0;
+
+    let mut pos = 0usize;
+    while pos + 2 <= raw.len() {
+        let len = raw[pos] as usize;
+        if len < 2 || pos + len > raw.len() {
+            break;
+        }
+        let desc_type = raw[pos + 1];
+        let d = &raw[pos..pos + len];
+
+        if desc_type == USB_DESC_CONFIG {
+            config_seen += 1;
+            if config_seen > 1
+                && (!alt_settings.is_empty()
+                    || !clock_sources.is_empty()
+                    || !feature_units.is_empty())
+            {
+                break;
+            }
+            pos += len;
+            continue;
+        }
+
+        match desc_type {
+            USB_DESC_INTERFACE if d.len() >= 9 => {
+                let cur_if_num = d[2];
+                let cur_alt_num = d[3];
+                cur_class = d[5];
+                cur_subclass = d[6];
+                let cur_protocol = d[7];
+
+                if cur_class == USB_CLASS_AUDIO && cur_protocol == 0x20 {
+                    version = UacVersion::Uac2;
+                }
+
+                if cur_class == USB_CLASS_AUDIO && cur_subclass == USB_SUBCLASS_AUDIOCONTROL {
+                    if ac_interface.is_none() {
+                        ac_interface = Some(cur_if_num);
+                    }
+                    cur_as_idx = None;
+                } else if cur_class == USB_CLASS_AUDIO
+                    && cur_subclass == USB_SUBCLASS_AUDIOSTREAMING
+                {
+                    if cur_alt_num > 0 {
+                        let idx = alt_settings.len();
+                        alt_settings.push(AudioStreamingAltSetting {
+                            interface_num: cur_if_num,
+                            alt_setting: cur_alt_num,
+                            terminal_link: 0,
+                            channels: 2,
+                            subslot_size: 2,
+                            bit_resolution: 16,
+                            format_type: 1,
+                            format_tag: 0,
+                            is_raw_dsd: false,
+                            discrete_rates: Vec::new(),
+                            rate_ranges: Vec::new(),
+                            out_endpoint: None,
+                            feedback_endpoint: None,
+                        });
+                        cur_as_idx = Some(idx);
+                    } else {
+                        cur_as_idx = None;
+                    }
+                } else {
+                    cur_as_idx = None;
+                }
+            }
+            USB_DESC_CS_INTERFACE if d.len() >= 3 && cur_class == USB_CLASS_AUDIO => {
+                let subtype = d[2];
+                if cur_subclass == USB_SUBCLASS_AUDIOCONTROL {
+                    match subtype {
+                        AC_HEADER if d.len() >= 5 => {
+                            let bcd_adc = u16::from_le_bytes([d[3], d[4]]);
+                            if bcd_adc >= 0x0200 {
+                                version = UacVersion::Uac2;
+                            }
+                        }
+                        AC_CLOCK_SOURCE if d.len() >= 8 => {
+                            clock_sources.push(ClockSource {
+                                id: d[3],
+                                attributes: d[4],
+                                controls: d[5],
+                                assoc_terminal: d[6],
+                            });
+                        }
+                        AC_FEATURE_UNIT if d.len() >= 7 => {
+                            let id = d[3];
+                            let source_id = d[4];
+                            if version == UacVersion::Uac2 {
+                                // UAC2: bmaControls are 4 bytes (u32) per entry starting at index 5
+                                let ctrl_bytes = &d[5..d.len().saturating_sub(1)];
+                                let num_entries = ctrl_bytes.len() / 4;
+                                let mut has_mute = false;
+                                let mut has_volume = false;
+                                for i in 0..num_entries {
+                                    let off = i * 4;
+                                    let c = u32::from_le_bytes([
+                                        ctrl_bytes[off],
+                                        ctrl_bytes[off + 1],
+                                        ctrl_bytes[off + 2],
+                                        ctrl_bytes[off + 3],
+                                    ]);
+                                    if (c & 0x03) != 0 {
+                                        has_mute = true;
+                                    }
+                                    if ((c >> 2) & 0x03) != 0 {
+                                        has_volume = true;
+                                    }
+                                }
+                                let channels = num_entries.saturating_sub(1) as u8;
+                                feature_units.push(FeatureUnit {
+                                    id,
+                                    source_id,
+                                    has_mute,
+                                    has_volume,
+                                    channels,
+                                });
+                            } else {
+                                // UAC1: bControlSize at index 5, bmaControls starts at index 6
+                                let ctrl_size = d[5] as usize;
+                                if ctrl_size > 0 && d.len() > 7 {
+                                    let ctrl_bytes = &d[6..d.len().saturating_sub(1)];
+                                    let num_entries = ctrl_bytes.len() / ctrl_size;
+                                    let mut has_mute = false;
+                                    let mut has_volume = false;
+                                    for i in 0..num_entries {
+                                        let off = i * ctrl_size;
+                                        let b = ctrl_bytes[off];
+                                        if (b & 0x01) != 0 {
+                                            has_mute = true;
+                                        }
+                                        if (b & 0x02) != 0 {
+                                            has_volume = true;
+                                        }
+                                    }
+                                    let channels = num_entries.saturating_sub(1) as u8;
+                                    feature_units.push(FeatureUnit {
+                                        id,
+                                        source_id,
+                                        has_mute,
+                                        has_volume,
+                                        channels,
+                                    });
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                } else if cur_subclass == USB_SUBCLASS_AUDIOSTREAMING {
+                    if let Some(idx) = cur_as_idx {
+                        let alt = &mut alt_settings[idx];
+                        match subtype {
+                            AS_GENERAL => {
+                                if version == UacVersion::Uac2 && d.len() >= 16 {
+                                    alt.terminal_link = d[3];
+                                    alt.format_type = d[5];
+                                    alt.format_tag = u32::from_le_bytes([d[6], d[7], d[8], d[9]]);
+                                    alt.channels = d[10];
+                                    if (alt.format_tag & UAC2_FORMAT_RAW_DATA) != 0
+                                        || (alt.format_tag & UAC2_FORMAT_DSD_NATIVE_BIT) != 0
+                                        || alt.format_tag == UAC2_FORMAT_DSD_DOP_BIT
+                                    {
+                                        // Treat explicit UAC2 raw DSD / raw data format bits as DSD
+                                        if alt.format_tag != UAC2_FORMAT_PCM {
+                                            alt.is_raw_dsd = true;
+                                        }
+                                    }
+                                } else if d.len() >= 7 {
+                                    alt.terminal_link = d[3];
+                                    let tag = u16::from_le_bytes([d[5], d[6]]);
+                                    alt.format_tag = tag as u32;
+                                    if tag == UAC1_FORMAT_DSD {
+                                        alt.is_raw_dsd = true;
+                                    }
+                                }
+                            }
+                            AS_FORMAT_TYPE => {
+                                if version == UacVersion::Uac2 && d.len() >= 6 {
+                                    alt.format_type = d[3];
+                                    alt.subslot_size = d[4];
+                                    alt.bit_resolution = d[5];
+                                } else if d.len() >= 8 {
+                                    alt.format_type = d[3];
+                                    alt.channels = d[4];
+                                    alt.subslot_size = d[5];
+                                    alt.bit_resolution = d[6];
+                                    let sam_freq_type = d[7];
+                                    if sam_freq_type == 0 && d.len() >= 14 {
+                                        let min = u32::from_le_bytes([d[8], d[9], d[10], 0]);
+                                        let max = u32::from_le_bytes([d[11], d[12], d[13], 0]);
+                                        alt.rate_ranges.push(SampleRateRange { min, max });
+                                    } else {
+                                        let count = sam_freq_type as usize;
+                                        for i in 0..count {
+                                            let off = 8 + i * 3;
+                                            if off + 3 <= d.len() {
+                                                let rate = u32::from_le_bytes([
+                                                    d[off],
+                                                    d[off + 1],
+                                                    d[off + 2],
+                                                    0,
+                                                ]);
+                                                alt.discrete_rates.push(rate);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            USB_DESC_ENDPOINT if d.len() >= 7 => {
+                if let Some(idx) = cur_as_idx {
+                    let alt = &mut alt_settings[idx];
+                    let addr = d[2];
+                    let bm_attr = d[3];
+                    if (bm_attr & EP_TYPE_MASK) == EP_TYPE_ISOCH {
+                        let is_in = (addr & 0x80) != 0;
+                        // Mask HS microframe multiplier bits (bits 11..12) to get base max packet size
+                        let raw_mps = u16::from_le_bytes([d[4], d[5]]);
+                        let base_mps = raw_mps & 0x07FF;
+                        let mult = ((raw_mps >> 11) & 0x03) + 1;
+                        let max_packet_size = base_mps.saturating_mul(mult);
+                        let interval = d[6];
+                        let usage = bm_attr & EP_USAGE_MASK;
+                        let is_feedback = is_in
+                            && (usage == EP_USAGE_FEEDBACK
+                                || usage == EP_USAGE_IMPLICIT_FEEDBACK
+                                || alt.out_endpoint.is_some());
+
+                        let ep = IsoEndpoint {
+                            address: addr,
+                            is_in,
+                            max_packet_size,
+                            interval,
+                            sync_type: SyncType::from_bm_attributes(bm_attr),
+                            is_feedback,
+                        };
+
+                        if !is_in && usage == EP_USAGE_DATA && alt.out_endpoint.is_none() {
+                            alt.out_endpoint = Some(ep);
+                        } else if is_feedback && alt.feedback_endpoint.is_none() {
+                            alt.feedback_endpoint = Some(ep);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+
+        pos += len;
+    }
+
+    let ac_if = ac_interface
+        .ok_or_else(|| "No USB AudioControl interface found in descriptors".to_string())?;
+
+    let mut dedup_clocks: Vec<ClockSource> = Vec::with_capacity(clock_sources.len());
+    for cs in clock_sources {
+        if !dedup_clocks.iter().any(|existing| existing.id == cs.id) {
+            dedup_clocks.push(cs);
+        }
+    }
+    let mut dedup_fus: Vec<FeatureUnit> = Vec::with_capacity(feature_units.len());
+    for fu in feature_units {
+        if !dedup_fus.iter().any(|existing| existing.id == fu.id) {
+            dedup_fus.push(fu);
+        }
+    }
+    let mut dedup_alts: Vec<AudioStreamingAltSetting> = Vec::with_capacity(alt_settings.len());
+    for alt in alt_settings {
+        if !dedup_alts
+            .iter()
+            .any(|existing| existing.interface_num == alt.interface_num && existing.alt_setting == alt.alt_setting)
+        {
+            dedup_alts.push(alt);
+        }
+    }
+
+    Ok(UsbAudioDescriptor {
+        version,
+        ac_interface: ac_if,
+        clock_sources: dedup_clocks,
+        feature_units: dedup_fus,
+        alt_settings: dedup_alts,
+    })
+}
+
+/// Decodes UAC2 16.16 fixed-point asynchronous feedback endpoint value into sample rate (Hz).
+///
+/// For USB High-Speed, `bInterval` = 1 corresponds to 1 microframe (8000 packets/sec).
+/// In general, `packets_per_sec = 8000 / 2^(bInterval - 1)`.
+pub fn decode_feedback_uac2_16_16(bytes: [u8; 4], b_interval: u8) -> f64 {
+    let raw = u32::from_le_bytes(bytes);
+    let samples_per_packet = (raw as f64) / 65_536.0;
+    let shift = b_interval.saturating_sub(1).min(6) as u32;
+    let packets_per_sec = 8_000.0 / ((1u32 << shift) as f64);
+    samples_per_packet * packets_per_sec
+}
+
+/// Decodes UAC1 10.14 fixed-point asynchronous feedback endpoint value into sample rate (Hz).
+///
+/// Full-Speed USB runs at 1000 frames/sec (1 ms per frame).
+pub fn decode_feedback_uac1_10_14(bytes: [u8; 3]) -> f64 {
+    let raw = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], 0]);
+    let samples_per_frame = (raw as f64) / 16_384.0;
+    samples_per_frame * 1_000.0
+}
+
+/// Smooths asynchronous USB feedback reports, clamps outliers, and computes exact
+/// integer sample frame counts per outgoing isochronous packet.
+#[derive(Debug, Clone)]
+pub struct FeedbackTracker {
+    nominal_rate_hz: f64,
+    current_rate_hz: f64,
+    packets_per_sec: f64,
+    accumulator: f64,
+    ema_alpha: f64,
+    clamp_ratio: f64,
+    last_raw_hz: f64,
+    outliers_rejected: u64,
+}
+
+impl FeedbackTracker {
+    pub fn new(nominal_rate_hz: u32, packets_per_sec: f64) -> Self {
+        let rate = nominal_rate_hz as f64;
+        Self {
+            nominal_rate_hz: rate,
+            current_rate_hz: rate,
+            packets_per_sec: packets_per_sec.max(1.0),
+            accumulator: 0.0,
+            ema_alpha: 0.15,
+            clamp_ratio: 0.02, // ±2% max deviation
+            last_raw_hz: rate,
+            outliers_rejected: 0,
+        }
+    }
+
+    pub fn update_rate_hz(&mut self, reported_hz: f64) -> bool {
+        if !reported_hz.is_finite() || reported_hz <= 0.0 {
+            self.outliers_rejected += 1;
+            return false;
+        }
+        let min_ok = self.nominal_rate_hz * (1.0 - self.clamp_ratio);
+        let max_ok = self.nominal_rate_hz * (1.0 + self.clamp_ratio);
+        if reported_hz < min_ok || reported_hz > max_ok {
+            self.outliers_rejected += 1;
+            return false;
+        }
+        self.last_raw_hz = reported_hz;
+        self.current_rate_hz =
+            self.current_rate_hz * (1.0 - self.ema_alpha) + reported_hz * self.ema_alpha;
+        true
+    }
+
+    pub fn update_uac2_bytes(&mut self, bytes: [u8; 4], b_interval: u8) -> bool {
+        let hz = decode_feedback_uac2_16_16(bytes, b_interval);
+        self.update_rate_hz(hz)
+    }
+
+    pub fn update_uac1_bytes(&mut self, bytes: [u8; 3]) -> bool {
+        let hz = decode_feedback_uac1_10_14(bytes);
+        self.update_rate_hz(hz)
+    }
+
+    pub fn current_rate_hz(&self) -> f64 {
+        self.current_rate_hz
+    }
+
+    pub fn outliers_rejected(&self) -> u64 {
+        self.outliers_rejected
+    }
+
+    /// Returns the number of PCM frames to place in the next isochronous OUT packet,
+    /// carrying fractional remainder to stay locked to the DAC's clock without drift.
+    pub fn next_packet_frames(&mut self) -> usize {
+        self.accumulator += self.current_rate_hz / self.packets_per_sec;
+        let frames = self.accumulator.floor() as usize;
+        self.accumulator -= frames as f64;
+        frames
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_uac2_descriptors() -> Vec<u8> {
+        vec![
+            // Configuration descriptor (9 bytes)
+            9, USB_DESC_CONFIG, 0x00, 0x00, 2, 1, 0, 0x80, 50,
+            // Interface 0, Alt 0: AudioControl UAC2 (protocol 0x20)
+            9, USB_DESC_INTERFACE, 0, 0, 0, USB_CLASS_AUDIO, USB_SUBCLASS_AUDIOCONTROL, 0x20, 0,
+            // AC Header UAC2 (9 bytes, bcdADC = 0x0200)
+            9, USB_DESC_CS_INTERFACE, AC_HEADER, 0x00, 0x02, 0x08, 0x40, 0x00, 0x00,
+            // Clock Source ID=41 (8 bytes)
+            8, USB_DESC_CS_INTERFACE, AC_CLOCK_SOURCE, 41, 0x03, 0x07, 0x00, 0x00,
+            // Feature Unit ID=10, src=1, Master/L/R with mute+volume (18 bytes)
+            18, USB_DESC_CS_INTERFACE, AC_FEATURE_UNIT, 10, 1,
+            0x0F, 0x00, 0x00, 0x00, // master: mute RW, vol RW
+            0x0F, 0x00, 0x00, 0x00, // ch1
+            0x0F, 0x00, 0x00, 0x00, // ch2
+            0x00, // iFeature
+            // Interface 1, Alt 0: AS idle
+            9, USB_DESC_INTERFACE, 1, 0, 0, USB_CLASS_AUDIO, USB_SUBCLASS_AUDIOSTREAMING, 0x20, 0,
+            // Interface 1, Alt 1: AS 24-bit PCM (subslot 4 bytes) + Feedback IN
+            9, USB_DESC_INTERFACE, 1, 1, 2, USB_CLASS_AUDIO, USB_SUBCLASS_AUDIOSTREAMING, 0x20, 0,
+            // AS_GENERAL UAC2 (16 bytes, PCM format = 0x01, 2ch)
+            16, USB_DESC_CS_INTERFACE, AS_GENERAL, 1, 0x00, 0x01,
+            0x01, 0x00, 0x00, 0x00, 2, 0x03, 0x00, 0x00, 0x00, 0x00,
+            // FORMAT_TYPE UAC2 (6 bytes: subslot=4, bit_res=24)
+            6, USB_DESC_CS_INTERFACE, AS_FORMAT_TYPE, 0x01, 4, 24,
+            // Isoch Async Data OUT EP 0x01, maxPkt=400, bInterval=1
+            7, USB_DESC_ENDPOINT, 0x01, EP_TYPE_ISOCH | EP_SYNC_ASYNC | EP_USAGE_DATA,
+            0x90, 0x01, 1,
+            // Isoch Feedback IN EP 0x81, maxPkt=4, bInterval=4
+            7, USB_DESC_ENDPOINT, 0x81, EP_TYPE_ISOCH | EP_USAGE_FEEDBACK,
+            0x04, 0x00, 4,
+            // Interface 1, Alt 2: AS 32-bit PCM (subslot 4 bytes) + Feedback IN
+            9, USB_DESC_INTERFACE, 1, 2, 2, USB_CLASS_AUDIO, USB_SUBCLASS_AUDIOSTREAMING, 0x20, 0,
+            16, USB_DESC_CS_INTERFACE, AS_GENERAL, 1, 0x00, 0x01,
+            0x01, 0x00, 0x00, 0x00, 2, 0x03, 0x00, 0x00, 0x00, 0x00,
+            6, USB_DESC_CS_INTERFACE, AS_FORMAT_TYPE, 0x01, 4, 32,
+            7, USB_DESC_ENDPOINT, 0x01, EP_TYPE_ISOCH | EP_SYNC_ASYNC | EP_USAGE_DATA,
+            0x90, 0x01, 1,
+            7, USB_DESC_ENDPOINT, 0x81, EP_TYPE_ISOCH | EP_USAGE_FEEDBACK,
+            0x04, 0x00, 4,
+            // Interface 1, Alt 3: AS Raw DSD (subslot 4 bytes, 32-bit)
+            9, USB_DESC_INTERFACE, 1, 3, 2, USB_CLASS_AUDIO, USB_SUBCLASS_AUDIOSTREAMING, 0x20, 0,
+            16, USB_DESC_CS_INTERFACE, AS_GENERAL, 1, 0x00, 0x01,
+            0x00, 0x00, 0x00, 0x80, 2, 0x03, 0x00, 0x00, 0x00, 0x00,
+            6, USB_DESC_CS_INTERFACE, AS_FORMAT_TYPE, 0x01, 4, 32,
+            7, USB_DESC_ENDPOINT, 0x01, EP_TYPE_ISOCH | EP_SYNC_ASYNC | EP_USAGE_DATA,
+            0x90, 0x01, 1,
+            7, USB_DESC_ENDPOINT, 0x81, EP_TYPE_ISOCH | EP_USAGE_FEEDBACK,
+            0x04, 0x00, 4,
+        ]
+    }
+
+    fn sample_uac1_descriptors() -> Vec<u8> {
+        vec![
+            9, USB_DESC_CONFIG, 0x00, 0x00, 2, 1, 0, 0x80, 50,
+            // Interface 0: AudioControl UAC1
+            9, USB_DESC_INTERFACE, 0, 0, 0, USB_CLASS_AUDIO, USB_SUBCLASS_AUDIOCONTROL, 0x00, 0,
+            // AC Header UAC1 (bcdADC = 0x0100)
+            9, USB_DESC_CS_INTERFACE, AC_HEADER, 0x00, 0x01, 0x20, 0x00, 1, 1,
+            // Feature Unit ID=2, src=1, bControlSize=1, Master=mute+vol, L=vol, R=vol
+            10, USB_DESC_CS_INTERFACE, AC_FEATURE_UNIT, 2, 1, 1, 0x03, 0x02, 0x02, 0,
+            // Interface 1 Alt 0: idle
+            9, USB_DESC_INTERFACE, 1, 0, 0, USB_CLASS_AUDIO, USB_SUBCLASS_AUDIOSTREAMING, 0x00, 0,
+            // Interface 1 Alt 1: 24-bit PCM (3-byte subslot), 44100/48000/96000 Hz
+            9, USB_DESC_INTERFACE, 1, 1, 2, USB_CLASS_AUDIO, USB_SUBCLASS_AUDIOSTREAMING, 0x00, 0,
+            7, USB_DESC_CS_INTERFACE, AS_GENERAL, 1, 1, 0x01, 0x00,
+            17, USB_DESC_CS_INTERFACE, AS_FORMAT_TYPE, 0x01, 2, 3, 24, 3,
+            // 44100 = 0x00AC44
+            0x44, 0xAC, 0x00,
+            // 48000 = 0x00BB80
+            0x80, 0xBB, 0x00,
+            // 96000 = 0x017700
+            0x00, 0x77, 0x01,
+            // Isoch Async OUT EP 0x02, maxPkt=600, bInterval=1
+            9, USB_DESC_ENDPOINT, 0x02, EP_TYPE_ISOCH | EP_SYNC_ASYNC | EP_USAGE_DATA,
+            0x58, 0x02, 1, 0, 0,
+            // Feedback IN EP 0x82, maxPkt=3, bInterval=1
+            9, USB_DESC_ENDPOINT, 0x82, EP_TYPE_ISOCH | EP_USAGE_FEEDBACK,
+            0x03, 0x00, 1, 0, 0,
+        ]
+    }
+
+    #[test]
+    fn parses_uac2_descriptors_and_selects_best_alt() {
+        let desc = parse_usb_descriptors(&sample_uac2_descriptors()).expect("uac2 parse");
+        assert_eq!(desc.version, UacVersion::Uac2);
+        assert_eq!(desc.ac_interface, 0);
+        assert_eq!(desc.primary_clock_source_id(), Some(41));
+
+        let fu = desc.primary_volume_feature_unit().expect("feature unit");
+        assert_eq!(fu.id, 10);
+        assert!(fu.has_mute && fu.has_volume);
+        assert_eq!(fu.channels, 2);
+
+        assert_eq!(desc.alt_settings.len(), 3);
+        let alt24 = desc.select_alt_setting(96_000, 24, false).expect("alt24");
+        assert_eq!(alt24.alt_setting, 1);
+        assert_eq!(alt24.out_endpoint.as_ref().unwrap().address, 0x01);
+        assert_eq!(alt24.feedback_endpoint.as_ref().unwrap().address, 0x81);
+
+        let alt32 = desc.select_alt_setting(192_000, 32, false).expect("alt32");
+        assert_eq!(alt32.alt_setting, 2);
+
+        let alt_dsd = desc.select_alt_setting(176_400, 1, true).expect("alt dsd");
+        assert!(alt_dsd.is_raw_dsd);
+        assert_eq!(alt_dsd.alt_setting, 3);
+
+        let tree = desc.format_descriptor_tree();
+        assert!(tree.contains("UAC2 (2.0)"));
+        assert!(tree.contains("ClockSource ID=41"));
+        assert!(tree.contains("Raw DSD"));
+        assert!(tree.contains("FB  IN EP 0x81"));
+    }
+
+    #[test]
+    fn parses_uac1_descriptors_and_rates() {
+        let desc = parse_usb_descriptors(&sample_uac1_descriptors()).expect("uac1 parse");
+        assert_eq!(desc.version, UacVersion::Uac1);
+        assert_eq!(desc.clock_sources.len(), 0);
+        let fu = desc.primary_volume_feature_unit().expect("fu");
+        assert_eq!(fu.id, 2);
+        assert!(fu.has_mute && fu.has_volume);
+        assert_eq!(fu.channels, 2);
+
+        let alt = desc.select_alt_setting(44_100, 24, false).expect("44.1k");
+        assert_eq!(alt.discrete_rates, vec![44_100, 48_000, 96_000]);
+        assert!(desc.select_alt_setting(192_000, 24, false).is_none());
+        assert_eq!(alt.feedback_endpoint.as_ref().unwrap().address, 0x82);
+    }
+
+    #[test]
+    fn decodes_uac2_16_16_and_uac1_10_14_feedback_accurately() {
+        // UAC2 HS bInterval=1 -> 8000 microframes/sec
+        for &rate in &[44_100u32, 48_000, 96_000, 192_000, 384_000] {
+            let q16 = ((rate as f64 / 8_000.0) * 65_536.0).round() as u32;
+            let decoded = decode_feedback_uac2_16_16(q16.to_le_bytes(), 1);
+            assert!(
+                (decoded - rate as f64).abs() < 0.25,
+                "UAC2 rate {rate} decoded as {decoded}"
+            );
+        }
+
+        // UAC1 FS -> 1000 frames/sec
+        for &rate in &[44_100u32, 48_000, 96_000] {
+            let q14 = ((rate as f64 / 1_000.0) * 16_384.0).round() as u32;
+            let b = q14.to_le_bytes();
+            let decoded = decode_feedback_uac1_10_14([b[0], b[1], b[2]]);
+            assert!(
+                (decoded - rate as f64).abs() < 0.25,
+                "UAC1 rate {rate} decoded as {decoded}"
+            );
+        }
+    }
+
+    #[test]
+    fn feedback_tracker_clamps_outliers_and_accumulates_frames() {
+        let mut tracker = FeedbackTracker::new(44_100, 8_000.0);
+        // Bogus +50% spike must be rejected
+        assert!(!tracker.update_rate_hz(66_000.0));
+        assert_eq!(tracker.outliers_rejected(), 1);
+        assert!((tracker.current_rate_hz() - 44_100.0).abs() < 1e-6);
+
+        // Realistic +10 Hz crystal drift accepted
+        assert!(tracker.update_rate_hz(44_110.0));
+        assert!(tracker.current_rate_hz() > 44_100.0);
+
+        // Sum 8000 packets should equal ~44101-44102 frames
+        let total: usize = (0..8_000).map(|_| tracker.next_packet_frames()).sum();
+        assert!((44_090..=44_120).contains(&total), "total frames = {total}");
+    }
+
+    #[test]
+    fn parses_multi_config_without_duplicating_entities() {
+        let single = sample_uac2_descriptors();
+        let mut doubled = single.clone();
+        doubled.extend_from_slice(&single);
+
+        let desc = parse_usb_descriptors(&doubled).expect("multi-config parse");
+        assert_eq!(desc.clock_sources.len(), 1);
+        assert_eq!(desc.clock_sources[0].id, 41);
+        assert_eq!(desc.feature_units.len(), 1);
+        assert_eq!(desc.feature_units[0].id, 10);
+        assert_eq!(desc.alt_settings.len(), 3);
+        let alt_keys: Vec<(u8, u8)> = desc
+            .alt_settings
+            .iter()
+            .map(|a| (a.interface_num, a.alt_setting))
+            .collect();
+        assert_eq!(alt_keys, vec![(1, 1), (1, 2), (1, 3)]);
+        assert!(desc.has_volume_control());
+    }
+}
