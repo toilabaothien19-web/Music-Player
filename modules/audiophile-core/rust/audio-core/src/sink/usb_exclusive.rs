@@ -676,6 +676,7 @@ impl AudioSink for UsbExclusiveSink {
                 .active_alt
                 .as_ref()
                 .and_then(|a| a.out_endpoint.as_ref().map(|e| e.address)),
+            audio_session_id: -1,
         }
     }
 }

@@ -219,7 +219,9 @@ export function SignalPathSheet({
       panEnabled={atTop}
       maxSheetHeight="86%"
     >
-      <View style={styles.header}>
+      {(close) => (
+        <>
+          <View style={styles.header}>
         <View style={styles.headerTitles}>
           <Text style={styles.title}>{t('Audio signal path')}</Text>
           <Text style={styles.subtitle} numberOfLines={1}>
@@ -382,10 +384,7 @@ export function SignalPathSheet({
 
         <View style={styles.actionsRow}>
           <Pressable
-            onPress={() => {
-              onClose();
-              router.push('/settings/audio-engine');
-            }}
+            onPress={() => close(() => router.push('/settings/audio-engine'))}
             style={({ pressed }) => [styles.actionBtn, styles.actionPrimary, pressed && { opacity: 0.78 }]}
           >
             <Icon name="settings-outline" size={16} color="#FFFFFF" />
@@ -403,6 +402,8 @@ export function SignalPathSheet({
           </Pressable>
         </View>
       </ScrollView>
+        </>
+      )}
     </SheetModal>
   );
 }
