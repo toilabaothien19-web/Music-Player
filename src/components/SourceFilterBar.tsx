@@ -2,7 +2,7 @@
  * Compact horizontal source filter chips for Home and Library when multiple
  * sources exist (2+ active servers or server + on-device music/downloads).
  */
-import { useEffect } from 'react';
+import { useEffect, useMemo } from 'react';
 import { Pressable, ScrollView, Text, View } from 'react-native';
 
 import { useT } from '@/i18n';
@@ -41,7 +41,10 @@ export function SourceFilterBar({ stylePaddingHorizontal }: { stylePaddingHorizo
   const source = useSourceFilter((s) => s.source);
   const setSource = useSourceFilter((s) => s.setSource);
 
-  const activeServers = useAuthStore.getState().getActiveServerAuths();
+  const activeServers = useMemo(() => {
+    const all = useAuthStore.getState().getActiveServerAuths();
+    return auth || profiles.length >= 0 || activeServerKeys.length >= 0 ? all : all;
+  }, [auth, profiles.length, activeServerKeys.length]);
   const serverKeysKey = activeServers.map((a) => serverProfileKey(a)).join('|');
   const showLocal = offline || hasDownloads;
   const totalSources = activeServers.length + (showLocal ? 1 : 0);
@@ -57,7 +60,7 @@ export function SourceFilterBar({ stylePaddingHorizontal }: { stylePaddingHorizo
     if (source !== 'local' && !valid.includes(source)) {
       setSource('all');
     }
-  }, [source, showLocal, serverKeysKey, auth, profiles.length, activeServerKeys.length, setSource]);
+  }, [source, showLocal, serverKeysKey, setSource]);
 
   // Only show the bar when there is more than one source to filter between.
   if (totalSources <= 1) return null;

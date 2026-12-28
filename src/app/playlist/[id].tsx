@@ -44,7 +44,7 @@ import { useFolderSheet, usePlaylistFolders } from '@/store/playlistFolders';
 import { currentSong, usePlayerStore } from '@/store/player';
 import { useSettings } from '@/store/settings';
 import { showUndoToast, useToast } from '@/store/toast';
-import { colors, fontSize, spacing, themed, useTheme } from '@/theme';
+import { colors, fontSize, radius, spacing, themed, useTheme } from '@/theme';
 
 export default function PlaylistScreen() {
   // Repaints on a change of appearance or accent: a stack keeps this screen
@@ -116,6 +116,7 @@ export default function PlaylistScreen() {
   // nor the `dl_` local playlists that are already the download mirror).
   const canAutoDownload = !!auth && !id.startsWith('dl_');
   const autoDownload = useAutoDownloads((s) => !!s.ids[id]);
+  const currentQuota = useAutoDownloads((s) => s.quotas[id] ?? 0);
   // On opening/refreshing the auto-download playlist, reconcile with what we
   // already have (without re-fetching): download what's missing, pick up changes
   // from other clients.
@@ -612,10 +613,9 @@ export default function PlaylistScreen() {
                 </Text>
               </Pressable>
             ) : null}
-            {canDownload && !offline && autoDownload ? (
+            {canAutoDownload && !offline && autoDownload ? (
               <View style={styles.quotaRow}>
                 {OFFLINE_QUOTA_PRESETS_MB.map((mb) => {
-                  const currentQuota = useAutoDownloads.getState().quotas[id] ?? 0;
                   const active = currentQuota === mb;
                   return (
                     <Pressable

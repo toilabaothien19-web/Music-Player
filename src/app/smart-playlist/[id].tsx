@@ -58,7 +58,7 @@ export default function SmartPlaylistScreen() {
   const setOfflineSync = useSmartPlaylists((s) => s.setOfflineSync);
   const unifiedRevision = useLibraryMirror((s) => s.unifiedRevision);
   const playQueue = usePlayerStore((s) => s.playQueue);
-  const addToQueue = usePlayerStore((s) => s.addToQueue);
+  const queueMany = usePlayerStore((s) => s.queueMany);
   const toast = useToast((s) => s.show);
 
   const [songPool, setSongPool] = useState<Song[]>([]);
@@ -79,7 +79,7 @@ export default function SmartPlaylistScreen() {
   }, []);
 
   useEffect(() => {
-    void loadPool();
+    if (unifiedRevision >= 0) void loadPool();
   }, [loadPool, unifiedRevision]);
 
   const primaryServerKey = useAuthStore((s) =>
@@ -146,7 +146,7 @@ export default function SmartPlaylistScreen() {
   const handleQueueAll = () => {
     if (songs.length === 0) return;
     haptic('light');
-    addToQueue(songs);
+    queueMany(songs, 'end');
     toast(t('Added to queue'));
   };
 

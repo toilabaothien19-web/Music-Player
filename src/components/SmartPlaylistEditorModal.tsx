@@ -2,7 +2,7 @@
  * Mobile-friendly visual rule builder modal for creating/editing Smart Playlists.
  * Live-evaluates matching track count against the current unified song pool.
  */
-import { useEffect, useMemo, useState } from 'react';
+import { useMemo, useState } from 'react';
 import {
   Modal,
   Pressable,
@@ -117,37 +117,52 @@ export function SmartPlaylistEditorModal({
   onClose: () => void;
   onSave: (draft: Omit<SmartPlaylist, 'id' | 'createdAt' | 'updatedAt'>) => void;
 }) {
+  return (
+    <Modal visible={visible} animationType="slide" onRequestClose={onClose}>
+      {visible ? (
+        <SmartPlaylistEditorForm
+          key={initial?.id ?? 'new'}
+          initial={initial}
+          songPool={songPool}
+          onClose={onClose}
+          onSave={onSave}
+        />
+      ) : null}
+    </Modal>
+  );
+}
+
+function SmartPlaylistEditorForm({
+  initial,
+  songPool,
+  onClose,
+  onSave,
+}: {
+  initial?: SmartPlaylist | null;
+  songPool: Song[];
+  onClose: () => void;
+  onSave: (draft: Omit<SmartPlaylist, 'id' | 'createdAt' | 'updatedAt'>) => void;
+}) {
   useTheme();
   const t = useT();
   const insets = useSafeAreaInsets();
   const activeServers = useAuthStore.getState().getActiveServerAuths();
   const primaryServerKey = activeServers[0] ? serverProfileKey(activeServers[0]) : undefined;
 
-  const [name, setName] = useState('');
-  const [matchMode, setMatchMode] = useState<'all' | 'any'>('all');
-  const [rules, setRules] = useState<SmartRule[]>([newRule('bitDepth')]);
-  const [sortBy, setSortBy] = useState<SmartSortBy>('added');
-  const [sortDir, setSortDir] = useState<'asc' | 'desc'>('desc');
-  const [limitText, setLimitText] = useState('100');
-
-  useEffect(() => {
-    if (!visible) return;
-    if (initial) {
-      setName(initial.name);
-      setMatchMode(initial.matchMode);
-      setRules(initial.rules.length > 0 ? initial.rules.map((r) => ({ ...r })) : []);
-      setSortBy(initial.sortBy);
-      setSortDir(initial.sortDir);
-      setLimitText(initial.limit ? String(initial.limit) : '');
-    } else {
-      setName('');
-      setMatchMode('all');
-      setRules([newRule('bitDepth')]);
-      setSortBy('added');
-      setSortDir('desc');
-      setLimitText('100');
-    }
-  }, [visible, initial]);
+  const [name, setName] = useState(initial ? initial.name : '');
+  const [matchMode, setMatchMode] = useState<'all' | 'any'>(initial ? initial.matchMode : 'all');
+  const [rules, setRules] = useState<SmartRule[]>(() =>
+    initial
+      ? initial.rules.length > 0
+        ? initial.rules.map((r) => ({ ...r }))
+        : []
+      : [newRule('bitDepth')],
+  );
+  const [sortBy, setSortBy] = useState<SmartSortBy>(initial ? initial.sortBy : 'added');
+  const [sortDir, setSortDir] = useState<'asc' | 'desc'>(initial ? initial.sortDir : 'desc');
+  const [limitText, setLimitText] = useState(
+    initial ? (initial.limit ? String(initial.limit) : '') : '100',
+  );
 
   const draft = useMemo<SmartPlaylist>(() => {
     const parsedLimit = parseInt(limitText, 10);
@@ -203,7 +218,6 @@ export function SmartPlaylistEditorModal({
   };
 
   return (
-    <Modal visible={visible} animationType="slide" onRequestClose={onClose}>
       <View style={[styles.root, { paddingTop: insets.top, paddingBottom: insets.bottom }]}>
         <View style={styles.topBar}>
           <Pressable hitSlop={10} onPress={onClose}>
@@ -417,7 +431,6 @@ export function SmartPlaylistEditorModal({
           />
         </ScrollView>
       </View>
-    </Modal>
   );
 }
 
