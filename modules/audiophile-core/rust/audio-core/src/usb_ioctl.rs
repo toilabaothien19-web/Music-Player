@@ -79,6 +79,14 @@ pub struct UsbDevFsIsoPacketDesc {
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
+pub struct UsbDevFsIoctl {
+    pub ifno: i32,
+    pub ioctl_code: i32,
+    pub data: *mut c_void,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
 pub struct UsbDevFsUrb {
     pub urb_type: u8,
     pub endpoint: u8,
@@ -112,6 +120,15 @@ pub const USBDEVFS_DISCARDURB: u64 = ioc(IOC_NONE, USBDEVFS_MAGIC, 11, 0);
 pub const USBDEVFS_REAPURB: u64 = ioc(IOC_WRITE, USBDEVFS_MAGIC, 12, size_of::<*mut c_void>());
 pub const USBDEVFS_REAPURBNDELAY: u64 =
     ioc(IOC_WRITE, USBDEVFS_MAGIC, 13, size_of::<*mut c_void>());
+pub const USBDEVFS_CLAIMINTERFACE: u64 =
+    ioc(IOC_READ, USBDEVFS_MAGIC, 15, size_of::<u32>());
+pub const USBDEVFS_IOCTL: u64 = ioc(
+    IOC_READ | IOC_WRITE,
+    USBDEVFS_MAGIC,
+    18,
+    size_of::<UsbDevFsIoctl>(),
+);
+pub const USBDEVFS_DISCONNECT: u64 = ioc(IOC_NONE, USBDEVFS_MAGIC, 22, 0);
 
 /// Converts dB attenuation (e.g. `-20.0`) into UAC signed 8.8 fixed-point (`1/256 dB`).
 pub fn db_to_uac_volume_i16(db: f32) -> i16 {
@@ -133,6 +150,7 @@ mod tests {
         assert_eq!(size_of::<UsbDevFsCtrlTransfer>(), 24);
         assert_eq!(size_of::<UsbDevFsSetInterface>(), 8);
         assert_eq!(size_of::<UsbDevFsIsoPacketDesc>(), 12);
+        assert_eq!(size_of::<UsbDevFsIoctl>(), 16);
         assert_eq!(size_of::<UsbDevFsUrb>(), 56);
 
         assert_eq!(USBDEVFS_CONTROL, 0xC018_5500);
@@ -141,6 +159,9 @@ mod tests {
         assert_eq!(USBDEVFS_DISCARDURB, 0x0000_550B);
         assert_eq!(USBDEVFS_REAPURB, 0x4008_550C);
         assert_eq!(USBDEVFS_REAPURBNDELAY, 0x4008_550D);
+        assert_eq!(USBDEVFS_CLAIMINTERFACE, 0x8004_550F);
+        assert_eq!(USBDEVFS_IOCTL, 0xC010_5512);
+        assert_eq!(USBDEVFS_DISCONNECT, 0x0000_5516);
     }
 
     #[test]
