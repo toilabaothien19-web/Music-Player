@@ -774,6 +774,60 @@ export const SETTINGS_INDEX: SettingEntry[] = [
     ]
   },
   {
+    "label": "LAN & CUE / SACD",
+    "screen": "lan-sources",
+    "root": "lan-sources",
+    "path": []
+  },
+  {
+    "label": "Open CUE sheet",
+    "screen": "lan-sources",
+    "root": "lan-sources",
+    "path": [
+      "LAN & CUE / SACD"
+    ]
+  },
+  {
+    "label": "Inspect SACD ISO",
+    "screen": "lan-sources",
+    "root": "lan-sources",
+    "path": [
+      "LAN & CUE / SACD"
+    ]
+  },
+  {
+    "label": "Add LAN server",
+    "screen": "lan-sources",
+    "root": "lan-sources",
+    "path": [
+      "LAN & CUE / SACD"
+    ]
+  },
+  {
+    "label": "Parent folder",
+    "screen": "lan-sources",
+    "root": "lan-sources",
+    "path": [
+      "LAN & CUE / SACD"
+    ]
+  },
+  {
+    "label": "Remove this LAN server",
+    "screen": "lan-sources",
+    "root": "lan-sources",
+    "path": [
+      "LAN & CUE / SACD"
+    ]
+  },
+  {
+    "label": "Protocol",
+    "screen": "lan-sources",
+    "root": "lan-sources",
+    "path": [
+      "LAN & CUE / SACD"
+    ]
+  },
+  {
     "label": "Language",
     "screen": "language",
     "root": "language",

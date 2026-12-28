@@ -8,6 +8,7 @@ import MaskedView from '@react-native-masked-view/masked-view';
 import { Image } from 'expo-image';
 import { LinearGradient } from 'expo-linear-gradient';
 import { useRouter } from 'expo-router';
+import { useState } from 'react';
 import { ActivityIndicator, Platform, Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
@@ -19,7 +20,12 @@ import { useLyrics } from '@/hooks/useLyrics';
 import { useT } from '@/i18n';
 import { usePlaying } from '@/store/jam';
 import { currentSong, usePlayerStore } from '@/store/player';
-import { useSettings } from '@/store/settings';
+import {
+  useSettings,
+  type LyricsAlign,
+  type LyricsSize,
+  type ScreenBackground,
+} from '@/store/settings';
 import { colors, fontSize, radius, spacing, themed, useTheme } from '@/theme';
 import { centredPadding, useScreenSize } from '@/hooks/useScreenSize';
 
@@ -44,24 +50,45 @@ export default function LyricsScreen() {
   const customFontFamily = useSettings((s) => s.customFontFamily);
   const customFont = appFont === 'custom' && !!customFontFamily;
   const background = useSettings((s) => s.lyricsBackground);
+  const lyricsSize = useSettings((s) => s.lyricsSize);
+  const lyricsAlign = useSettings((s) => s.lyricsAlign);
+  const setLyricsSize = useSettings((s) => s.setLyricsSize);
+  const setLyricsAlign = useSettings((s) => s.setLyricsAlign);
+  const setLyricsBackground = useSettings((s) => s.setLyricsBackground);
+  const [styleOpen, setStyleOpen] = useState(false);
+
   const cover = song ? songCoverUrl(song, COVER.card) : undefined;
   const wash = useCoverWash(cover);
   // Only extract the palette when it's actually going to be used.
-  const dominant = useDominantColor(background === 'color' ? cover : undefined);
+  const dominant = useDominantColor(
+    background === 'color' || background === 'gradient' ? cover : undefined,
+  );
   const bg = background === 'color' ? dominant : colors.background;
-  // A solid-colour overlay cannot fade into artwork without painting a visible
-  // band over it. Cover mode instead masks the lyrics themselves below, so the
-  // real blurred artwork remains continuous behind the soft top edge.
-  const fadeColor = background === 'cover' ? undefined : bg;
-  // On Android the scroll fades its own edge. A mask there turns into a solid
-  // black panel as soon as the screen starts to close.
-  const fadingEdge = background === 'cover' && Platform.OS === 'android' ? MASK_FADE : undefined;
-  const masked = background === 'cover' && Platform.OS !== 'android';
+  const isDynamicBg = background === 'cover' || background === 'gradient';
+  const fadeColor = isDynamicBg ? undefined : bg;
+  const fadingEdge = isDynamicBg && Platform.OS === 'android' ? MASK_FADE : undefined;
+  const masked = isDynamicBg && Platform.OS !== 'android';
   const duration = durationSec || song?.duration || 0;
   const insets = useSafeAreaInsets();
-  // Inside a full-screen modal iOS reports no top inset, and the close
-  // button would sit against the edge.
   const topPad = insets.top > 0 ? insets.top : 12;
+
+  const sizeOptions: { value: LyricsSize; label: string }[] = [
+    { value: 'small', label: t('Small') },
+    { value: 'normal', label: t('Normal') },
+    { value: 'large', label: t('Large') },
+  ];
+  const alignOptions: { value: LyricsAlign; label: string }[] = [
+    { value: 'left', label: t('Left') },
+    { value: 'center', label: t('Centered') },
+    { value: 'right', label: t('Right') },
+  ];
+  const bgOptions: { value: ScreenBackground; label: string }[] = [
+    { value: 'gradient', label: t('Dynamic gradient') },
+    { value: 'cover', label: t('Blurred cover') },
+    { value: 'color', label: t('Cover color') },
+    { value: 'none', label: t('Plain') },
+  ];
+
   const lyricsContent = (
     <View style={[styles.bodyContent, { paddingHorizontal: centredPadding(width, spacing.xl) }]}>
       {isLoading ? (
@@ -74,25 +101,26 @@ export default function LyricsScreen() {
           showsVerticalScrollIndicator={false}
           fadingEdgeLength={fadingEdge ? { start: fadingEdge, end: 0 } : undefined}
         >
-          {/* One text, so the system's own selection reaches across it, and
-              brings its Share with it (#315). Lyrics with timings pick lines
-              their own way, since each line is a separate row that seeks. */}
           <Text style={plainLineStyle} selectable>
             {data.lines.map((l) => l.value).join('\n')}
           </Text>
         </ScrollView>
       ) : (
-        <Text style={[styles.empty, background === 'cover' && [styles.onCover, styles.emptyOnCover]]}>{t('No lyrics available for this song.')}</Text>
+        <Text style={[styles.empty, isDynamicBg && [styles.onCover, styles.emptyOnCover]]}>{t('No lyrics available for this song.')}</Text>
       )}
     </View>
   );
 
   return (
     <View style={[styles.root, { backgroundColor: bg }]}>
-      {background === 'cover' && cover ? (
+      {background === 'gradient' ? (
+        <LinearGradient
+          colors={[dominant, '#141619', '#0B0C0E']}
+          locations={[0, 0.55, 1]}
+          style={StyleSheet.absoluteFill}
+        />
+      ) : background === 'cover' && cover ? (
         <>
-          {/* Same as the player: no `recyclingKey`, or the change of song
-              blanks this to black before the next cover arrives. */}
           <Image
             source={{ uri: cover }}
             style={StyleSheet.absoluteFill}
@@ -100,9 +128,6 @@ export default function LyricsScreen() {
             blurRadius={60}
             transition={600}
           />
-          {/* Same wash as the player: blur alone doesn't guarantee the lyrics
-              stay readable over a bright cover, and which way it washes
-              follows the appearance. */}
           <View style={[styles.coverScrim, { backgroundColor: wash }]} />
         </>
       ) : null}
@@ -116,17 +141,59 @@ export default function LyricsScreen() {
             {song?.title ?? t('Lyrics')}
           </Text>
           {song?.artist ? (
-            <Text style={[styles.artist, background === 'cover' && styles.onCover]} numberOfLines={1}>
+            <Text style={[styles.artist, isDynamicBg && styles.onCover]} numberOfLines={1}>
               {song.artist}
             </Text>
           ) : null}
         </View>
-        <View style={{ width: 26 }} />
+        <Pressable
+          hitSlop={12}
+          accessibilityRole="button"
+          accessibilityLabel={t('Lyrics style')}
+          onPress={() => setStyleOpen((v) => !v)}
+        >
+          <Icon name="options-outline" size={24} color={colors.text} />
+        </Pressable>
       </View>
 
-      {/* Lyrics are a column of text: across a tablet a line runs the whole
-          width and the eye loses the next one on the way back (#131). Cover
-          mode fades the content's alpha rather than painting over the art. */}
+      {styleOpen ? (
+        <View style={styles.styleBar}>
+          <View style={styles.styleRow}>
+            {sizeOptions.map((opt) => (
+              <Pressable
+                key={opt.value}
+                onPress={() => setLyricsSize(opt.value)}
+                style={[styles.stylePill, lyricsSize === opt.value && styles.stylePillActive]}
+              >
+                <Text style={styles.stylePillText}>{opt.label}</Text>
+              </Pressable>
+            ))}
+          </View>
+          <View style={styles.styleRow}>
+            {alignOptions.map((opt) => (
+              <Pressable
+                key={opt.value}
+                onPress={() => setLyricsAlign(opt.value)}
+                style={[styles.stylePill, lyricsAlign === opt.value && styles.stylePillActive]}
+              >
+                <Text style={styles.stylePillText}>{opt.label}</Text>
+              </Pressable>
+            ))}
+          </View>
+          <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={styles.styleRow}>
+            {bgOptions.map((opt) => (
+              <Pressable
+                key={opt.value}
+                onPress={() => setLyricsBackground(opt.value)}
+                style={[styles.stylePill, background === opt.value && styles.stylePillActive]}
+              >
+                <Text style={styles.stylePillText}>{opt.label}</Text>
+              </Pressable>
+            ))}
+          </ScrollView>
+        </View>
+      ) : null}
+
       {masked ? (
         <MaskedView
           style={styles.body}
@@ -200,21 +267,42 @@ const styles = themed((colors) => ({
   },
   titleBox: { flex: 1, alignItems: 'center' },
   title: { color: colors.text, fontSize: fontSize.md, fontWeight: '500' },
-  // With a custom font the weight is left out entirely (see above): an
-  // `undefined` would lose against the base style, so this is the whole
-  // style without the key. The family comes from the global injection.
   titleCustomFont: { color: colors.text, fontSize: fontSize.md },
   artist: { color: colors.textSecondary, fontSize: fontSize.xs },
+  styleBar: {
+    marginHorizontal: spacing.lg,
+    marginBottom: spacing.sm,
+    padding: spacing.sm,
+    borderRadius: radius.lg,
+    backgroundColor: 'rgba(18,20,24,0.72)',
+    gap: spacing.xs,
+  },
+  styleRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: spacing.xs,
+  },
+  stylePill: {
+    paddingHorizontal: spacing.md,
+    paddingVertical: 6,
+    borderRadius: radius.pill,
+    backgroundColor: 'rgba(255,255,255,0.1)',
+  },
+  stylePillActive: {
+    backgroundColor: colors.accent,
+  },
+  stylePillText: {
+    color: colors.text,
+    fontSize: fontSize.xs,
+    fontWeight: '600',
+  },
   body: { flex: 1 },
   bodyContent: { flex: 1 },
   lyricsMask: { flex: 1 },
   lyricsMaskFade: { height: MASK_FADE },
   lyricsMaskSolid: { flex: 1, backgroundColor: '#000' },
   plainContent: { paddingVertical: spacing.lg, paddingBottom: spacing.xxl },
-  // Over the blurred cover the page's grey is too close to the cover's own
-  // greys: the text colour, only softened.
   onCover: { color: colors.text, opacity: 0.8 },
-  // Below the mask's fade, which otherwise left the message half see-through.
   emptyOnCover: { marginTop: MASK_FADE + spacing.md },
   empty: {
     color: colors.textSecondary,

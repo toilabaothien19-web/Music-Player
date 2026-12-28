@@ -7,6 +7,8 @@
  *   - Channel balance (L/R) & Safe Volume on new DAC
  *   - Signal Path & Diagnostics (pipeline stages, UAC descriptor tree + Copy log, 440 Hz test tone)
  */
+import * as DocumentPicker from 'expo-document-picker';
+import * as FileSystem from 'expo-file-system/legacy';
 import { useEffect, useState } from 'react';
 import { Modal, Pressable, ScrollView, Text, TextInput, View } from 'react-native';
 
@@ -25,6 +27,7 @@ import { useT } from '@/i18n';
 import { getPlaybackLogs, mergeSanitizedLogs, subscribePlaybackLogs } from '@/lib/playbackLog';
 import {
   useAudiophile,
+  type CrossfeedPreset,
   type OutputMode,
   type PeqFilterType,
 } from '@/store/audiophile';

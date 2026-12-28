@@ -5,7 +5,7 @@
      `src/i18n/context.jsonc`, and where a string shows up is read off the
      code, so both are fixed at the source and this page follows. -->
 
-Every string the app can show, under the screen it shows up on. 1319 of them.
+Every string the app can show, under the screen it shows up on. 1374 of them.
 The second column is only filled in where the English is ambiguous on its own.
 If one tripped you up and the column is empty, that is worth telling us, and
 the answer goes into `src/i18n/context.jsonc` where the next translator of the
@@ -91,6 +91,7 @@ you are actually typing into, which is easier than reading it here.
 | `Download removed` | Toast: the file was deleted, the song stays in the library |
 | `Downloading Resonus {version}` |  |
 | `Duration` | Label of a field in the song information sheet: how long the song is |
+| `Edit tags & lyrics` |  |
 | `End it for everybody` | Button |
 | `End Jam` | Button: ends it for everybody |
 | `End of song` | Sleep timer button: pause when the current song ends. Short, fits a small button. |
@@ -549,11 +550,21 @@ you are actually typing into, which is easier than reading it here.
 | String | What it is |
 | --- | --- |
 | `{n} selected` | How many songs are ticked right now |
+| `Blurred cover` | A value of `Background`: the album art, blurred, behind the player |
+| `Centered` | Lyrics alignment: each line centred |
+| `Dynamic gradient` | One of the values of “Lyrics background” |
+| `Large` | A lyrics size |
+| `Left` | Lyrics alignment: lines start at the left edge |
+| `Lyrics style` |  |
 | `No lyrics available for this song.` | Empty state on the lyrics screen |
+| `Normal` | A lyrics size, the default one. Also a value of `Cover style`: the cover as it is |
+| `Plain` | One flat colour, with no picture and no gradient. A value of the player's `Background`, and of the app's when it is a `Color` |
 | `Previous` | Player control: the previous track (accessibility label) |
+| `Right` | One of the values of “Lyrics alignment” |
 | `Show cover` | Lyrics screen: the button that goes back to the cover art |
 | `Show remaining time` | What a screen reader says for a tap on the time at the end of the progress bar: what is left of the song |
 | `Show total time` | What a screen reader says for a tap on the time at the end of the progress bar: the song's whole length |
+| `Small` | A lyrics size |
 
 ## Offline
 
@@ -588,7 +599,6 @@ you are actually typing into, which is easier than reading it here.
 | `Bit-Perfect` |  |
 | `Bit-Perfect Bypass` |  |
 | `Bitrate` |  |
-| `Bluetooth` | Where the sound is playing. The name of the technology, usually left as is |
 | `BPM` | A property of the audio: beats per minute |
 | `Car` | Fallback label for the car stereo the phone is playing through, beside the devices button, when the system gives no name |
 | `Catch up` | Button: jump to where the Jam is now |
@@ -871,6 +881,7 @@ you are actually typing into, which is easier than reading it here.
 | `Search settings` |  |
 | `Sections` | Tab of Settings › Home & tabs: the rows of Home (Discover, Radios, Playlists…), their order, and the artist radios |
 | `Settings` | The app's settings, and the button that opens them |
+| `SMB, WebDAV, FTP, CUE sheets, SACD ISO` |  |
 | `songs` | Profile card stat under a number (8,214 songs). Lower case, plural. |
 | `Streaming, equalizer, autoplay` |  |
 | `Switch profile` | Profile card button that opens the list of saved profiles. |
@@ -1167,6 +1178,41 @@ you are actually typing into, which is easier than reading it here.
 | `Your library` | The tab with your albums, artists and playlists |
 | `Your library chips` | Which filter chips the Your library tab has, and their order. `Chips` are the small rounded buttons |
 
+## Settings › Lan sources
+
+| String | What it is |
+| --- | --- |
+| `Add LAN server` |  |
+| `Browse` |  |
+| `Check SACDMTOC header and DST compression` | The line under “Inspect SACD ISO”, explaining it |
+| `CUE playback requires the Android native audio core` |  |
+| `Display name` |  |
+| `Failed to inspect SACD ISO` |  |
+| `Failed to open CUE sheet` |  |
+| `Failed to open SMB stream` |  |
+| `Folder` | A folder of playlists, under its name in Your library. Also, in offline mode, the folder the phone's own music is read from |
+| `Host or URL is required` |  |
+| `Inspect SACD ISO` |  |
+| `Invalid CUE sheet` |  |
+| `LAN & CUE / SACD` |  |
+| `LAN browsing requires the Android native audio core` |  |
+| `LAN server saved` |  |
+| `LAN servers (SMB / WebDAV / FTP)` |  |
+| `Loaded {n} CUE tracks ({enc})` |  |
+| `Local CUE & SACD` |  |
+| `Open CUE sheet` |  |
+| `Parent folder` |  |
+| `Password (optional)` |  |
+| `Passwords are encrypted in Android Keystore` | The line under “Add LAN server”, explaining it |
+| `Port` |  |
+| `Protocol` |  |
+| `Remove this LAN server` |  |
+| `SACD inspection requires the Android native audio core` |  |
+| `SMB share name` |  |
+| `Streaming from {name}` |  |
+| `Username (optional)` |  |
+| `UTF-8 and Shift-JIS virtual track playback` | The line under “Open CUE sheet”, explaining it |
+
 ## Settings › Language
 
 | String | What it is |
@@ -1312,7 +1358,6 @@ you are actually typing into, which is easier than reading it here.
 | `Corners` | Chip: how rounded the corners of covers and boxes are |
 | `Couldn't load the font` | Title of the sheet shown when the chosen file could not be loaded as a font |
 | `Couldn't open the photo` | Error after picking a photo for the background |
-| `Cover color` | The colour taken from the cover art |
 | `Covers` | Under the Corners tab of Settings › Appearance: the corners of every cover art picture in the app, whose choices are Square, Rounded and More rounded |
 | `Create custom color` |  |
 | `Custom color` |  |
@@ -1448,10 +1493,10 @@ you are actually typing into, which is easier than reading it here.
 | `Centered` | Lyrics alignment: each line centred |
 | `Clips in the app too` | iOS setting: the animated cover clip also plays inside the app, not only on the lock screen |
 | `Colored mini player` | Tint the mini player with the colour of the cover art |
-| `Cover color` | The colour taken from the cover art |
 | `Cover style` | What the cover art in the player is drawn as. Its values are the lines below it |
 | `Devices on the left` | One of the values of “Arrangement” |
 | `Disable online search` | A value of `Lyrics source`: only ever use the ones that came with the file |
+| `Dynamic gradient` | One of the values of “Lyrics background” |
 | `Elements` | Which player elements to show |
 | `Favorite` | One of the choices for the button next to play on the mini player: the heart. Not a verb |
 | `Fit cover art` | Show the whole cover even if it is not square, instead of cropping it to fill |
@@ -1496,6 +1541,7 @@ you are actually typing into, which is easier than reading it here.
 | `Providers` | The services lyrics are looked for in, such as LRCLIB |
 | `Regular font weight` | A lyrics font weight: regular strokes (400) |
 | `Restart, then previous track` | A value of `Previous button`: the first press goes back to the start of this song, the second to the one before |
+| `Right` | One of the values of “Lyrics alignment” |
 | `Scroll long titles` | A title too long to fit slides sideways, over and over, instead of being cut off |
 | `Semi-bold font weight` | A lyrics font weight: semi-bold strokes (600) |
 | `Show album & year` |  |
@@ -1594,7 +1640,6 @@ you are actually typing into, which is easier than reading it here.
 | `{n} of 4 lines on the image` | Share as image: how many lyrics lines are picked, out of four |
 | `Blurred cover` | A value of `Background`: the album art, blurred, behind the player |
 | `Couldn't make the image` | Share as image: the picture could not be drawn or the share sheet could not open |
-| `Cover color` | The colour taken from the cover art |
 | `Dark::background` | Share as image: a background choice, near black (next to Cover color and Blurred cover) |
 | `Four lines at most: tap one to take it off` | Share as image: shown when a fifth lyrics line is tapped |
 | `Share as image` | Title of the screen that makes a picture of the song (cover, name, a few lines of lyrics) to post in stories. Not a link to the song |
@@ -1608,6 +1653,35 @@ you are actually typing into, which is easier than reading it here.
 | `No favorite songs to play` |  |
 | `Nothing to continue` | Notice from the launcher shortcut `Continue listening`, when there is no saved queue |
 | `Shuffle favorites` | Shortcut on the app's launcher icon (long press). Short: launchers cut long labels |
+
+## Tag editor
+
+| String | What it is |
+| --- | --- |
+| `Change cover art` |  |
+| `Cover art updated (tap Save to apply)` |  |
+| `Download synced .lrc from LRCLIB` |  |
+| `Downloaded and saved .lrc beside track` |  |
+| `Edit tags & lyrics` |  |
+| `Failed to fetch lyrics from LRCLIB` |  |
+| `Failed to pick cover image` |  |
+| `Failed to save .lrc file` |  |
+| `Failed to save tags` |  |
+| `Genre` | Label of a field in the song information sheet |
+| `Import .lrc file` |  |
+| `Local .lrc lyrics` |  |
+| `Metadata tags (lofty)` |  |
+| `No matching lyrics found on LRCLIB` |  |
+| `Save tags` |  |
+| `Saved local .lrc lyrics` |  |
+| `Saves next to the audio file` | The line under “Import .lrc file”, explaining it |
+| `Saving local .lrc requires the Android native audio core` |  |
+| `Saving…` |  |
+| `Tag editing requires the Android native audio core` |  |
+| `Tags saved successfully` |  |
+| `Title` |  |
+| `Title and artist are required to fetch lyrics` |  |
+| `Year` | Label of a field in the song information sheet: the year of the release |
 
 ## Wrapped
 
@@ -1708,6 +1782,7 @@ you are actually typing into, which is easier than reading it here.
 | `Auto-download off` | The toast that says it was turned off |
 | `Auto-download on` | The toast that says it was turned on |
 | `Back` | Screen reader label for the back arrow. A direction, not a verb |
+| `Bluetooth` | Where the sound is playing. The name of the technology, usually left as is |
 | `Cancel` | The button that closes a dialog without doing anything, and the one beside a search box |
 | `Clear` | Read out by the screen reader for the small x that empties a search box. A verb |
 | `Close` | Read out by the screen reader for a button that closes what is open. A verb |
@@ -1728,6 +1803,7 @@ you are actually typing into, which is easier than reading it here.
 | `Couldn't load songs.` | Error on the screen, with a Retry button |
 | `Couldn't play the song` | Toast: the app could not start it at all |
 | `Couldn't start the Jam` | Error |
+| `Cover color` | The colour taken from the cover art |
 | `Create` | The confirm button of the new-playlist dialog. A verb |
 | `Default` | Sorting pill: what you get when nothing is sorted, which is the order the server keeps its songs in. Not alphabetical, and not Resonus deciding. On a playlist it is the order the list came in, which is the one you made by dragging the songs if it is an ordinary playlist and the one its rules produced if it is a smart one — hence a word that is true of both rather than "custom" or "pre-defined" |
 | `Delete downloads` | Menu action: delete the downloaded files of everything here |

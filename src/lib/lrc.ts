@@ -108,7 +108,23 @@ export function parseLrc(text: string): SongLyrics | null {
     // Positive `offset` = lyrics should appear earlier (same convention as
     // OpenSubsonic offset).
     timed.sort((a, b) => a.start! - b.start!);
-    return { synced: true, lines: timed.map((l) => shift(l, offset)) };
+    const paired: LyricLine[] = [];
+    for (const raw of timed) {
+      const shifted = shift(raw, offset);
+      const prev = paired[paired.length - 1];
+      if (
+        prev &&
+        prev.start === shifted.start &&
+        !prev.translation &&
+        prev.value.trim() &&
+        shifted.value.trim()
+      ) {
+        paired[paired.length - 1] = { ...prev, translation: shifted.value };
+      } else {
+        paired.push(shifted);
+      }
+    }
+    return { synced: true, lines: paired };
   }
   // Nor one after the last.
   while (plain.length > 0 && !plain[plain.length - 1].value) plain.pop();
@@ -132,12 +148,17 @@ export function serializeLrc(lyrics: SongLyrics): string {
     return `${pad(min)}:${pad(sec)}.${pad(cs)}`;
   };
   return lyrics.lines
-    .map((l) => {
-      if (!lyrics.synced || l.start === undefined) return l.value;
-      if (!l.words?.length) return `[${stamp(l.start)}]${l.value}`;
-      const words = l.words.map((w) => `<${stamp(w.start)}>${w.value}`).join('');
-      const end = l.words[l.words.length - 1].end;
-      return `[${stamp(l.start)}]${words}${end !== undefined ? `<${stamp(end)}>` : ''}`;
+    .flatMap((l) => {
+      if (!lyrics.synced || l.start === undefined) return [l.value];
+      const tag = `[${stamp(l.start)}]`;
+      const primary = !l.words?.length
+        ? `${tag}${l.value}`
+        : `${tag}${l.words.map((w) => `<${stamp(w.start)}>${w.value}`).join('')}${
+            l.words[l.words.length - 1].end !== undefined
+              ? `<${stamp(l.words[l.words.length - 1].end!)}>`
+              : ''
+          }`;
+      return l.translation ? [primary, `${tag}${l.translation}`] : [primary];
     })
     .join('\n');
 }

@@ -1576,6 +1576,8 @@ export interface LyricLine {
   /** Milliseconds from the start of the track; only in synced lyrics. */
   start?: number;
   value: string;
+  /** Optional translated/secondary line sharing the same timestamp (bilingual LRC). */
+  translation?: string;
   /**
    * Word by word, when the lyrics were timed that finely (#165). Put back
    * together they are `value`, spaces included.

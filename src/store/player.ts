@@ -51,6 +51,7 @@ import {
   type SubsonicAuth,
 } from '@/api/backend';
 import { CLIENT_NAME, streamReachable } from '@/api/subsonic';
+import { getLanHeaders } from '@/lib/lanHeaders';
 import { appendPlaybackLog, classifyPlaybackError, sanitizeLogUrl } from '@/lib/playbackLog';
 // The data layer's, not the backend's: `getRandomSongs` honours the library
 // filter and asks each library for its share (the rest of the mix cannot be
@@ -375,8 +376,8 @@ function startLoadWatch(token: number, songId: string, engineLabel: string): voi
 
 function rawStreamUriFor(song: Song): { uri: string; headers: Record<string, string> } | null {
   const local = localSourceFor(song);
-  if (local) return { uri: local, headers: {} };
-  if (song.url) return { uri: song.url, headers: { 'User-Agent': CLIENT_NAME } };
+  if (local) return { uri: local, headers: getLanHeaders(local) };
+  if (song.url) return { uri: song.url, headers: { 'User-Agent': CLIENT_NAME, ...getLanHeaders(song.url) } };
   const auth = useAuthStore.getState().auth;
   if (!auth) return null;
   // Always request untranscoded original stream (maxBitRate = 0, format = 'raw')
@@ -5558,7 +5559,10 @@ export const usePlayerStore = create<PlayerState>((set, get) => ({
     set({ speed });
     // Only the player that is sounding: the reserve gets it when a source is
     // installed on it, and a remote renderer plays at its own pace.
-    if (!remoteKind()) applySpeed(activePlayer(), currentSong(get()));
+    if (!remoteKind()) {
+      applySpeed(activePlayer(), currentSong(get()));
+      useAudiophile.getState().setPlaybackSpeed(speed);
+    }
   },
 
   setVarispeed: (on) => {

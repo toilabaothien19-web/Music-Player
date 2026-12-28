@@ -332,7 +332,7 @@ export type AppFont = 'system' | 'condensed' | 'serif' | 'monospace' | 'casual' 
  * They're mutually exclusive, which is why this replaced the old
  * `playerColorBackground` / `lyricsColorBackground` booleans.
  */
-export type ScreenBackground = 'none' | 'color' | 'cover';
+export type ScreenBackground = 'none' | 'color' | 'cover' | 'gradient';
 
 /**
  * Backdrop for the lyrics card under the player controls. No 'cover' here: its
@@ -413,7 +413,7 @@ export const LYRICS_SIZE_POINTS: Record<LyricsSize, number> = { small: 22, norma
 /** Font weights Android and iOS can both synthesize consistently. */
 export const LYRICS_WEIGHTS = ['300', '400', '500', '600', '700'] as const;
 export type LyricsWeight = (typeof LYRICS_WEIGHTS)[number];
-export type LyricsAlign = 'left' | 'center';
+export type LyricsAlign = 'left' | 'center' | 'right';
 /** What sits next to play on the mini player. */
 export type MiniPlayerButtons = 'favorite' | 'next' | 'previousNext' | 'none';
 /** The corners of the cover art in the player. */
@@ -2039,7 +2039,12 @@ function applySaved(raw: unknown, set: (partial: Partial<SettingsState>) => void
   if (typeof parsed.replayGainPreampDb === 'number') {
     set({ replayGainPreampDb: clampReplayGainPreamp(parsed.replayGainPreampDb) });
   }
-  if (parsed.lyricsBackground === 'none' || parsed.lyricsBackground === 'color' || parsed.lyricsBackground === 'cover') {
+  if (
+    parsed.lyricsBackground === 'none' ||
+    parsed.lyricsBackground === 'color' ||
+    parsed.lyricsBackground === 'cover' ||
+    parsed.lyricsBackground === 'gradient'
+  ) {
     set({ lyricsBackground: parsed.lyricsBackground });
   } else if (typeof parsed.lyricsColorBackground === 'boolean') {
     // Same migration as the player's: on → tinted, off → flat.
@@ -2076,7 +2081,7 @@ function applySaved(raw: unknown, set: (partial: Partial<SettingsState>) => void
   if (oneOf(parsed.lyricsWeight, LYRICS_WEIGHTS)) {
     set({ lyricsWeight: parsed.lyricsWeight });
   }
-  if (oneOf(parsed.lyricsAlign, ['left', 'center'] as const)) {
+  if (oneOf(parsed.lyricsAlign, ['left', 'center', 'right'] as const)) {
     set({ lyricsAlign: parsed.lyricsAlign });
   }
   if (oneOf(parsed.miniPlayerButtons, ['favorite', 'next', 'previousNext', 'none'] as const)) {

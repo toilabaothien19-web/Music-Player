@@ -404,6 +404,9 @@ enum InnerDecoder {
 pub struct OpenTrack {
     pub info: TrackFormat,
     inner: InnerDecoder,
+    cue_start_ms: u64,
+    cue_end_ms: Option<u64>,
+    emitted_frames: u64,
 }
 
 fn normalize_uri(uri: &str) -> (&str, bool) {
@@ -427,8 +430,9 @@ fn extension_hint(uri: &str) -> Option<String> {
 }
 
 fn sanitize_source_label(uri: &str) -> String {
-    let (path_or_url, is_http) = normalize_uri(uri);
-    if is_http {
+    let (clean, _, _) = crate::cue::parse_cue_uri_bounds(uri);
+    let (path_or_url, is_http) = normalize_uri(&clean);
+    if is_http || path_or_url.starts_with("ftp://") {
         if let Some((scheme, rest)) = path_or_url.split_once("://") {
             let host = rest.split('/').next().unwrap_or(rest);
             let host_clean = host.split('?').next().unwrap_or(host);
@@ -440,15 +444,40 @@ fn sanitize_source_label(uri: &str) -> String {
     path_or_url.to_string()
 }
 
+fn get_header_ci<'a>(headers: &'a HashMap<String, String>, name: &str) -> Option<&'a str> {
+    headers
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case(name))
+        .map(|(_, v)| v.as_str())
+}
+
 impl OpenTrack {
     pub fn open(uri: &str, headers: &HashMap<String, String>) -> Result<Self, PlaybackError> {
-        let (path_or_url, is_http) = normalize_uri(uri);
+        let (clean_uri, cue_start_opt, cue_end_ms) = crate::cue::parse_cue_uri_bounds(uri);
+        let cue_start_ms = cue_start_opt.unwrap_or(0);
+        let (path_or_url, is_http) = normalize_uri(&clean_uri);
+        let is_ftp = path_or_url.starts_with("ftp://");
         let source_path_or_server = sanitize_source_label(uri);
+        let ext = extension_hint(path_or_url);
+
+        if matches!(ext.as_deref(), Some("iso")) && !is_http && !is_ftp {
+            let info = crate::sacd::inspect_sacd_iso(path_or_url)
+                .map_err(|e| PlaybackError::new("DECODE_ERROR", e))?;
+            return Err(PlaybackError::new("SACD_ISO", info.status_message));
+        }
+
         let byte_len: Option<u64>;
         let source: Box<dyn MediaSource> = if is_http {
             let http = HttpMediaSource::open(path_or_url.to_string(), headers.clone())?;
             byte_len = http.byte_len();
             Box::new(http)
+        } else if is_ftp {
+            let user = get_header_ci(headers, "X-Lan-User");
+            let pass = get_header_ci(headers, "X-Lan-Pass");
+            let ftp = crate::lan::FtpMediaSource::open(path_or_url, user, pass)
+                .map_err(|e| PlaybackError::new("NETWORK_ERROR", e))?;
+            byte_len = ftp.byte_len();
+            Box::new(ftp)
         } else {
             let file = File::open(path_or_url).map_err(|e| {
                 PlaybackError::new(
@@ -460,7 +489,6 @@ impl OpenTrack {
             Box::new(file)
         };
 
-        let ext = extension_hint(path_or_url);
         if matches!(ext.as_deref(), Some("dsf") | Some("dff")) {
             let dsd = DsdReader::open(source)
                 .map_err(|e| PlaybackError::new("DECODE_ERROR", e))?;
@@ -470,6 +498,11 @@ impl OpenTrack {
             };
             let bitrate_kbps =
                 ((dsd.info.dsd_sample_rate as u64 * dsd.info.channels as u64) / 1000) as u32;
+            let raw_dur = dsd.info.duration_ms;
+            let duration_ms = match cue_end_ms {
+                Some(end) => end.saturating_sub(cue_start_ms),
+                None => raw_dur.saturating_sub(cue_start_ms),
+            };
             let info = TrackFormat {
                 codec_name,
                 kind: SourceKind::Dsd,
@@ -478,14 +511,21 @@ impl OpenTrack {
                 bit_depth: 1,
                 bitrate_kbps,
                 channels: dsd.info.channels,
-                duration_ms: dsd.info.duration_ms,
+                duration_ms,
                 uri: uri.to_string(),
                 source_path_or_server,
             };
-            return Ok(Self {
+            let mut opened = Self {
                 info,
                 inner: InnerDecoder::Dsd(dsd),
-            });
+                cue_start_ms,
+                cue_end_ms,
+                emitted_frames: 0,
+            };
+            if cue_start_ms > 0 {
+                let _ = opened.seek_ms(0);
+            }
+            return Ok(opened);
         }
 
         let mss = MediaSourceStream::new(source, Default::default());
@@ -504,7 +544,19 @@ impl OpenTrack {
                 },
                 &MetadataOptions::default(),
             )
-            .map_err(|e| PlaybackError::new("DECODE_ERROR", format!("Symphonia probe failed: {e}")))?;
+            .map_err(|e| {
+                if matches!(ext.as_deref(), Some("ape") | Some("wv")) {
+                    PlaybackError::new(
+                        "DECODE_ERROR",
+                        format!(
+                            "Codec '.{}' is not natively supported by the current Symphonia build ({e})",
+                            ext.as_deref().unwrap_or("")
+                        ),
+                    )
+                } else {
+                    PlaybackError::new("DECODE_ERROR", format!("Symphonia probe failed: {e}"))
+                }
+            })?;
 
         let format = probed.format;
         let track = format
@@ -518,7 +570,7 @@ impl OpenTrack {
         let sample_rate = params.sample_rate.unwrap_or(44_100);
         let channels = params.channels.map(|c| c.count()).unwrap_or(2);
         let bit_depth = params.bits_per_sample.unwrap_or(16) as u8;
-        let duration_ms = match (params.n_frames, params.time_base) {
+        let full_duration_ms = match (params.n_frames, params.time_base) {
             (Some(frames), Some(tb)) => {
                 let t = tb.calc_time(frames);
                 (t.seconds * 1000) + ((t.frac * 1000.0) as u64)
@@ -526,7 +578,11 @@ impl OpenTrack {
             (Some(frames), None) => (frames as u128 * 1000 / sample_rate as u128) as u64,
             _ => 0,
         };
-        let bitrate_kbps = match (byte_len, duration_ms) {
+        let duration_ms = match cue_end_ms {
+            Some(end) => end.saturating_sub(cue_start_ms),
+            None => full_duration_ms.saturating_sub(cue_start_ms),
+        };
+        let bitrate_kbps = match (byte_len, full_duration_ms) {
             (Some(len), dur) if dur > 0 => ((len as u128 * 8) / dur as u128) as u32,
             _ => 0,
         };
@@ -555,26 +611,35 @@ impl OpenTrack {
             source_path_or_server,
         };
 
-        Ok(Self {
+        let mut opened = Self {
             info,
             inner: InnerDecoder::Symphonia {
                 format,
                 decoder,
                 track_id,
             },
-        })
+            cue_start_ms,
+            cue_end_ms,
+            emitted_frames: 0,
+        };
+        if cue_start_ms > 0 {
+            let _ = opened.seek_ms(0);
+        }
+        Ok(opened)
     }
 
     pub fn seek_ms(&mut self, ms: u64) -> Result<(), String> {
+        let abs_ms = self.cue_start_ms.saturating_add(ms);
+        self.emitted_frames = ms * (self.info.sample_rate.max(1) as u64) / 1000;
         match &mut self.inner {
-            InnerDecoder::Dsd(dsd) => dsd.seek_ms(ms),
+            InnerDecoder::Dsd(dsd) => dsd.seek_ms(abs_ms),
             InnerDecoder::Symphonia {
                 format,
                 decoder,
                 track_id,
                 ..
             } => {
-                let time = Time::from((ms as f64) / 1000.0);
+                let time = Time::from((abs_ms as f64) / 1000.0);
                 format
                     .seek(
                         SeekMode::Accurate,
@@ -590,8 +655,16 @@ impl OpenTrack {
         }
     }
 
-    /// Reads next decoded chunk; returns `Ok(None)` on clean EOF.
+    /// Reads next decoded chunk; returns `Ok(None)` on clean EOF or CUE track boundary.
     pub fn next_chunk(&mut self) -> Result<Option<DecodedChunk>, String> {
+        if let Some(end_ms) = self.cue_end_ms {
+            let max_ms = end_ms.saturating_sub(self.cue_start_ms);
+            let cur_ms = self.emitted_frames * 1000 / (self.info.sample_rate.max(1) as u64);
+            if cur_ms >= max_ms {
+                return Ok(None);
+            }
+        }
+
         match &mut self.inner {
             InnerDecoder::Dsd(dsd) => {
                 let frames_per_chunk = 1024usize;
@@ -601,6 +674,7 @@ impl OpenTrack {
                 if got == 0 {
                     Ok(None)
                 } else {
+                    self.emitted_frames = self.emitted_frames.saturating_add(got as u64);
                     buf.truncate(got * ch);
                     Ok(Some(DecodedChunk::DsdRaw(buf)))
                 }
@@ -632,8 +706,23 @@ impl OpenTrack {
                     Err(e) => return Err(format!("Decode error: {e}")),
                 };
 
-                let samples = audio_buf_to_interleaved_f64(decoded);
+                let mut samples = audio_buf_to_interleaved_f64(decoded);
                 if !samples.is_empty() {
+                    let ch = self.info.channels.max(1) as usize;
+                    let frames = (samples.len() / ch) as u64;
+                    if let Some(end_ms) = self.cue_end_ms {
+                        let max_frames = end_ms.saturating_sub(self.cue_start_ms)
+                            * (self.info.sample_rate.max(1) as u64)
+                            / 1000;
+                        if self.emitted_frames >= max_frames {
+                            return Ok(None);
+                        }
+                        let allowed = (max_frames - self.emitted_frames).min(frames) as usize;
+                        samples.truncate(allowed * ch);
+                        self.emitted_frames = self.emitted_frames.saturating_add(allowed as u64);
+                    } else {
+                        self.emitted_frames = self.emitted_frames.saturating_add(frames);
+                    }
                     return Ok(Some(DecodedChunk::PcmF64(samples)));
                 }
             },

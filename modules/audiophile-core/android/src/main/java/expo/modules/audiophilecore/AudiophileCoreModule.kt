@@ -126,6 +126,11 @@ class AudiophileCoreModule : Module() {
       }
       volumeController = null
       try {
+        SmbLanClient.shutdown()
+      } catch (_: Throwable) {
+        // ignore
+      }
+      try {
         usbManager?.disconnect()
         usbManager?.unregister()
       } catch (_: Throwable) {
@@ -424,6 +429,141 @@ class AudiophileCoreModule : Module() {
         return@Function defaultDiagnostics()
       }
       parseJsonToMap(NativeAudioCore.nativeGetDiagnostics(), defaultDiagnostics())
+    }
+
+    AsyncFunction("parseCueFile") { path: String, promise: Promise ->
+      if (!NativeAudioCore.isLoaded) {
+        promise.resolve(mapOf("error" to "Native library not loaded"))
+        return@AsyncFunction
+      }
+      ioExecutor.execute {
+        try {
+          val raw = NativeAudioCore.nativeParseCueFile(path)
+          promise.resolve(parseJsonToMap(raw, mapOf("error" to "Failed to parse CUE response")))
+        } catch (t: Throwable) {
+          promise.resolve(mapOf("error" to (t.message ?: "CUE parse error")))
+        }
+      }
+    }
+
+    AsyncFunction("inspectSacdIso") { path: String, promise: Promise ->
+      if (!NativeAudioCore.isLoaded) {
+        promise.resolve(
+          mapOf(
+            "isValid" to false,
+            "albumTitle" to "",
+            "areaLabel" to "Unknown",
+            "trackCount" to 0,
+            "isDstCompressed" to false,
+            "sampleRateHz" to 0,
+            "statusMessage" to "Native library not loaded",
+            "error" to "Native library not loaded",
+          ),
+        )
+        return@AsyncFunction
+      }
+      ioExecutor.execute {
+        try {
+          val raw = NativeAudioCore.nativeInspectSacdIso(path)
+          promise.resolve(parseJsonToMap(raw, mapOf("isValid" to false, "statusMessage" to "SACD read failed")))
+        } catch (t: Throwable) {
+          promise.resolve(
+            mapOf("isValid" to false, "statusMessage" to (t.message ?: "SACD error"), "error" to (t.message ?: "SACD error")),
+          )
+        }
+      }
+    }
+
+    AsyncFunction("lanList") { params: Map<String, Any?>, promise: Promise ->
+      ioExecutor.execute {
+        try {
+          val proto = (params["protocol"] as? String ?: "").lowercase()
+          val hostOrUrl = params["hostOrUrl"] as? String ?: ""
+          val port = (params["port"] as? Number)?.toInt() ?: 0
+          val share = params["share"] as? String ?: ""
+          val path = params["path"] as? String ?: "/"
+          val username = params["username"] as? String ?: ""
+          val password = params["password"] as? String ?: ""
+          val domain = params["domain"] as? String ?: ""
+
+          if (proto == "smb") {
+            val entries = SmbLanClient.list(hostOrUrl, port, share, path, username, password, domain)
+            promise.resolve(mapOf("entries" to entries))
+          } else {
+            if (!NativeAudioCore.isLoaded) {
+              promise.resolve(mapOf("entries" to emptyList<Any>(), "error" to "Native library not loaded"))
+              return@execute
+            }
+            val raw = NativeAudioCore.nativeLanList(proto, hostOrUrl, port, path, username, password)
+            promise.resolve(parseJsonToMap(raw, mapOf("entries" to emptyList<Any>(), "error" to "LAN list failed")))
+          }
+        } catch (t: Throwable) {
+          promise.resolve(mapOf("entries" to emptyList<Any>(), "error" to (t.message ?: "LAN error")))
+        }
+      }
+    }
+
+    AsyncFunction("smbPrepareStream") { params: Map<String, Any?>, promise: Promise ->
+      ioExecutor.execute {
+        try {
+          val host = params["host"] as? String ?: ""
+          val port = (params["port"] as? Number)?.toInt() ?: 445
+          val share = params["share"] as? String ?: ""
+          val filePath = params["filePath"] as? String ?: ""
+          val username = params["username"] as? String ?: ""
+          val password = params["password"] as? String ?: ""
+          val domain = params["domain"] as? String ?: ""
+          promise.resolve(SmbLanClient.prepareStream(host, port, share, filePath, username, password, domain))
+        } catch (t: Throwable) {
+          promise.resolve(mapOf("error" to (t.message ?: "SMB stream failed")))
+        }
+      }
+    }
+
+    AsyncFunction("readAudioTags") { path: String, promise: Promise ->
+      if (!NativeAudioCore.isLoaded) {
+        promise.resolve(mapOf("error" to "Native library not loaded"))
+        return@AsyncFunction
+      }
+      ioExecutor.execute {
+        try {
+          val raw = NativeAudioCore.nativeReadAudioTags(path)
+          promise.resolve(parseJsonToMap(raw, mapOf("error" to "Tag read failed")))
+        } catch (t: Throwable) {
+          promise.resolve(mapOf("error" to (t.message ?: "Tag read error")))
+        }
+      }
+    }
+
+    AsyncFunction("writeAudioTags") { path: String, tags: Map<String, Any?>, promise: Promise ->
+      if (!NativeAudioCore.isLoaded) {
+        promise.resolve(mapOf("ok" to false, "error" to "Native library not loaded"))
+        return@AsyncFunction
+      }
+      ioExecutor.execute {
+        try {
+          val payloadJson = JSONObject(tags).toString()
+          val raw = NativeAudioCore.nativeWriteAudioTags(path, payloadJson)
+          promise.resolve(parseJsonToMap(raw, mapOf("ok" to false, "error" to "Tag write failed")))
+        } catch (t: Throwable) {
+          promise.resolve(mapOf("ok" to false, "error" to (t.message ?: "Tag write error")))
+        }
+      }
+    }
+
+    AsyncFunction("saveLocalLrc") { audioPath: String, lrcText: String, promise: Promise ->
+      if (!NativeAudioCore.isLoaded) {
+        promise.resolve(mapOf("ok" to false, "error" to "Native library not loaded"))
+        return@AsyncFunction
+      }
+      ioExecutor.execute {
+        try {
+          val raw = NativeAudioCore.nativeSaveSiblingLrc(audioPath, lrcText)
+          promise.resolve(parseJsonToMap(raw, mapOf("ok" to false, "error" to "LRC save failed")))
+        } catch (t: Throwable) {
+          promise.resolve(mapOf("ok" to false, "error" to (t.message ?: "LRC save error")))
+        }
+      }
     }
 
     Function("copyToClipboard") { text: String ->

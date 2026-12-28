@@ -457,6 +457,7 @@ export function LyricsSettings() {
         options={[
           { value: 'left', label: t('Left') },
           { value: 'center', label: t('Centered') },
+          { value: 'right', label: t('Right') },
         ]}
         value={lyricsAlign}
         onChange={setLyricsAlign}
@@ -486,6 +487,7 @@ export function LyricsSettings() {
           { value: 'none', label: t('Plain') },
           { value: 'color', label: t('Cover color') },
           { value: 'cover', label: t('Blurred cover') },
+          { value: 'gradient', label: t('Dynamic gradient') },
         ]}
         value={lyricsBackground}
         onChange={setLyricsBackground}

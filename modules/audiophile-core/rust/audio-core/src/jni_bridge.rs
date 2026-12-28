@@ -530,6 +530,112 @@ mod android {
     ) -> jstring {
         env.new_string(engine().diagnostics_json()).unwrap().into_raw()
     }
+
+    #[no_mangle]
+    pub extern "system" fn Java_expo_modules_audiophilecore_NativeAudioCore_nativeParseCueFile(
+        mut env: JNIEnv,
+        _class: JClass,
+        path: JString,
+    ) -> jstring {
+        let p = get_string(&mut env, path);
+        let out = match crate::cue::parse_cue_file(&p) {
+            Ok(sheet) => serde_json::to_string(&sheet).unwrap_or_else(|e| {
+                serde_json::json!({ "error": e.to_string() }).to_string()
+            }),
+            Err(e) => serde_json::json!({ "error": e }).to_string(),
+        };
+        env.new_string(out).unwrap().into_raw()
+    }
+
+    #[no_mangle]
+    pub extern "system" fn Java_expo_modules_audiophilecore_NativeAudioCore_nativeInspectSacdIso(
+        mut env: JNIEnv,
+        _class: JClass,
+        path: JString,
+    ) -> jstring {
+        let p = get_string(&mut env, path);
+        let out = match crate::sacd::inspect_sacd_iso(&p) {
+            Ok(info) => serde_json::to_string(&info).unwrap_or_else(|e| {
+                serde_json::json!({ "error": e.to_string() }).to_string()
+            }),
+            Err(e) => serde_json::json!({ "error": e }).to_string(),
+        };
+        env.new_string(out).unwrap().into_raw()
+    }
+
+    #[no_mangle]
+    pub extern "system" fn Java_expo_modules_audiophilecore_NativeAudioCore_nativeLanList(
+        mut env: JNIEnv,
+        _class: JClass,
+        protocol: JString,
+        host_or_url: JString,
+        port: jint,
+        path: JString,
+        username: JString,
+        password: JString,
+    ) -> jstring {
+        let proto = get_string(&mut env, protocol).to_ascii_lowercase();
+        let target = get_string(&mut env, host_or_url);
+        let p = get_string(&mut env, path);
+        let user = get_string(&mut env, username);
+        let pass = get_string(&mut env, password);
+        let res = match proto.as_str() {
+            "webdav" => crate::lan::webdav_list(&target, &p, &user, &pass),
+            "ftp" => crate::lan::ftp_list(&target, port.max(1) as u16, &p, &user, &pass),
+            other => Err(format!("Unsupported Rust LAN protocol: {other}")),
+        };
+        let out = match res {
+            Ok(entries) => serde_json::json!({ "entries": entries }).to_string(),
+            Err(e) => serde_json::json!({ "error": e }).to_string(),
+        };
+        env.new_string(out).unwrap().into_raw()
+    }
+
+    #[no_mangle]
+    pub extern "system" fn Java_expo_modules_audiophilecore_NativeAudioCore_nativeReadAudioTags(
+        mut env: JNIEnv,
+        _class: JClass,
+        path: JString,
+    ) -> jstring {
+        let p = get_string(&mut env, path);
+        let out = match crate::tags::read_audio_tags(&p) {
+            Ok(json) => json,
+            Err(e) => serde_json::json!({ "error": e }).to_string(),
+        };
+        env.new_string(out).unwrap().into_raw()
+    }
+
+    #[no_mangle]
+    pub extern "system" fn Java_expo_modules_audiophilecore_NativeAudioCore_nativeWriteAudioTags(
+        mut env: JNIEnv,
+        _class: JClass,
+        path: JString,
+        payload_json: JString,
+    ) -> jstring {
+        let p = get_string(&mut env, path);
+        let json = get_string(&mut env, payload_json);
+        let out = match crate::tags::write_audio_tags(&p, &json) {
+            Ok(()) => serde_json::json!({ "ok": true }).to_string(),
+            Err(e) => serde_json::json!({ "ok": false, "error": e }).to_string(),
+        };
+        env.new_string(out).unwrap().into_raw()
+    }
+
+    #[no_mangle]
+    pub extern "system" fn Java_expo_modules_audiophilecore_NativeAudioCore_nativeSaveSiblingLrc(
+        mut env: JNIEnv,
+        _class: JClass,
+        audio_path: JString,
+        lrc_text: JString,
+    ) -> jstring {
+        let p = get_string(&mut env, audio_path);
+        let text = get_string(&mut env, lrc_text);
+        let out = match crate::tags::save_sibling_lrc(&p, &text) {
+            Ok(saved_path) => serde_json::json!({ "ok": true, "path": saved_path }).to_string(),
+            Err(e) => serde_json::json!({ "ok": false, "error": e }).to_string(),
+        };
+        env.new_string(out).unwrap().into_raw()
+    }
 }
 
 #[cfg(target_os = "android")]

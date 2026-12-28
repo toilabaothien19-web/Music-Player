@@ -196,4 +196,17 @@ object NativeAudioCore {
   @JvmStatic external fun nativePlayTestTone(enabled: Boolean)
   @JvmStatic external fun nativeGetSignalPath(): String
   @JvmStatic external fun nativeGetDiagnostics(): String
+  @JvmStatic external fun nativeParseCueFile(path: String): String
+  @JvmStatic external fun nativeInspectSacdIso(path: String): String
+  @JvmStatic external fun nativeLanList(
+    protocol: String,
+    hostOrUrl: String,
+    port: Int,
+    path: String,
+    username: String,
+    password: String,
+  ): String
+  @JvmStatic external fun nativeReadAudioTags(path: String): String
+  @JvmStatic external fun nativeWriteAudioTags(path: String, payloadJson: String): String
+  @JvmStatic external fun nativeSaveSiblingLrc(audioPath: String, lrcText: String): String
 }

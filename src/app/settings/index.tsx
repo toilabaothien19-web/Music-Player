@@ -82,6 +82,13 @@ export default function SettingsScreen({ asTab = false }: { asTab?: boolean }) {
       icon: 'headset-outline' as const,
     },
     {
+      key: 'lan-sources',
+      group: 'listening' as const,
+      title: 'LAN & CUE / SACD',
+      hint: t('SMB, WebDAV, FTP, CUE sheets, SACD ISO'),
+      icon: 'server-outline' as const,
+    },
+    {
       key: 'player',
       group: 'listening' as const,
       title: 'Player',

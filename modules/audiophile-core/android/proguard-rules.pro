@@ -4,6 +4,13 @@
 -keep class expo.modules.audiophilecore.AudiophileCoreModule { *; }
 -keep class expo.modules.audiophilecore.AudiophilePlaybackService { *; }
 -keep class expo.modules.audiophilecore.HardwareVolumeController { *; }
+-keep class expo.modules.audiophilecore.SmbLanClient { *; }
+-keep class com.hierynomus.** { *; }
+
+-dontwarn com.hierynomus.**
+-dontwarn org.bouncycastle.**
+-dontwarn org.slf4j.**
+-dontwarn javax.naming.**
 
 -keepclasseswithmembernames class * {
     native <methods>;

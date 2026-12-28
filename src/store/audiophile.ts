@@ -10,10 +10,21 @@ import { requireOptionalNativeModule } from 'expo-modules-core';
 import { Platform } from 'react-native';
 import { create } from 'zustand';
 
+import { getAudioRoute, subscribeAudioRoute } from '@/lib/audioRoute';
+import {
+  findDevicePreset,
+  removeDevicePreset,
+  resolveOutputDevice,
+  upsertDevicePreset,
+  type DeviceEqPreset,
+} from '@/lib/deviceEq';
 import { appendPlaybackLog, getPlaybackLogs, mergeSanitizedLogs } from '@/lib/playbackLog';
 import { getItem, setItem } from '@/lib/storage';
+import { useToast } from '@/store/toast';
 
 const STORAGE_KEY = 'resonus.audiophile';
+
+export type CrossfeedPreset = 'off' | 'default' | 'chu_moy' | 'jan_meier' | 'custom';
 
 export type OutputMode =
   | 'auto'
@@ -150,6 +161,75 @@ export interface NativeAudiophileCore {
   playTestTone: (enabled: boolean) => void;
   getSignalPath: () => SignalPathInfo;
   getDiagnostics: () => DiagnosticsInfo;
+  parseCueFile: (path: string) => Promise<{
+    albumTitle?: string;
+    albumPerformer?: string;
+    encoding?: string;
+    tracks?: {
+      number: number;
+      title: string;
+      performer: string;
+      filePath: string;
+      startMs: number;
+      endMs?: number | null;
+      uri: string;
+    }[];
+    error?: string;
+  }>;
+  inspectSacdIso: (path: string) => Promise<{
+    isValid: boolean;
+    albumTitle: string;
+    areaLabel: string;
+    trackCount: number;
+    isDstCompressed: boolean;
+    sampleRateHz: number;
+    statusMessage: string;
+    error?: string;
+  }>;
+  lanList: (params: {
+    protocol: 'webdav' | 'ftp' | 'smb';
+    hostOrUrl: string;
+    port: number;
+    share?: string;
+    path: string;
+    username: string;
+    password: string;
+    domain?: string;
+  }) => Promise<{
+    entries: { name: string; path: string; isDir: boolean; sizeBytes: number }[];
+    error?: string;
+  }>;
+  smbPrepareStream: (params: {
+    host: string;
+    port: number;
+    share: string;
+    filePath: string;
+    username: string;
+    password: string;
+    domain?: string;
+  }) => Promise<{ url?: string; headers?: Record<string, string>; error?: string }>;
+  readAudioTags: (path: string) => Promise<{
+    title: string;
+    artist: string;
+    album: string;
+    year: number | null;
+    genre: string;
+    hasCover: boolean;
+    coverBase64: string;
+    error?: string;
+  }>;
+  writeAudioTags: (
+    path: string,
+    tags: {
+      title?: string;
+      artist?: string;
+      album?: string;
+      year?: number | null;
+      genre?: string;
+      coverBase64?: string;
+    },
+  ) => Promise<{ ok: boolean; error?: string }>;
+  saveLocalLrc: (audioPath: string, lrcText: string) => Promise<{ ok: boolean; path?: string; error?: string }>;
   copyToClipboard: (text: string) => void;
   updateNotificationMetadata: (title: string, artist: string, isPlaying: boolean) => void;
   addListener: <T>(eventName: string, listener: (event: T) => void) => { remove: () => void };

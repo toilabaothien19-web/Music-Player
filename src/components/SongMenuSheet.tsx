@@ -767,6 +767,25 @@ export function SongMenuSheet() {
                         onPress={() => setMode('export')}
                       />
                     ) : null}
+                    {Platform.OS === 'android' &&
+                    (song.localUri || dlUri) &&
+                    !/^(https?|ftp):\/\//i.test(song.localUri || dlUri || '') ? (
+                      <Action
+                        icon="create-outline"
+                        label={t('Edit tags & lyrics')}
+                        onPress={() => {
+                          const targetPath = song.localUri || dlUri || '';
+                          const qs = new URLSearchParams({
+                            songId: song.id,
+                            path: targetPath,
+                            title: song.title,
+                            artist: song.artist ?? '',
+                            album: song.album ?? '',
+                          }).toString();
+                          goDetail(close, `/tag-editor?${qs}`);
+                        }}
+                      />
+                    ) : null}
                     {showLyrics ? (
                       <Action
                         icon="mic-outline"

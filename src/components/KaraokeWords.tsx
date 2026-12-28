@@ -46,6 +46,7 @@ interface KaraokeWordsProps {
   words: LyricWord[];
   active: boolean;
   centered: boolean;
+  align?: 'left' | 'center' | 'right';
   textStyle: StyleProp<TextStyle>;
   activeColor: string;
   inactiveColor: string;
@@ -60,11 +61,13 @@ export const KaraokeWords = memo(function KaraokeWords({
   words,
   active,
   centered,
+  align,
   textStyle,
   activeColor,
   inactiveColor,
   paddingVertical,
 }: KaraokeWordsProps) {
+  const effectiveAlign = align ?? (centered ? 'center' : 'left');
   const label = words.map((word) => word.value).join('');
   const groups = wordGroups(words);
   const content = active ? (
@@ -105,7 +108,8 @@ export const KaraokeWords = memo(function KaraokeWords({
       accessibilityLabel={label}
       style={[
         styles.flow,
-        centered && styles.flowCentered,
+        effectiveAlign === 'center' && styles.flowCentered,
+        effectiveAlign === 'right' && { justifyContent: 'flex-end' },
         { paddingVertical },
       ]}
     >

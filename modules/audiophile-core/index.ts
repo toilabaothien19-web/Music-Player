@@ -114,6 +114,54 @@ export interface HardwareVolumeChangeEvent {
   isHardware: boolean;
 }
 
+export interface CueTrackInfo {
+  number: number;
+  title: string;
+  performer: string;
+  filePath: string;
+  index00Ms?: number | null;
+  startMs: number;
+  endMs?: number | null;
+  uri: string;
+}
+
+export interface CueSheetResult {
+  albumTitle?: string;
+  albumPerformer?: string;
+  encoding?: string;
+  tracks?: CueTrackInfo[];
+  error?: string;
+}
+
+export interface SacdInspectResult {
+  isValid: boolean;
+  albumTitle: string;
+  areaLabel: string;
+  trackCount: number;
+  isDstCompressed: boolean;
+  sampleRateHz: number;
+  statusMessage: string;
+  error?: string;
+}
+
+export interface LanEntryInfo {
+  name: string;
+  path: string;
+  isDir: boolean;
+  sizeBytes: number;
+}
+
+export interface AudioTagsInfo {
+  title: string;
+  artist: string;
+  album: string;
+  year: number | null;
+  genre: string;
+  hasCover: boolean;
+  coverBase64: string;
+  error?: string;
+}
+
 export interface EngineErrorEvent {
   code?: string;
   message: string;
@@ -158,6 +206,30 @@ interface NativeAudiophileCore {
   playTestTone: (enabled: boolean) => void;
   getSignalPath: () => SignalPathInfo;
   getDiagnostics: () => DiagnosticsInfo;
+  parseCueFile: (path: string) => Promise<CueSheetResult>;
+  inspectSacdIso: (path: string) => Promise<SacdInspectResult>;
+  lanList: (params: {
+    protocol: 'webdav' | 'ftp' | 'smb';
+    hostOrUrl: string;
+    port: number;
+    share?: string;
+    path: string;
+    username: string;
+    password: string;
+    domain?: string;
+  }) => Promise<{ entries: LanEntryInfo[]; error?: string }>;
+  smbPrepareStream: (params: {
+    host: string;
+    port: number;
+    share: string;
+    filePath: string;
+    username: string;
+    password: string;
+    domain?: string;
+  }) => Promise<{ url?: string; headers?: Record<string, string>; error?: string }>;
+  readAudioTags: (path: string) => Promise<AudioTagsInfo>;
+  writeAudioTags: (path: string, tags: Partial<AudioTagsInfo>) => Promise<{ ok: boolean; error?: string }>;
+  saveLocalLrc: (audioPath: string, lrcText: string) => Promise<{ ok: boolean; path?: string; error?: string }>;
   copyToClipboard: (text: string) => void;
   updateNotificationMetadata: (title: string, artist: string, isPlaying: boolean) => void;
   addListener: <K extends keyof AudiophileEvents>(

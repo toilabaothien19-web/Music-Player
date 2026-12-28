@@ -490,7 +490,9 @@ export default function RootLayout() {
                 <Stack.Screen name="settings/network" />
                 <Stack.Screen name="settings/password" />
                 <Stack.Screen name="settings/audio-engine" />
+                <Stack.Screen name="settings/lan-sources" />
                 <Stack.Screen name="settings/diagnostics" />
+                <Stack.Screen name="tag-editor" />
                 <Stack.Screen name="settings/general" />
                 <Stack.Screen name="settings/lyrics-providers" />
                 <Stack.Screen name="settings/services" />

@@ -52,6 +52,7 @@ import { currentSong, usePlayerStore } from '@/store/player';
 import {
   LYRICS_SIZE_POINTS,
   APP_FONT_FAMILY,
+  type LyricsAlign,
   type LyricsSize,
   type LyricsWeight,
   useSettings,
@@ -264,7 +265,8 @@ export function SyncedLyricsView({
   const anchor = large ? 0.42 : 0.3;
   const size = useSettings((s) => s.lyricsSize);
   const weight = useSettings((s) => s.lyricsWeight);
-  const centered = useSettings((s) => s.lyricsAlign) === 'center';
+  const align = useSettings((s) => s.lyricsAlign);
+  const centered = align === 'center';
   const blurInactiveLyrics = useSettings((s) => s.blurInactiveLyrics);
   const blurEnabled = blurInactiveLyrics && !browsing;
 
@@ -478,6 +480,7 @@ export function SyncedLyricsView({
             key={i}
             index={i}
             text={line.value.trim() || '♪'}
+            translation={line.translation}
             words={line.words}
             active={i === current}
             past={current >= 0 && i < current}
@@ -486,6 +489,7 @@ export function SyncedLyricsView({
             size={size}
             weight={weight}
             centered={centered}
+            align={align}
             onMeasure={onMeasure}
             selected={picked.has(i)}
           />
@@ -538,6 +542,7 @@ export function SyncedLyricsView({
 const LyricRow = memo(({
   index,
   text,
+  translation,
   words,
   active,
   past,
@@ -546,11 +551,13 @@ const LyricRow = memo(({
   size,
   weight,
   centered,
+  align,
   onMeasure,
   selected = false,
 }: {
   index: number;
   text: string;
+  translation?: string;
   words?: LyricWord[];
   active: boolean;
   /** Lines before the current one: same colour as active, slightly dimmer. */
@@ -561,10 +568,12 @@ const LyricRow = memo(({
   size: LyricsSize;
   weight: LyricsWeight;
   centered: boolean;
+  align?: LyricsAlign;
   onMeasure: (index: number, y: number, h: number) => void;
   /** Picked to be shared (#315). */
   selected?: boolean;
 }) => {
+  const effectiveAlign: LyricsAlign = align ?? (centered ? 'center' : 'left');
   // Memoized, so the screen repainting is not enough to bring this one along.
   useTheme();
   // Same custom-font rule as the style hook below: with a user font file the
@@ -620,7 +629,7 @@ const LyricRow = memo(({
       filter: radius > 0.01 ? [{ blur: radius }] : undefined,
     };
   });
-  const lineStyle = lyricsLineStyle(large, size, weight, centered, customFont);
+  const lineStyle = lyricsLineStyle(large, size, weight, effectiveAlign, customFont);
   const flattened = StyleSheet.flatten(lineStyle) as TextStyle;
   // No `undefined` keys, ever: RN's flatten copies them over earlier styles,
   // which would wipe the injected font family (killing custom fonts) and the
@@ -644,12 +653,22 @@ const LyricRow = memo(({
       // the exact place and height the auto-scroll measured it at.
       style={selected ? [styles.picked, { backgroundColor: `${colors.accent}33` }] : undefined}
     >
-      <Animated.View style={[centered ? styles.centerOrigin : styles.leftOrigin, anim]}>
+      <Animated.View
+        style={[
+          effectiveAlign === 'center'
+            ? styles.centerOrigin
+            : effectiveAlign === 'right'
+              ? styles.rightOrigin
+              : styles.leftOrigin,
+          anim,
+        ]}
+      >
         {words && words.length > 0 ? (
           <KaraokeWords
             words={words}
             active={active}
-            centered={centered}
+            centered={effectiveAlign === 'center'}
+            align={effectiveAlign}
             textStyle={wordTextStyle}
             activeColor={colors.text}
             inactiveColor={`${colors.text}6B`}
@@ -658,6 +677,18 @@ const LyricRow = memo(({
         ) : (
           <Text style={lineStyle}>{text}</Text>
         )}
+        {translation ? (
+          <Text
+            style={[
+              styles.translationLine,
+              large && styles.translationLineLarge,
+              effectiveAlign === 'center' && lyricsStyles.centered,
+              effectiveAlign === 'right' && lyricsStyles.rightAligned,
+            ]}
+          >
+            {translation}
+          </Text>
+        ) : null}
       </Animated.View>
     </View>
   );
@@ -762,6 +793,7 @@ export const lyricsStyles = themed((colors) => ({
   },
   lineLarge: { paddingVertical: spacing.sm },
   centered: { textAlign: 'center' },
+  rightAligned: { textAlign: 'right' },
 }));
 
 /**
@@ -771,21 +803,21 @@ export const lyricsStyles = themed((colors) => ({
 export function useLyricsLineStyle(large?: boolean) {
   const size = useSettings((s) => s.lyricsSize);
   const weight = useSettings((s) => s.lyricsWeight);
-  const centered = useSettings((s) => s.lyricsAlign) === 'center';
+  const align = useSettings((s) => s.lyricsAlign);
   // A user-picked font file holds a single face: on iOS naming both it and a
   // weight makes CoreText miss the file and fall back to the system font, so
   // the custom font would never apply to lyrics. With one, the weight goes.
   const appFont = useSettings((s) => s.appFont);
   const customFontFamily = useSettings((s) => s.customFontFamily);
   const customFont = appFont === 'custom' && !!customFontFamily;
-  return lyricsLineStyle(large, size, weight, centered, customFont);
+  return lyricsLineStyle(large, size, weight, align, customFont);
 }
 
 function lyricsLineStyle(
   large: boolean | undefined,
   size: LyricsSize,
   weight: LyricsWeight,
-  centered: boolean,
+  align: LyricsAlign,
   customFont: boolean,
 ) {
   // The setting is expressed in full-screen points. Compact surfaces retain
@@ -802,7 +834,8 @@ function lyricsLineStyle(
     // No weight key at all with a custom font file (see above): even an
     // `undefined` would read as set here.
     { fontSize: textSize, lineHeight, ...(customFont ? {} : { fontWeight: weight }) },
-    centered && lyricsStyles.centered,
+    align === 'center' && lyricsStyles.centered,
+    align === 'right' && lyricsStyles.rightAligned,
   ];
 }
 
@@ -830,6 +863,20 @@ const styles = themed((colors) => ({
   content: { paddingBottom: spacing.xl, paddingRight: '10%' },
   leftOrigin: { transformOrigin: 'left center' },
   centerOrigin: { transformOrigin: 'center center' },
+  rightOrigin: { transformOrigin: 'right center' },
+  translationLine: {
+    color: colors.textSecondary,
+    fontSize: fontSize.sm,
+    lineHeight: 20,
+    marginTop: 2,
+    paddingBottom: spacing.xs,
+    opacity: 0.85,
+  },
+  translationLineLarge: {
+    fontSize: fontSize.md,
+    lineHeight: 24,
+    paddingBottom: spacing.sm,
+  },
   // Centred, the 8% growth spills to both sides, so the margin is split.
   contentCentered: { paddingRight: '5%', paddingLeft: '5%' },
   // Instrumental gap leaders: full size on the lyrics screen, smaller on
