@@ -130,10 +130,16 @@ export interface NativeAudiophileCore {
   addListener: <T>(eventName: string, listener: (event: T) => void) => { remove: () => void };
 }
 
-export const audiophileNative =
-  Platform.OS === 'android'
-    ? requireOptionalNativeModule<NativeAudiophileCore>('AudiophileCore')
-    : null;
+function loadAudiophileNative(): NativeAudiophileCore | null {
+  if (Platform.OS !== 'android') return null;
+  try {
+    return requireOptionalNativeModule<NativeAudiophileCore>('AudiophileCore');
+  } catch {
+    return null;
+  }
+}
+
+export const audiophileNative = loadAudiophileNative();
 
 const EMPTY_SIGNAL_PATH: SignalPathInfo = {
   sourceFormat: 'Idle',
@@ -380,44 +386,52 @@ export const useAudiophile = create<AudiophileState>((set, get) => ({
 
     set({ ...next, hydrated: true, nativeAvailable: nativeOk });
     if (nativeOk) {
-      syncAllToNative(next);
-      get().detectDacs();
-      get().refreshTelemetry();
+      try {
+        syncAllToNative(next);
+        get().detectDacs();
+        get().refreshTelemetry();
+      } catch {
+        // Never block app startup if native sync fails.
+      }
     }
 
     if (audiophileNative && !eventsWired) {
-      eventsWired = true;
-      audiophileNative.addListener<PlaybackStateEvent>('onPlaybackStateChange', (e) => {
-        playbackBridgeHandlers.onState?.(e);
-      });
-      audiophileNative.addListener<TrackTransitionEvent>('onTrackTransition', (e) => {
-        playbackBridgeHandlers.onTransition?.(e);
-      });
-      audiophileNative.addListener<DacStateEvent>('onDacStateChange', (e) => {
-        if (e.connected && e.dac) {
-          const vol =
-            typeof e.dac.initialVolumeDb === 'number'
-              ? e.dac.initialVolumeDb
-              : get().hardwareVolumeDb;
-          set({ connectedDac: e.dac, hardwareVolumeDb: vol, lastError: '' });
-          get().detectDacs();
-          get().refreshTelemetry();
-        } else if (e.reason === 'detached') {
-          set({ connectedDac: null });
-          get().detectDacs();
-          get().refreshTelemetry();
-          playbackBridgeHandlers.onDacDetached?.();
-        } else if (e.attached && !e.connected && get().autoSwitchUsbDac && e.dac) {
-          void get().connectDac(e.dac.vidPid);
-        } else {
-          set({ connectedDac: null });
-          get().detectDacs();
-          get().refreshTelemetry();
-        }
-      });
-      audiophileNative.addListener<{ message: string }>('onError', (e) => {
-        set({ lastError: e.message ?? 'Unknown engine error' });
-      });
+      try {
+        eventsWired = true;
+        audiophileNative.addListener<PlaybackStateEvent>('onPlaybackStateChange', (e) => {
+          playbackBridgeHandlers.onState?.(e);
+        });
+        audiophileNative.addListener<TrackTransitionEvent>('onTrackTransition', (e) => {
+          playbackBridgeHandlers.onTransition?.(e);
+        });
+        audiophileNative.addListener<DacStateEvent>('onDacStateChange', (e) => {
+          if (e.connected && e.dac) {
+            const vol =
+              typeof e.dac.initialVolumeDb === 'number'
+                ? e.dac.initialVolumeDb
+                : get().hardwareVolumeDb;
+            set({ connectedDac: e.dac, hardwareVolumeDb: vol, lastError: '' });
+            get().detectDacs();
+            get().refreshTelemetry();
+          } else if (e.reason === 'detached') {
+            set({ connectedDac: null });
+            get().detectDacs();
+            get().refreshTelemetry();
+            playbackBridgeHandlers.onDacDetached?.();
+          } else if (e.attached && !e.connected && get().autoSwitchUsbDac && e.dac) {
+            void get().connectDac(e.dac.vidPid);
+          } else {
+            set({ connectedDac: null });
+            get().detectDacs();
+            get().refreshTelemetry();
+          }
+        });
+        audiophileNative.addListener<{ message: string }>('onError', (e) => {
+          set({ lastError: e.message ?? 'Unknown engine error' });
+        });
+      } catch {
+        eventsWired = false;
+      }
     }
   },
 

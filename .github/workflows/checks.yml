@@ -1,7 +1,8 @@
 name: Checks
 
 # Types, lint, unit tests, Rust audiophile core (cargo test + 16 KB aligned
-# arm64-v8a build), and Android Debug APK smoke build.
+# arm64-v8a build), and standalone Android Release APK (signed with debug
+# keystore when no release secrets are set, embedding assets/index.android.bundle).
 
 on:
   pull_request:
@@ -103,18 +104,24 @@ jobs:
       - run: pnpm install --frozen-lockfile
       - name: Prebuild (Android)
         run: pnpm expo prebuild --clean -p android
-      - name: Build Android Debug APK (arm64-v8a)
+      - name: Build standalone Android Release APK (arm64-v8a, debug keystore fallback)
+        env:
+          EXPO_PUBLIC_COMMIT: ${{ github.sha }}
         run: |
           chmod +x android/gradlew
-          cd android && ./gradlew assembleDebug --no-daemon -PreactNativeArchitectures=arm64-v8a
-      - name: Verify libaudio_core.so inside APK
+          # RESONUS_KEYSTORE_FILE is unset here, so plugins/withReleaseSigning.js
+          # automatically signs the release APK with signingConfigs.debug.
+          cd android && ./gradlew assembleRelease --no-daemon -PreactNativeArchitectures=arm64-v8a
+      - name: Verify JS bundle and libaudio_core.so inside APK
         run: |
-          APK="android/app/build/outputs/apk/debug/app-debug.apk"
+          APK="android/app/build/outputs/apk/release/app-release.apk"
           test -f "$APK"
+          unzip -l "$APK" | grep "assets/index.android.bundle"
           unzip -l "$APK" | grep "lib/arm64-v8a/libaudio_core.so"
-      - name: Upload Debug APK
+          cp "$APK" "music-player-arm64-v8a-${GITHUB_SHA::7}.apk"
+      - name: Upload standalone Release APK
         uses: actions/upload-artifact@v7
         with:
-          name: music-player-debug-arm64-v8a
-          path: android/app/build/outputs/apk/debug/app-debug.apk
+          name: music-player-release-arm64-v8a
+          path: music-player-arm64-v8a-*.apk
           retention-days: 7

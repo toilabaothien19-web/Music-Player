@@ -244,7 +244,11 @@ export default function RootLayout() {
     // profile's: it belongs to the phone and its output.
     void useEqualizer.getState().hydrate();
     // Audiophile Rust engine & USB DAC manager (Android arm64-v8a).
-    void useAudiophile.getState().hydrate();
+    try {
+      void useAudiophile.getState().hydrate().catch(() => {});
+    } catch {
+      // Never block app startup or splash dismissal.
+    }
     initNetworkType();
     // Server URL switching on network change (profiles with multiple URLs).
     initAutoUrl();

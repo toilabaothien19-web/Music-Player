@@ -15,6 +15,14 @@ class AudiophileCoreModule : Module() {
   private var lastTitle: String = "Resonus"
   private var lastArtist: String = "Audiophile Engine"
 
+  private fun safeSendEvent(name: String, body: Map<String, Any?>) {
+    try {
+      sendEvent(name, body)
+    } catch (_: Throwable) {
+      // Ignore if JS runtime is shutting down or not yet ready.
+    }
+  }
+
   override fun definition() = ModuleDefinition {
     Name("AudiophileCore")
 
@@ -26,57 +34,73 @@ class AudiophileCoreModule : Module() {
     )
 
     OnCreate {
-      val ctx = appContext.reactContext ?: return@OnCreate
-      NativeAudioCore.ensureContext(ctx)
-      val store = DacVolumeStore(ctx)
-      volumeStore = store
+      try {
+        val ctx = appContext.reactContext ?: return@OnCreate
+        NativeAudioCore.ensureContext(ctx)
+        val store = DacVolumeStore(ctx)
+        volumeStore = store
 
-      usbManager = UsbDacManager(ctx, store) { attached, connected, dacInfo, reason ->
-        sendEvent(
-          "onDacStateChange",
-          mapOf(
-            "attached" to attached,
-            "connected" to connected,
-            "dac" to dacInfo,
-            "reason" to reason,
-          ),
-        )
-      }.also { it.register() }
+        usbManager = UsbDacManager(ctx, store) { attached, connected, dacInfo, reason ->
+          safeSendEvent(
+            "onDacStateChange",
+            mapOf(
+              "attached" to attached,
+              "connected" to connected,
+              "dac" to dacInfo,
+              "reason" to reason,
+            ),
+          )
+        }.also { it.register() }
 
-      NativeAudioCore.playbackStateListener = { playing, posMs, durMs, ended ->
-        sendEvent(
-          "onPlaybackStateChange",
-          mapOf(
-            "isPlaying" to playing,
-            "positionMs" to posMs.toDouble(),
-            "durationMs" to durMs.toDouble(),
-            "ended" to ended,
-          ),
-        )
-      }
+        NativeAudioCore.playbackStateListener = { playing, posMs, durMs, ended ->
+          safeSendEvent(
+            "onPlaybackStateChange",
+            mapOf(
+              "isPlaying" to playing,
+              "positionMs" to posMs.toDouble(),
+              "durationMs" to durMs.toDouble(),
+              "ended" to ended,
+            ),
+          )
+        }
 
-      NativeAudioCore.trackTransitionListener = { nextUri ->
-        sendEvent(
-          "onTrackTransition",
-          mapOf("uri" to nextUri),
-        )
+        NativeAudioCore.trackTransitionListener = { nextUri ->
+          safeSendEvent(
+            "onTrackTransition",
+            mapOf("uri" to nextUri),
+          )
+        }
+      } catch (_: Throwable) {
+        // Never crash app startup or hang the splash screen if native setup fails.
       }
     }
 
     OnDestroy {
-      usbManager?.disconnect()
-      usbManager?.unregister()
+      try {
+        usbManager?.disconnect()
+        usbManager?.unregister()
+      } catch (_: Throwable) {
+        // ignore
+      }
       usbManager = null
       NativeAudioCore.playbackStateListener = null
       NativeAudioCore.trackTransitionListener = null
     }
 
     Function("isNativeAvailable") {
-      NativeAudioCore.isLoaded
+      try {
+        NativeAudioCore.isLoaded
+      } catch (_: Throwable) {
+        false
+      }
     }
 
     Function("detectDac") {
-      usbManager?.listAudioDacs() ?: emptyList<Map<String, Any?>>()
+      try {
+        usbManager?.listAudioDacs() ?: emptyList<Map<String, Any?>>()
+      } catch (_: Throwable) {
+        emptyList<Map<String, Any?>>()
+      }
     }
 
     AsyncFunction("connectDac") { vidPid: String?, promise: Promise ->
@@ -87,7 +111,7 @@ class AudiophileCoreModule : Module() {
       }
       mgr.connect(vidPid) { info, err ->
         if (err != null) {
-          sendEvent("onError", mapOf("message" to err))
+          safeSendEvent("onError", mapOf("message" to err))
           promise.resolve(null)
         } else {
           promise.resolve(info)
@@ -119,7 +143,7 @@ class AudiophileCoreModule : Module() {
         }
         promise.resolve(mapOf("ok" to true))
       } else {
-        sendEvent("onError", mapOf("message" to err))
+        safeSendEvent("onError", mapOf("message" to err))
         promise.resolve(mapOf("ok" to false, "error" to err))
       }
     }

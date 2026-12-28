@@ -5,12 +5,16 @@ import android.content.Context
 /**
  * JNI wrapper around the Rust `libaudio_core.so` library.
  *
- * Gracefully handles missing native binary on non-arm64 ABIs or emulators so the app
- * never crashes and falls back to Resonus's standard playback stack.
+ * Gracefully handles missing native binary on non-arm64 ABIs, emulators, or
+ * R8/runtime errors so the app never crashes or hangs on the splash screen.
  */
 object NativeAudioCore {
   @Volatile
   var isLoaded: Boolean = false
+    private set
+
+  @Volatile
+  var loadError: String? = null
     private set
 
   private var directBridge: DirectAudioTrackBridge? = null
@@ -24,16 +28,23 @@ object NativeAudioCore {
       System.loadLibrary("audio_core")
       nativeInit()
       isLoaded = true
-    } catch (_: UnsatisfiedLinkError) {
+      loadError = null
+    } catch (e: UnsatisfiedLinkError) {
       isLoaded = false
-    } catch (_: Throwable) {
+      loadError = e.message ?: "UnsatisfiedLinkError"
+    } catch (t: Throwable) {
       isLoaded = false
+      loadError = t.message ?: t.javaClass.simpleName
     }
   }
 
   fun ensureContext(context: Context) {
-    if (directBridge == null) {
-      directBridge = DirectAudioTrackBridge(context.applicationContext)
+    try {
+      if (directBridge == null) {
+        directBridge = DirectAudioTrackBridge(context.applicationContext)
+      }
+    } catch (_: Throwable) {
+      // Never block module initialization if AudioTrack bridge setup fails.
     }
   }
 
@@ -41,52 +52,92 @@ object NativeAudioCore {
 
   @JvmStatic
   fun onNativePlaybackState(playing: Boolean, posMs: Long, durMs: Long, ended: Boolean) {
-    playbackStateListener?.invoke(playing, posMs, durMs, ended)
+    try {
+      playbackStateListener?.invoke(playing, posMs, durMs, ended)
+    } catch (_: Throwable) {
+      // ignore
+    }
   }
 
   @JvmStatic
   fun onNativeTrackTransition(nextUri: String) {
-    trackTransitionListener?.invoke(nextUri)
+    try {
+      trackTransitionListener?.invoke(nextUri)
+    } catch (_: Throwable) {
+      // ignore
+    }
   }
 
   @JvmStatic
   fun directOpen(sampleRate: Int, channels: Int, bitDepth: Int, bitPerfect: Boolean): Int {
-    return directBridge?.open(sampleRate, channels, bitDepth, bitPerfect) ?: -1
+    return try {
+      directBridge?.open(sampleRate, channels, bitDepth, bitPerfect) ?: -1
+    } catch (_: Throwable) {
+      -1
+    }
   }
 
   @JvmStatic
   fun directWrite(samples: IntArray): Int {
-    return directBridge?.write(samples) ?: -1
+    return try {
+      directBridge?.write(samples) ?: -1
+    } catch (_: Throwable) {
+      -1
+    }
   }
 
   @JvmStatic
   fun directPause() {
-    directBridge?.pause()
+    try {
+      directBridge?.pause()
+    } catch (_: Throwable) {
+      // ignore
+    }
   }
 
   @JvmStatic
   fun directClose() {
-    directBridge?.close()
+    try {
+      directBridge?.close()
+    } catch (_: Throwable) {
+      // ignore
+    }
   }
 
   @JvmStatic
   fun compatOpen(sampleRate: Int, channels: Int, bitDepth: Int): Int {
-    return compatBridge.open(sampleRate, channels, bitDepth)
+    return try {
+      compatBridge.open(sampleRate, channels, bitDepth)
+    } catch (_: Throwable) {
+      -1
+    }
   }
 
   @JvmStatic
   fun compatWrite(samples: IntArray): Int {
-    return compatBridge.write(samples)
+    return try {
+      compatBridge.write(samples)
+    } catch (_: Throwable) {
+      -1
+    }
   }
 
   @JvmStatic
   fun compatPause() {
-    compatBridge.pause()
+    try {
+      compatBridge.pause()
+    } catch (_: Throwable) {
+      // ignore
+    }
   }
 
   @JvmStatic
   fun compatClose() {
-    compatBridge.close()
+    try {
+      compatBridge.close()
+    } catch (_: Throwable) {
+      // ignore
+    }
   }
 
   // --- Kotlin -> Rust JNI exports ---
