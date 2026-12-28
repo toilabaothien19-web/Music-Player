@@ -474,10 +474,11 @@ export default function SearchScreen() {
                     asChild
                   >
                     <Pressable
-                      style={[
+                      renderToHardwareTextureAndroid
+                      style={StyleSheet.flatten([
                         styles.genreCard,
                         { backgroundColor: bg, width: genreCardW },
-                      ]}
+                      ])}
                     >
                       <Text style={styles.genreCardTitle} numberOfLines={2}>
                         {g.value}
@@ -799,6 +800,7 @@ const styles = themed((colors) => ({
     fontSize: fontSize.md,
     fontWeight: '700',
     maxWidth: '72%',
+    zIndex: 2,
   },
   genreCardDecor: {
     width: 68,
@@ -813,6 +815,7 @@ const styles = themed((colors) => ({
     justifyContent: 'center',
     overflow: 'hidden',
     boxShadow: '0px 4px 10px rgba(0, 0, 0, 0.3)',
+    zIndex: 1,
   },
   artist: {
     alignItems: 'center',
