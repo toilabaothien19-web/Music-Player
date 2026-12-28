@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import test from 'node:test';
+import { test } from 'node:test';
 
 import type { Artist } from '@/api/subsonic';
 import { lookupBySong, storageSongKey } from '@/lib/mediaKey';
