@@ -1252,5 +1252,22 @@
   "Managed by Android mixer": "Managed by Android mixer",
   "Feedback clock": "Feedback clock",
   "URB errors": "URB errors",
-  "Copy log": "Copy log"
+  "Copy log": "Copy log",
+  "No active server": "No active server",
+  "Add a music server or switch to local music on this device.": "Add a music server or switch to local music on this device.",
+  "Add server": "Add server",
+  "Use local music": "Use local music",
+  "Details": "Details",
+  "Server authentication failed (HTTP 401)": "Server authentication failed (HTTP 401)",
+  "Server denied access (HTTP 403)": "Server denied access (HTTP 403)",
+  "Audio file not found on server (HTTP 404)": "Audio file not found on server (HTTP 404)",
+  "Server error while streaming (HTTP 5xx)": "Server error while streaming (HTTP 5xx)",
+  "Could not connect to server (Timeout)": "Could not connect to server (Timeout)",
+  "Could not resolve server address (DNS)": "Could not resolve server address (DNS)",
+  "Secure connection failed (TLS/SSL)": "Secure connection failed (TLS/SSL)",
+  "Could not decode audio stream": "Could not decode audio stream",
+  "Could not open audio output": "Could not open audio output",
+  "Could not connect to server": "Could not connect to server",
+  "Recent playback & connection logs": "Recent playback & connection logs",
+  "No playback events logged yet.": "No playback events logged yet."
 }

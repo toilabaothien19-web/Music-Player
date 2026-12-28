@@ -1527,6 +1527,14 @@ export function streamUrl(
   timeOffset = 0,
   format = '',
 ): string {
+  if (format === 'raw' && maxBitRate <= 0) {
+    return buildUrl(auth, `/Audio/${id}/stream`, {
+      static: 'true',
+      ApiKey: auth.jfToken,
+      UserId: auth.jfUserId,
+      DeviceId: auth.jfDeviceId,
+    });
+  }
   const target = TRANSCODE_TO[format] ?? TRANSCODE_TO.mp3;
   return buildUrl(auth, `/Audio/${id}/universal`, {
     UserId: auth.jfUserId,
@@ -1539,6 +1547,18 @@ export function streamUrl(
     MaxStreamingBitrate: maxBitRate > 0 ? maxBitRate * 1000 : 140_000_000,
     StartTimeTicks: timeOffset > 0 ? Math.round(timeOffset * TICKS_PER_SECOND) : undefined,
   });
+}
+
+/** HTTP headers for direct streaming clients (Rust audiophile-core). */
+export function streamHeaders(auth: SubsonicAuth): Record<string, string> {
+  const headers: Record<string, string> = {
+    Authorization: authHeader(auth),
+    'User-Agent': `${CLIENT_NAME}/${CLIENT_VERSION}`,
+  };
+  if (auth.jfToken) {
+    headers['X-Emby-Token'] = auth.jfToken;
+  }
+  return headers;
 }
 
 /**

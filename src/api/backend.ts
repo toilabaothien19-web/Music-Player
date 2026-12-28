@@ -327,6 +327,9 @@ export const streamUrl = (
   format?: string,
 ) => api(auth).streamUrl(auth, id, maxBitRate, timeOffset, format);
 
+export const streamHeaders = (auth: SubsonicAuth): Record<string, string> =>
+  api(auth).streamHeaders(auth);
+
 /** Server OpenSubsonic extensions (Jellyfin doesn't have them: empty list). */
 export const getOpenSubsonicExtensions = (auth: SubsonicAuth): Promise<string[]> =>
   auth.serverType === 'jellyfin'

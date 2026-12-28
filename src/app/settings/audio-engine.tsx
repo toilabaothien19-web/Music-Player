@@ -22,6 +22,7 @@ import {
   SwitchList,
 } from '@/components/SettingsUI';
 import { useT } from '@/i18n';
+import { getPlaybackLogs, mergeSanitizedLogs, subscribePlaybackLogs } from '@/lib/playbackLog';
 import {
   useAudiophile,
   type OutputMode,
@@ -117,12 +118,19 @@ export default function AudioEngineSettings() {
 
   const [importOpen, setImportOpen] = useState(false);
   const [presetText, setPresetText] = useState('');
+  const [jsLogs, setJsLogs] = useState<string[]>(() => getPlaybackLogs());
 
   useEffect(() => {
     refreshTelemetry();
     const timer = setInterval(refreshTelemetry, 1000);
-    return () => clearInterval(timer);
+    const unsub = subscribePlaybackLogs(() => setJsLogs(getPlaybackLogs()));
+    return () => {
+      clearInterval(timer);
+      unsub();
+    };
   }, [refreshTelemetry]);
+
+  const recentLogs = mergeSanitizedLogs(jsLogs, diagnostics.recentLogs ?? []);
 
   const handleImport = async () => {
     const res = await importAutoEq(presetText);
@@ -386,6 +394,15 @@ export default function AudioEngineSettings() {
             }}
           />
         </SettingsGroup>
+
+        <Text style={settingsStyles.sectionTitle}>{t('Recent playback & connection logs')}</Text>
+        <View style={styles.logBox}>
+          <ScrollView horizontal>
+            <Text style={styles.logText} selectable>
+              {recentLogs.length > 0 ? recentLogs.join('\n') : t('No playback events logged yet.')}
+            </Text>
+          </ScrollView>
+        </View>
 
         <Text style={settingsStyles.sectionTitle}>{t('UAC descriptor tree')}</Text>
         <View style={styles.logBox}>

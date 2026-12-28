@@ -421,6 +421,8 @@ export default function PlayerScreen() {
   const deviceLabel = remoteDevice ?? localDevice;
   const [outputOpen, setOutputOpen] = useState(false);
   const [signalPathOpen, setSignalPathOpen] = useState(false);
+  const playbackError = usePlayerStore((s) => s.playbackError);
+  const clearPlaybackError = usePlayerStore((s) => s.clearPlaybackError);
   // The speed sheet holds its own visibility (see `SheetModal`): opening it
   // repaints the modal and not this screen, which is the whole reason the
   // player's other menus are built this way.
@@ -1804,6 +1806,30 @@ export default function PlayerScreen() {
               which is large: cover, gradient, quality badge, controls, queue
               sheet (#50). The seek buttons read the position when they are
               pressed instead of subscribing to it. */}
+          {playbackError ? (
+            <View style={styles.errorBanner}>
+              <Icon name="information-circle-outline" size={16} color="#FCA5A5" />
+              <Text style={styles.errorBannerText} numberOfLines={2}>
+                {playbackError.message}
+              </Text>
+              <Pressable
+                hitSlop={6}
+                accessibilityRole="button"
+                style={styles.errorBannerBtn}
+                onPress={() => router.push('/settings/audio-engine')}
+              >
+                <Text style={styles.errorBannerBtnText}>{t('Details')}</Text>
+              </Pressable>
+              <Pressable
+                hitSlop={8}
+                accessibilityRole="button"
+                accessibilityLabel={t('Close')}
+                onPress={clearPlaybackError}
+              >
+                <Icon name="close" size={16} color="#FCA5A5" />
+              </Pressable>
+            </View>
+          ) : null}
           <AudioSignalBar song={song} onPress={() => setSignalPathOpen(true)} />
           <SeekBar duration={duration} style={styles.progress} tint={playFill} />
 
@@ -2213,6 +2239,35 @@ const styles = themed((colors) => ({
   // is on, which is what the accent means everywhere else on this screen.
   speedText: {
     color: colors.accent,
+    fontSize: fontSize.xs,
+    fontWeight: '600',
+  },
+  errorBanner: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: spacing.xs + 2,
+    paddingHorizontal: spacing.sm + 2,
+    paddingVertical: spacing.xs + 2,
+    borderRadius: radius.md,
+    backgroundColor: 'rgba(153,27,27,0.88)',
+    borderWidth: 0.5,
+    borderColor: 'rgba(248,113,113,0.45)',
+    marginBottom: spacing.xs + 2,
+  },
+  errorBannerText: {
+    flex: 1,
+    color: '#FEE2E2',
+    fontSize: fontSize.xs,
+    fontWeight: '500',
+  },
+  errorBannerBtn: {
+    paddingHorizontal: spacing.sm,
+    paddingVertical: 3,
+    borderRadius: radius.pill,
+    backgroundColor: 'rgba(255,255,255,0.16)',
+  },
+  errorBannerBtnText: {
+    color: '#FFFFFF',
     fontSize: fontSize.xs,
     fontWeight: '600',
   },

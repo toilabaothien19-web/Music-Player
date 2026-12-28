@@ -19,7 +19,7 @@ import {
   type SubsonicAuth,
 } from '@/api/backend';
 import { renewedCredentials } from '@/lib/renewCredentials';
-import { accountChanged, isActiveProfile, same, sameSource } from '@/lib/profileIdentity';
+import { accountChanged, planProfileRemoval, same, sameSource } from '@/lib/profileIdentity';
 import { primaryUrl } from '@/lib/serverUrls';
 import { bump, timed } from '@/lib/perfLog';
 import { clearLocalCatalog } from '@/lib/localLibrary';
@@ -430,18 +430,25 @@ export const useAuthStore = create<AuthState>((set, get) => ({
   },
 
   removeProfile: async (profile) => {
-    // Signed into the one being removed: leave it first, or its music would be
-    // deleted from under a session still playing it.
-    if (isActiveProfile(profile, get())) {
+    const plan = planProfileRemoval(profile, get());
+    // Signed into the one being removed: stop playback (both engines) and leave
+    // the session first, or its music would be deleted from under it.
+    if (plan.wasActive) {
       await get().logout();
     }
-    const profiles = get().profiles.filter((p) => !same(p, profile));
-    await setItem(PROFILES_KEY, JSON.stringify(profiles));
-    set({ profiles });
+    await setItem(PROFILES_KEY, JSON.stringify(plan.remaining));
+    set({ profiles: plan.remaining });
     // Its downloads and its offline library go with it. The local profile owns
     // none of that: it is the phone's own music.
     if (profile._type === 'server') await deleteProfileData(profile);
     await useAvatars.getState().remove(avatarKey(profile._type === 'server' ? profile : null));
+    if (plan.nextRoute === 'switch' && plan.nextProfile) {
+      try {
+        await get().switchProfile(plan.nextProfile);
+      } catch {
+        // Stay signed out so the user lands cleanly on the login/add-server screen.
+      }
+    }
   },
 
   setActiveUrl: async (url) => {

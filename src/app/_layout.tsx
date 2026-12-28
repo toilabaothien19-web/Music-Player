@@ -486,6 +486,14 @@ export default function RootLayout() {
                 <Stack.Screen name="history" />
                 <Stack.Screen name="wrapped" />
                 <Stack.Screen name="settings/index" />
+                <Stack.Screen name="settings/profile" />
+                <Stack.Screen name="settings/network" />
+                <Stack.Screen name="settings/password" />
+                <Stack.Screen name="settings/audio-engine" />
+                <Stack.Screen name="settings/diagnostics" />
+                <Stack.Screen name="settings/general" />
+                <Stack.Screen name="settings/lyrics-providers" />
+                <Stack.Screen name="settings/services" />
                 <Stack.Screen name="settings/downloads" />
                 <Stack.Screen name="settings/cache" />
                 <Stack.Screen name="settings/active-downloads" />

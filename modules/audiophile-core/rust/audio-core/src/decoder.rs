@@ -7,7 +7,7 @@
 
 use std::collections::HashMap;
 use std::fs::File;
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{BufReader, Read, Seek, SeekFrom};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread;
@@ -23,6 +23,37 @@ use symphonia::core::probe::Hint;
 use symphonia::core::units::Time;
 
 use crate::dsd::{DsdContainer, DsdReader};
+
+const HEAD_CACHE_MAX: usize = 256 * 1024;
+const HTTP_CONNECT_TIMEOUT_SECS: u64 = 12;
+const HTTP_READ_TIMEOUT_SECS: u64 = 15;
+const HTTP_MAX_REDIRECTS: u32 = 8;
+
+/// Structured playback error passed across Rust -> JNI -> Kotlin -> JS.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlaybackError {
+    pub code: String,
+    pub message: String,
+}
+
+impl PlaybackError {
+    pub fn new(code: impl Into<String>, message: impl Into<String>) -> Self {
+        Self {
+            code: code.into(),
+            message: message.into(),
+        }
+    }
+
+    pub fn encode_wire(&self) -> String {
+        format!("{}|{}", self.code, self.message)
+    }
+}
+
+impl std::fmt::Display for PlaybackError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "[{}] {}", self.code, self.message)
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SourceKind {
@@ -65,81 +96,245 @@ pub enum DecodedChunk {
         new_format: TrackFormat,
         requires_clock_reconfig: bool,
     },
+    /// Fatal decode/IO error emitted from the decoder thread.
+    Error { code: String, message: String },
     EndOfStream,
 }
 
-/// Seekable HTTP/HTTPS `MediaSource` using `ureq` with Range headers for seeking and custom auth headers.
+/// Redacts passwords, tokens, and API keys from URLs before writing to diagnostics logs.
+pub fn sanitize_url_for_log(input: &str) -> String {
+    let mut out = input.to_string();
+    // Strip user:pass@ credentials inside http(s)://...
+    if let Some(scheme_end) = out.find("://") {
+        let rest_start = scheme_end + 3;
+        let rest = &out[rest_start..];
+        let auth_end = rest.find(&['/', '?', '#'][..]).unwrap_or(rest.len());
+        if let Some(at_rel) = rest[..auth_end].rfind('@') {
+            out = format!("{}{}", &out[..rest_start], &rest[at_rel + 1..]);
+        }
+    }
+    if let Some(q_idx) = out.find('?') {
+        let (base, query_with_q) = out.split_at(q_idx);
+        let query = &query_with_q[1..];
+        let (query_part, frag_part) = match query.find('#') {
+            Some(f_idx) => (&query[..f_idx], &query[f_idx..]),
+            None => (query, ""),
+        };
+        let sanitized_pairs: Vec<String> = query_part
+            .split('&')
+            .map(|pair| {
+                if let Some((k, _v)) = pair.split_once('=') {
+                    let kl = k.to_ascii_lowercase();
+                    if matches!(
+                        kl.as_str(),
+                        "t" | "p" | "s" | "apikey" | "api_key" | "token" | "password"
+                    ) {
+                        return format!("{k}=***");
+                    }
+                }
+                pair.to_string()
+            })
+            .collect();
+        return format!("{base}?{}{frag_part}", sanitized_pairs.join("&"));
+    }
+    out
+}
+
+fn has_header_ci(headers: &HashMap<String, String>, name: &str) -> bool {
+    headers.keys().any(|k| k.eq_ignore_ascii_case(name))
+}
+
+fn classify_ureq_error(err: ureq::Error) -> PlaybackError {
+    match err {
+        ureq::Error::Status(401, _) => {
+            PlaybackError::new("HTTP_401", "Server authentication failed (HTTP 401)")
+        }
+        ureq::Error::Status(403, _) => {
+            PlaybackError::new("HTTP_403", "Access denied by server (HTTP 403)")
+        }
+        ureq::Error::Status(404, _) => {
+            PlaybackError::new("HTTP_404", "Audio track not found on server (HTTP 404)")
+        }
+        ureq::Error::Status(code, resp) if (400..=499).contains(&code) => PlaybackError::new(
+            "HTTP_4XX",
+            format!("Server rejected stream request (HTTP {code} {})", resp.status_text()),
+        ),
+        ureq::Error::Status(code, resp) if (500..=599).contains(&code) => PlaybackError::new(
+            "HTTP_5XX",
+            format!("Server error while streaming (HTTP {code} {})", resp.status_text()),
+        ),
+        ureq::Error::Status(code, resp) => PlaybackError::new(
+            "NETWORK_ERROR",
+            format!("Unexpected HTTP response ({code} {})", resp.status_text()),
+        ),
+        ureq::Error::Transport(t) => {
+            let msg = t.to_string();
+            let lower = msg.to_ascii_lowercase();
+            let code = match t.kind() {
+                ureq::ErrorKind::Dns => "DNS_ERROR",
+                _ if lower.contains("timed out") || lower.contains("timeout") => "TIMEOUT",
+                _ if lower.contains("tls")
+                    || lower.contains("ssl")
+                    || lower.contains("certificate")
+                    || lower.contains("handshake") =>
+                {
+                    "TLS_ERROR"
+                }
+                _ if lower.contains("dns")
+                    || lower.contains("resolve")
+                    || lower.contains("name or service")
+                    || lower.contains("no such host") =>
+                {
+                    "DNS_ERROR"
+                }
+                _ => "NETWORK_ERROR",
+            };
+            PlaybackError::new(code, sanitize_url_for_log(&msg))
+        }
+    }
+}
+
+/// Seekable/buffered HTTP/HTTPS `MediaSource` using `ureq`.
+///
+/// Handles both:
+/// - `206 Partial Content` / `Accept-Ranges: bytes` servers (full Range seek)
+/// - `200 OK` chunked / no-`Content-Length` servers (zero-reconnect probing via `head_cache`)
 pub struct HttpMediaSource {
     url: String,
     headers: HashMap<String, String>,
     agent: ureq::Agent,
     pos: u64,
+    stream_pos: u64,
     len: Option<u64>,
-    body: Option<Box<dyn Read + Send + Sync + 'static>>,
+    accept_ranges: bool,
+    head_cache: Vec<u8>,
+    body: Option<BufReader<Box<dyn Read + Send + Sync + 'static>>>,
 }
 
 impl HttpMediaSource {
-    pub fn open(url: String, headers: HashMap<String, String>) -> Result<Self, String> {
-        let agent = ureq::AgentBuilder::new()
-            .timeout_connect(std::time::Duration::from_secs(10))
-            .timeout_read(std::time::Duration::from_secs(30))
-            .build();
-
-        let mut req = agent.get(&url);
-        for (k, v) in &headers {
-            req = req.set(k, v);
-        }
-        let resp = req.call().map_err(|e| format!("HTTP open failed: {e}"))?;
-        let len = resp
-            .header("Content-Length")
-            .and_then(|s| s.parse::<u64>().ok());
-        let body = resp.into_reader();
-
-        Ok(Self {
-            url,
-            headers,
-            agent,
-            pos: 0,
-            len,
-            body: Some(body),
-        })
-    }
-
-    fn reopen_from(&mut self, offset: u64) -> std::io::Result<()> {
+    fn build_request(&self, offset: u64) -> ureq::Request {
         let mut req = self.agent.get(&self.url);
         for (k, v) in &self.headers {
             req = req.set(k, v);
         }
+        if !has_header_ci(&self.headers, "Accept-Encoding") {
+            req = req.set("Accept-Encoding", "identity");
+        }
+        if !has_header_ci(&self.headers, "User-Agent") {
+            req = req.set("User-Agent", "Resonus-AudiophileCore/1.0");
+        }
         if offset > 0 {
             req = req.set("Range", &format!("bytes={offset}-"));
         }
-        let resp = req
+        req
+    }
+
+    pub fn open(url: String, headers: HashMap<String, String>) -> Result<Self, PlaybackError> {
+        let agent = ureq::AgentBuilder::new()
+            .timeout_connect(std::time::Duration::from_secs(HTTP_CONNECT_TIMEOUT_SECS))
+            .timeout_read(std::time::Duration::from_secs(HTTP_READ_TIMEOUT_SECS))
+            .redirects(HTTP_MAX_REDIRECTS)
+            .build();
+
+        let mut source = Self {
+            url,
+            headers,
+            agent,
+            pos: 0,
+            stream_pos: 0,
+            len: None,
+            accept_ranges: false,
+            head_cache: Vec::new(),
+            body: None,
+        };
+
+        let resp = source.build_request(0).call().map_err(classify_ureq_error)?;
+        let status = resp.status();
+        let len = resp
+            .header("Content-Range")
+            .and_then(|cr| cr.rsplit('/').next())
+            .and_then(|n| n.trim().parse::<u64>().ok())
+            .or_else(|| {
+                resp.header("Content-Length")
+                    .and_then(|s| s.trim().parse::<u64>().ok())
+            });
+        let accept_ranges = status == 206
+            || resp
+                .header("Accept-Ranges")
+                .map(|v| v.to_ascii_lowercase().contains("bytes"))
+                .unwrap_or(false);
+
+        source.len = len;
+        source.accept_ranges = accept_ranges;
+        source.body = Some(BufReader::with_capacity(64 * 1024, resp.into_reader()));
+        Ok(source)
+    }
+
+    fn reopen_from(&mut self, offset: u64) -> std::io::Result<()> {
+        self.body = None;
+        let resp = self
+            .build_request(offset)
             .call()
-            .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e.to_string()))?;
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, classify_ureq_error(e).encode_wire()))?;
+        let status = resp.status();
+        if offset > 0 && status == 200 {
+            self.accept_ranges = false;
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                "Server ignored Range request (returned 200 OK)",
+            ));
+        }
         if self.len.is_none() {
             self.len = resp
                 .header("Content-Range")
                 .and_then(|cr| cr.rsplit('/').next())
-                .and_then(|n| n.parse::<u64>().ok())
+                .and_then(|n| n.trim().parse::<u64>().ok())
                 .or_else(|| {
                     resp.header("Content-Length")
-                        .and_then(|s| s.parse::<u64>().ok())
+                        .and_then(|s| s.trim().parse::<u64>().ok())
                         .map(|n| n + offset)
                 });
         }
-        self.body = Some(resp.into_reader());
+        if status == 206 {
+            self.accept_ranges = true;
+        }
+        self.body = Some(BufReader::with_capacity(64 * 1024, resp.into_reader()));
         self.pos = offset;
+        self.stream_pos = offset;
         Ok(())
     }
 }
 
 impl Read for HttpMediaSource {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        if self.body.is_none() {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        // Serve header probe rewinds directly from in-memory cache without reconnecting.
+        if (self.pos as usize) < self.head_cache.len() {
+            let start = self.pos as usize;
+            let avail = self.head_cache.len() - start;
+            let n = buf.len().min(avail);
+            buf[..n].copy_from_slice(&self.head_cache[start..start + n]);
+            self.pos += n as u64;
+            return Ok(n);
+        }
+        if self.body.is_none() || self.pos != self.stream_pos {
             self.reopen_from(self.pos)?;
         }
+        let old_pos = self.pos;
         let n = self.body.as_mut().unwrap().read(buf)?;
-        self.pos += n as u64;
+        if n > 0 {
+            if self.stream_pos == old_pos
+                && old_pos == self.head_cache.len() as u64
+                && self.head_cache.len() < HEAD_CACHE_MAX
+            {
+                let keep = n.min(HEAD_CACHE_MAX - self.head_cache.len());
+                self.head_cache.extend_from_slice(&buf[..keep]);
+            }
+            self.pos += n as u64;
+            self.stream_pos += n as u64;
+        }
         Ok(n)
     }
 }
@@ -156,17 +351,40 @@ impl Seek for HttpMediaSource {
                 (total as i128 + d as i128).max(0) as u64
             }
         };
-        if target != self.pos {
-            self.body = None;
-            self.reopen_from(target)?;
+        if target <= self.head_cache.len() as u64 {
+            self.pos = target;
+            return Ok(target);
         }
+        if target == self.pos {
+            return Ok(target);
+        }
+        if target > self.pos && !self.accept_ranges && (target - self.pos) <= 64 * 1024 {
+            let mut remaining = (target - self.pos) as usize;
+            let mut scratch = [0u8; 4096];
+            while remaining > 0 {
+                let want = remaining.min(scratch.len());
+                let n = self.read(&mut scratch[..want])?;
+                if n == 0 {
+                    break;
+                }
+                remaining -= n;
+            }
+            return Ok(self.pos);
+        }
+        if !self.accept_ranges {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                "Server does not support Range requests",
+            ));
+        }
+        self.reopen_from(target)?;
         Ok(self.pos)
     }
 }
 
 impl MediaSource for HttpMediaSource {
     fn is_seekable(&self) -> bool {
-        self.len.is_some()
+        self.accept_ranges && self.len.is_some()
     }
 
     fn byte_len(&self) -> Option<u64> {
@@ -217,13 +435,13 @@ fn sanitize_source_label(uri: &str) -> String {
             let host_no_creds = host_clean.rsplit('@').next().unwrap_or(host_clean);
             return format!("{scheme}://{host_no_creds}");
         }
-        return path_or_url.split('?').next().unwrap_or(path_or_url).to_string();
+        return sanitize_url_for_log(path_or_url);
     }
     path_or_url.to_string()
 }
 
 impl OpenTrack {
-    pub fn open(uri: &str, headers: &HashMap<String, String>) -> Result<Self, String> {
+    pub fn open(uri: &str, headers: &HashMap<String, String>) -> Result<Self, PlaybackError> {
         let (path_or_url, is_http) = normalize_uri(uri);
         let source_path_or_server = sanitize_source_label(uri);
         let byte_len: Option<u64>;
@@ -232,15 +450,20 @@ impl OpenTrack {
             byte_len = http.byte_len();
             Box::new(http)
         } else {
-            let file =
-                File::open(path_or_url).map_err(|e| format!("Failed to open file {path_or_url}: {e}"))?;
+            let file = File::open(path_or_url).map_err(|e| {
+                PlaybackError::new(
+                    "NETWORK_ERROR",
+                    format!("Failed to open file {path_or_url}: {e}"),
+                )
+            })?;
             byte_len = file.metadata().ok().map(|m| m.len());
             Box::new(file)
         };
 
         let ext = extension_hint(path_or_url);
         if matches!(ext.as_deref(), Some("dsf") | Some("dff")) {
-            let dsd = DsdReader::open(source)?;
+            let dsd = DsdReader::open(source)
+                .map_err(|e| PlaybackError::new("DECODE_ERROR", e))?;
             let codec_name = match dsd.info.container {
                 DsdContainer::Dsf => format!("DSF (DSD{})", dsd.info.dsd_sample_rate / 44_100),
                 DsdContainer::Dff => format!("DFF (DSD{})", dsd.info.dsd_sample_rate / 44_100),
@@ -281,14 +504,14 @@ impl OpenTrack {
                 },
                 &MetadataOptions::default(),
             )
-            .map_err(|e| format!("Symphonia probe failed: {e}"))?;
+            .map_err(|e| PlaybackError::new("DECODE_ERROR", format!("Symphonia probe failed: {e}")))?;
 
         let format = probed.format;
         let track = format
             .tracks()
             .iter()
             .find(|t| t.codec_params.codec != CODEC_TYPE_NULL)
-            .ok_or_else(|| "No decodable audio track found".to_string())?;
+            .ok_or_else(|| PlaybackError::new("DECODE_ERROR", "No decodable audio track found"))?;
 
         let track_id = track.id;
         let params = &track.codec_params;
@@ -315,7 +538,9 @@ impl OpenTrack {
 
         let decoder = symphonia::default::get_codecs()
             .make(params, &DecoderOptions::default())
-            .map_err(|e| format!("Symphonia decoder init failed: {e}"))?;
+            .map_err(|e| {
+                PlaybackError::new("DECODE_ERROR", format!("Symphonia decoder init failed: {e}"))
+            })?;
 
         let info = TrackFormat {
             codec_name,
@@ -523,11 +748,193 @@ pub fn spawn_decoder_thread(
                     }
                     Err(err) => {
                         log::error!("Decoder error: {err}");
-                        let _ = producer.push(DecodedChunk::EndOfStream);
+                        let _ = producer.push(DecodedChunk::Error {
+                            code: "DECODE_ERROR".to_string(),
+                            message: err,
+                        });
                         return;
                     }
                 }
             }
         })
         .expect("Failed to spawn decoder thread")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+    use std::net::TcpListener;
+    use std::sync::atomic::AtomicUsize;
+
+    fn read_http_request(stream: &mut std::net::TcpStream) -> String {
+        let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(2)));
+        let mut buf = [0u8; 2048];
+        let mut req = Vec::new();
+        loop {
+            match stream.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    req.extend_from_slice(&buf[..n]);
+                    if req.windows(4).any(|w| w == b"\r\n\r\n") {
+                        break;
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+        String::from_utf8_lossy(&req).to_string()
+    }
+
+    #[test]
+    fn sanitize_url_redacts_secrets() {
+        let sub = "http://user:pass@192.168.1.5:4533/rest/stream.view?u=admin&t=deadbeef&s=saltsalt&id=42";
+        let clean_sub = sanitize_url_for_log(sub);
+        assert!(!clean_sub.contains("pass"));
+        assert!(!clean_sub.contains("deadbeef"));
+        assert!(!clean_sub.contains("saltsalt"));
+        assert!(clean_sub.contains("t=***"));
+        assert!(clean_sub.contains("s=***"));
+        assert!(clean_sub.contains("id=42"));
+
+        let jf = "https://music.example.com/Audio/123/stream?static=true&ApiKey=secret123&api_key=other456";
+        let clean_jf = sanitize_url_for_log(jf);
+        assert!(!clean_jf.contains("secret123"));
+        assert!(!clean_jf.contains("other456"));
+        assert!(clean_jf.contains("ApiKey=***"));
+        assert!(clean_jf.contains("api_key=***"));
+        assert!(clean_jf.contains("static=true"));
+    }
+
+    #[test]
+    fn http_source_reads_200_ok_without_content_length_and_rewinds_from_head_cache() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let payload: Vec<u8> = (0..100_000usize).map(|i| (i % 251) as u8).collect();
+        let payload_srv = payload.clone();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_srv = hits.clone();
+
+        let srv = thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                hits_srv.fetch_add(1, Ordering::SeqCst);
+                let _ = read_http_request(&mut stream);
+                let header = "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nConnection: close\r\n\r\n";
+                let _ = stream.write_all(header.as_bytes());
+                let _ = stream.write_all(&payload_srv);
+                let _ = stream.flush();
+            }
+        });
+
+        let url = format!("http://{addr}/stream");
+        let mut src = HttpMediaSource::open(url, HashMap::new()).expect("200 OK should open");
+        assert!(!src.is_seekable());
+        assert_eq!(src.byte_len(), None);
+
+        let mut head = vec![0u8; 4096];
+        src.read_exact(&mut head).unwrap();
+        assert_eq!(&head[..], &payload[..4096]);
+
+        // Rewind inside head cache must succeed with zero extra HTTP connection.
+        assert_eq!(src.seek(SeekFrom::Start(0)).unwrap(), 0);
+        let mut all = Vec::new();
+        src.read_to_end(&mut all).unwrap();
+        assert_eq!(all.len(), payload.len());
+        assert_eq!(all, payload);
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+        let _ = srv.join();
+    }
+
+    #[test]
+    fn http_source_reads_206_partial_content_and_seeks() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let payload: Vec<u8> = (0..320_000usize).map(|i| ((i * 7) % 256) as u8).collect();
+        let payload_srv = payload.clone();
+
+        let srv = thread::spawn(move || {
+            let mut workers = Vec::new();
+            for _ in 0..2 {
+                let Ok((mut stream, _)) = listener.accept() else { break };
+                let data = payload_srv.clone();
+                workers.push(thread::spawn(move || {
+                    let req = read_http_request(&mut stream);
+                    let start = req
+                        .lines()
+                        .find(|l| l.to_ascii_lowercase().starts_with("range:"))
+                        .and_then(|l| l.split('=').nth(1))
+                        .and_then(|r| r.split('-').next())
+                        .and_then(|n| n.trim().parse::<usize>().ok());
+
+                    if let Some(s) = start {
+                        let slice = &data[s..];
+                        let header = format!(
+                            "HTTP/1.1 206 Partial Content\r\nAccept-Ranges: bytes\r\nContent-Range: bytes {s}-{}/{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            data.len() - 1,
+                            data.len(),
+                            slice.len()
+                        );
+                        let _ = stream.write_all(header.as_bytes());
+                        let _ = stream.write_all(slice);
+                    } else {
+                        let header = format!(
+                            "HTTP/1.1 200 OK\r\nAccept-Ranges: bytes\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            data.len()
+                        );
+                        let _ = stream.write_all(header.as_bytes());
+                        let _ = stream.write_all(&data);
+                    }
+                    let _ = stream.flush();
+                }));
+            }
+            for w in workers {
+                let _ = w.join();
+            }
+        });
+
+        let url = format!("http://{addr}/track.flac");
+        let mut src = HttpMediaSource::open(url, HashMap::new()).expect("206-capable server should open");
+        assert!(src.is_seekable());
+        assert_eq!(src.byte_len(), Some(payload.len() as u64));
+
+        // Seek past HEAD_CACHE_MAX (256 KiB) forces Range GET 206.
+        let seek_pos = 300_000usize;
+        assert_eq!(src.seek(SeekFrom::Start(seek_pos as u64)).unwrap(), seek_pos as u64);
+        let mut tail = vec![0u8; 1024];
+        src.read_exact(&mut tail).unwrap();
+        assert_eq!(&tail[..], &payload[seek_pos..seek_pos + 1024]);
+
+        let _ = srv.join();
+    }
+
+    #[test]
+    fn http_source_reports_http_4xx_and_5xx_error_codes() {
+        for (status, expected_code) in [
+            ("401 Unauthorized", "HTTP_401"),
+            ("404 Not Found", "HTTP_404"),
+            ("500 Internal Server Error", "HTTP_5XX"),
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let status_owned = status.to_string();
+            let srv = thread::spawn(move || {
+                if let Ok((mut stream, _)) = listener.accept() {
+                    let _ = read_http_request(&mut stream);
+                    let resp = format!(
+                        "HTTP/1.1 {status_owned}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                    let _ = stream.flush();
+                }
+            });
+
+            let url = format!("http://{addr}/stream");
+            let err = HttpMediaSource::open(url, HashMap::new())
+                .err()
+                .expect("expected HTTP error");
+            assert_eq!(err.code, expected_code);
+            let _ = srv.join();
+        }
+    }
 }

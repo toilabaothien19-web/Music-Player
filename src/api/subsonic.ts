@@ -1934,11 +1934,18 @@ export function streamUrl(
   return buildUrl(auth, 'stream.view', {
     id,
     maxBitRate: maxBitRate > 0 ? maxBitRate : undefined,
-    format: maxBitRate > 0 && format ? format : undefined,
+    format: maxBitRate > 0 && format ? format : format === 'raw' ? 'raw' : undefined,
     // Start transcoding at this second (OpenSubsonic `transcodeOffset`
     // extension): this enables "seeking" in transcoded streams.
     timeOffset: timeOffset > 0 ? Math.floor(timeOffset) : undefined,
   });
+}
+
+/** HTTP headers for direct streaming clients (Rust audiophile-core). */
+export function streamHeaders(_auth: SubsonicAuth): Record<string, string> {
+  return {
+    'User-Agent': CLIENT_NAME,
+  };
 }
 
 /** Names of the OpenSubsonic extensions announced by the server. */

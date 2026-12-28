@@ -68,3 +68,35 @@ export function accountChanged(
     profiles: profiles.map((p) => (p._type === 'server' && same(p, who) ? { ...p, ...change(p) } : p)),
   };
 }
+
+export interface ProfileRemovalPlan {
+  wasActive: boolean;
+  remaining: Profile[];
+  nextProfile: Profile | null;
+  nextRoute: 'stay' | 'switch' | 'login';
+}
+
+/**
+ * Computes the next profile and navigation target after removing `profile`.
+ * Pure so deletion transitions can be tested directly in Node.
+ */
+export function planProfileRemoval(
+  profile: Profile,
+  state: {
+    auth: SubsonicAuth | null;
+    offline: boolean;
+    offlineSource: OfflineSource | null;
+    profiles: Profile[];
+  },
+): ProfileRemovalPlan {
+  const wasActive = isActiveProfile(profile, state);
+  const remaining = state.profiles.filter((p) => !same(p, profile));
+  if (!wasActive) {
+    return { wasActive: false, remaining, nextProfile: null, nextRoute: 'stay' };
+  }
+  if (remaining.length > 0) {
+    return { wasActive: true, remaining, nextProfile: remaining[0], nextRoute: 'switch' };
+  }
+  return { wasActive: true, remaining: [], nextProfile: null, nextRoute: 'login' };
+}
+

@@ -22,6 +22,7 @@ object NativeAudioCore {
 
   var playbackStateListener: ((playing: Boolean, posMs: Long, durMs: Long, ended: Boolean) -> Unit)? = null
   var trackTransitionListener: ((nextUri: String) -> Unit)? = null
+  var playbackErrorListener: ((code: String, message: String) -> Unit)? = null
 
   init {
     try {
@@ -63,6 +64,15 @@ object NativeAudioCore {
   fun onNativeTrackTransition(nextUri: String) {
     try {
       trackTransitionListener?.invoke(nextUri)
+    } catch (_: Throwable) {
+      // ignore
+    }
+  }
+
+  @JvmStatic
+  fun onNativePlaybackError(code: String, message: String) {
+    try {
+      playbackErrorListener?.invoke(code, message)
     } catch (_: Throwable) {
       // ignore
     }
@@ -166,6 +176,7 @@ object NativeAudioCore {
   @JvmStatic external fun nativeSetOutputMode(mode: String)
   @JvmStatic external fun nativePlay(uri: String, headersJson: String): String
   @JvmStatic external fun nativePrepareNext(uri: String, headersJson: String): String
+  @JvmStatic external fun nativeStop()
   @JvmStatic external fun nativePause()
   @JvmStatic external fun nativeResume()
   @JvmStatic external fun nativeSeekToMs(ms: Long)

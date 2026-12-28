@@ -4,7 +4,7 @@
  * they belong to the account, so they are reached from here.
  */
 import { useRouter } from 'expo-router';
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { Pressable, Text, View } from 'react-native';
 
 import { useQuery } from '@tanstack/react-query';
@@ -13,14 +13,16 @@ import { accountError } from '@/api/backend';
 import { getOwnAccount, updateOwnAccount } from '@/api/navidrome';
 import { serverVersion } from '@/api/subsonic';
 import { Dialog } from '@/components/Dialog';
+import Icon from '@/components/Icon';
 import { ProfileAvatar } from '@/components/ProfileAvatar';
 import { Field, SettingRow, SettingsGroup, SettingsPage, SettingsScroll, settingsStyles } from '@/components/SettingsUI';
 import { useT } from '@/i18n';
+import { same } from '@/lib/profileIdentity';
 import { accountLabel, serverName } from '@/lib/serverLogo';
 import { useAuthStore } from '@/store/auth';
 import { avatarKey, useAvatars } from '@/store/avatars';
 import { useToast } from '@/store/toast';
-import { colors, fontSize, spacing, themed, useTheme } from '@/theme';
+import { colors, fontSize, radius, spacing, themed, useTheme } from '@/theme';
 
 export default function ProfileScreen() {
   const t = useT();
@@ -30,6 +32,7 @@ export default function ProfileScreen() {
   const offline = useAuthStore((s) => s.offline);
   const profiles = useAuthStore((s) => s.profiles);
   const removeProfile = useAuthStore((s) => s.removeProfile);
+  const enterOffline = useAuthStore((s) => s.enterOffline);
   const [removing, setRemoving] = useState(false);
   // With a photo, a tap on it asks whether to change it or take it off.
   const [photoMenu, setPhotoMenu] = useState(false);
@@ -38,6 +41,10 @@ export default function ProfileScreen() {
   const pick = useAvatars((s) => s.pick);
   const removePhoto = useAvatars((s) => s.remove);
   const toast = useToast((s) => s.show);
+  useEffect(() => {
+    if (!auth && !offline) router.replace('/login');
+    else if (!auth && offline) router.replace('/(tabs)');
+  }, [auth, offline, router]);
   async function choose() {
     try {
       if ((await pick(key, auth)) === 'local') toast(t("Saved on this phone; the server didn't take it"));
@@ -68,7 +75,33 @@ export default function ProfileScreen() {
     }
   }
 
-  if (!auth) return <SettingsPage title={t('Profile')}>{null}</SettingsPage>;
+  if (!auth) {
+    return (
+      <SettingsPage title={t('Profile')}>
+        <View style={styles.emptyBox}>
+          <Icon name="server-outline" size={44} color={colors.textMuted} />
+          <Text style={styles.emptyTitle}>{t('No active server')}</Text>
+          <Text style={styles.emptyDesc}>
+            {t('Add a music server or switch to local music on this device.')}
+          </Text>
+          <Pressable
+            accessibilityRole="button"
+            style={[styles.emptyBtn, { backgroundColor: colors.accent }]}
+            onPress={() => router.replace('/login')}
+          >
+            <Text style={[styles.emptyBtnText, { color: colors.onAccent }]}>{t('Add server')}</Text>
+          </Pressable>
+          <Pressable
+            accessibilityRole="button"
+            style={styles.emptyBtnSecondary}
+            onPress={() => void enterOffline().then(() => router.replace('/offline'))}
+          >
+            <Text style={styles.emptyBtnSecondaryText}>{t('Use local music')}</Text>
+          </Pressable>
+        </View>
+      </SettingsPage>
+    );
+  }
 
   const version = serverVersion(auth);
   const urls = auth.urls ?? [auth.serverUrl];
@@ -208,10 +241,15 @@ export default function ProfileScreen() {
         onCancel={() => setRemoving(false)}
         onConfirm={() => {
           setRemoving(false);
-          const p = profiles.find(
-            (x) => x._type === 'server' && x.username === auth.username && x.serverUrl === auth.serverUrl,
-          );
-          if (p) void removeProfile(p);
+          const target =
+            profiles.find(
+              (x) => x._type === 'server' && same(x, { ...auth, _type: 'server' }),
+            ) ?? { ...auth, _type: 'server' as const };
+          void removeProfile(target).then(() => {
+            const st = useAuthStore.getState();
+            if (!st.auth && !st.offline) router.replace('/login');
+            else router.replace('/(tabs)');
+          });
         }}
       />
     </SettingsPage>
@@ -222,4 +260,30 @@ const styles = themed((colors) => ({
   hero: { alignItems: 'center', gap: spacing.xs, paddingVertical: spacing.lg },
   name: { color: colors.text, fontSize: fontSize.xl, fontWeight: '700', marginTop: spacing.sm },
   sub: { color: colors.textSecondary, fontSize: fontSize.sm },
+  emptyBox: {
+    flex: 1,
+    alignItems: 'center',
+    justifyContent: 'center',
+    paddingHorizontal: spacing.xl,
+    gap: spacing.sm,
+  },
+  emptyTitle: { color: colors.text, fontSize: fontSize.lg, fontWeight: '700', textAlign: 'center', marginTop: spacing.sm },
+  emptyDesc: { color: colors.textSecondary, fontSize: fontSize.sm, textAlign: 'center', marginBottom: spacing.md },
+  emptyBtn: {
+    minWidth: 220,
+    paddingVertical: spacing.md,
+    paddingHorizontal: spacing.xl,
+    borderRadius: radius.pill,
+    alignItems: 'center',
+  },
+  emptyBtnText: { fontSize: fontSize.md, fontWeight: '700' },
+  emptyBtnSecondary: {
+    minWidth: 220,
+    paddingVertical: spacing.md,
+    paddingHorizontal: spacing.xl,
+    borderRadius: radius.pill,
+    alignItems: 'center',
+    backgroundColor: colors.surfaceHighlight,
+  },
+  emptyBtnSecondaryText: { color: colors.text, fontSize: fontSize.md, fontWeight: '600' },
 }));

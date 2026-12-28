@@ -10,6 +10,7 @@ import { requireOptionalNativeModule } from 'expo-modules-core';
 import { Platform } from 'react-native';
 import { create } from 'zustand';
 
+import { appendPlaybackLog, getPlaybackLogs, mergeSanitizedLogs } from '@/lib/playbackLog';
 import { getItem, setItem } from '@/lib/storage';
 
 const STORAGE_KEY = 'resonus.audiophile';
@@ -90,6 +91,8 @@ export interface DiagnosticsInfo {
   activeAltSetting: number | null;
   activeEndpoint: number | null;
   lastError: string;
+  lastErrorCode: string;
+  recentLogs: string[];
 }
 
 export interface PlaybackStateEvent {
@@ -101,6 +104,11 @@ export interface PlaybackStateEvent {
 
 export interface TrackTransitionEvent {
   uri: string;
+}
+
+export interface PlaybackErrorEvent {
+  code: string;
+  message: string;
 }
 
 export interface DacStateEvent {
@@ -116,8 +124,9 @@ export interface NativeAudiophileCore {
   connectDac: (vidPid?: string | null) => Promise<UsbDacInfo | null>;
   disconnectDac: () => Promise<void>;
   setOutputMode: (mode: OutputMode) => void;
-  play: (uri: string, headers?: Record<string, string>) => Promise<{ ok: boolean; error?: string }>;
-  prepareNext: (uri: string, headers?: Record<string, string>) => Promise<{ ok: boolean; error?: string }>;
+  play: (uri: string, headers?: Record<string, string>) => Promise<{ ok: boolean; code?: string; error?: string }>;
+  prepareNext: (uri: string, headers?: Record<string, string>) => Promise<{ ok: boolean; code?: string; error?: string }>;
+  stop: () => void;
   pause: () => void;
   resume: () => void;
   seekTo: (ms: number) => void;
@@ -193,6 +202,8 @@ const EMPTY_DIAGNOSTICS: DiagnosticsInfo = {
   activeAltSetting: null,
   activeEndpoint: null,
   lastError: '',
+  lastErrorCode: '',
+  recentLogs: [],
 };
 
 const DEFAULT_BANDS: PeqFilterBand[] = [
@@ -310,6 +321,7 @@ let eventsWired = false;
 let playbackBridgeHandlers: {
   onState?: (e: PlaybackStateEvent) => void;
   onTransition?: (e: TrackTransitionEvent) => void;
+  onError?: (e: PlaybackErrorEvent) => void;
   onDacDetached?: () => void;
 } = {};
 
@@ -444,8 +456,17 @@ export const useAudiophile = create<AudiophileState>((set, get) => ({
             get().refreshTelemetry();
           }
         });
-        audiophileNative.addListener<{ message: string }>('onError', (e) => {
-          set({ lastError: e.message ?? 'Unknown engine error' });
+        audiophileNative.addListener<PlaybackErrorEvent>('onPlaybackError', (e) => {
+          const code = e.code || 'PLAYBACK_ERROR';
+          const msg = e.message ?? 'Unknown playback error';
+          set({ lastError: msg });
+          appendPlaybackLog(`[audiophile-core] [${code}] ${msg}`);
+          playbackBridgeHandlers.onError?.({ code, message: msg });
+        });
+        audiophileNative.addListener<{ code?: string; message: string }>('onError', (e) => {
+          const msg = e.message ?? 'Unknown engine error';
+          set({ lastError: msg });
+          appendPlaybackLog(`[engine] ${e.code ? `[${e.code}] ` : ''}${msg}`);
         });
       } catch {
         eventsWired = false;

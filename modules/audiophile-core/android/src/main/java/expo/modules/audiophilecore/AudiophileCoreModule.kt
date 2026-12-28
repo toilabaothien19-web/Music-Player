@@ -8,10 +8,12 @@ import expo.modules.kotlin.modules.Module
 import expo.modules.kotlin.modules.ModuleDefinition
 import org.json.JSONArray
 import org.json.JSONObject
+import java.util.concurrent.Executors
 
 class AudiophileCoreModule : Module() {
   private var volumeStore: DacVolumeStore? = null
   private var usbManager: UsbDacManager? = null
+  private var ioExecutor = Executors.newSingleThreadExecutor()
   private var lastTitle: String = "Resonus"
   private var lastArtist: String = "Audiophile Engine"
 
@@ -23,12 +25,22 @@ class AudiophileCoreModule : Module() {
     }
   }
 
+  private fun parseWireError(raw: String): Pair<String, String> {
+    val idx = raw.indexOf('|')
+    return if (idx > 0) {
+      raw.substring(0, idx) to raw.substring(idx + 1)
+    } else {
+      "PLAYBACK_ERROR" to raw
+    }
+  }
+
   override fun definition() = ModuleDefinition {
     Name("AudiophileCore")
 
     Events(
       "onPlaybackStateChange",
       "onTrackTransition",
+      "onPlaybackError",
       "onDacStateChange",
       "onError",
     )
@@ -70,6 +82,17 @@ class AudiophileCoreModule : Module() {
             mapOf("uri" to nextUri),
           )
         }
+
+        NativeAudioCore.playbackErrorListener = { code, message ->
+          safeSendEvent(
+            "onPlaybackError",
+            mapOf("code" to code, "message" to message),
+          )
+          safeSendEvent(
+            "onError",
+            mapOf("code" to code, "message" to message),
+          )
+        }
       } catch (_: Throwable) {
         // Never crash app startup or hang the splash screen if native setup fails.
       }
@@ -85,6 +108,12 @@ class AudiophileCoreModule : Module() {
       usbManager = null
       NativeAudioCore.playbackStateListener = null
       NativeAudioCore.trackTransitionListener = null
+      NativeAudioCore.playbackErrorListener = null
+      try {
+        ioExecutor.shutdownNow()
+      } catch (_: Throwable) {
+        // ignore
+      }
     }
 
     Function("isNativeAvailable") {
@@ -132,32 +161,72 @@ class AudiophileCoreModule : Module() {
 
     AsyncFunction("play") { uri: String, headers: Map<String, String>?, promise: Promise ->
       if (!NativeAudioCore.isLoaded) {
-        promise.resolve(mapOf("ok" to false, "error" to "Native library libaudio_core.so not loaded"))
+        promise.resolve(
+          mapOf(
+            "ok" to false,
+            "code" to "SINK_ERROR",
+            "error" to "Native library libaudio_core.so not loaded",
+          ),
+        )
         return@AsyncFunction
       }
       val headersJson = JSONObject(headers ?: emptyMap<String, String>()).toString()
-      val err = NativeAudioCore.nativePlay(uri, headersJson)
-      if (err.isEmpty()) {
-        appContext.reactContext?.let {
-          AudiophilePlaybackService.startOrUpdate(it, lastTitle, lastArtist, true)
+      ioExecutor.execute {
+        try {
+          val err = NativeAudioCore.nativePlay(uri, headersJson)
+          if (err.isEmpty()) {
+            appContext.reactContext?.let {
+              AudiophilePlaybackService.startOrUpdate(it, lastTitle, lastArtist, true)
+            }
+            promise.resolve(mapOf("ok" to true))
+          } else {
+            val (code, message) = parseWireError(err)
+            safeSendEvent("onPlaybackError", mapOf("code" to code, "message" to message))
+            safeSendEvent("onError", mapOf("code" to code, "message" to message))
+            promise.resolve(mapOf("ok" to false, "code" to code, "error" to message))
+          }
+        } catch (t: Throwable) {
+          val msg = t.message ?: t.javaClass.simpleName
+          safeSendEvent("onPlaybackError", mapOf("code" to "NETWORK_ERROR", "message" to msg))
+          promise.resolve(mapOf("ok" to false, "code" to "NETWORK_ERROR", "error" to msg))
         }
-        promise.resolve(mapOf("ok" to true))
-      } else {
-        safeSendEvent("onError", mapOf("message" to err))
-        promise.resolve(mapOf("ok" to false, "error" to err))
       }
     }
 
     AsyncFunction("prepareNext") { uri: String, headers: Map<String, String>?, promise: Promise ->
       if (!NativeAudioCore.isLoaded) {
-        promise.resolve(mapOf("ok" to false, "error" to "Native library not loaded"))
+        promise.resolve(mapOf("ok" to false, "code" to "SINK_ERROR", "error" to "Native library not loaded"))
         return@AsyncFunction
       }
       val headersJson = JSONObject(headers ?: emptyMap<String, String>()).toString()
-      val err = NativeAudioCore.nativePrepareNext(uri, headersJson)
-      promise.resolve(
-        if (err.isEmpty()) mapOf("ok" to true) else mapOf("ok" to false, "error" to err),
-      )
+      ioExecutor.execute {
+        try {
+          val err = NativeAudioCore.nativePrepareNext(uri, headersJson)
+          if (err.isEmpty()) {
+            promise.resolve(mapOf("ok" to true))
+          } else {
+            val (code, message) = parseWireError(err)
+            promise.resolve(mapOf("ok" to false, "code" to code, "error" to message))
+          }
+        } catch (t: Throwable) {
+          promise.resolve(
+            mapOf("ok" to false, "code" to "NETWORK_ERROR", "error" to (t.message ?: t.javaClass.simpleName)),
+          )
+        }
+      }
+    }
+
+    Function("stop") {
+      if (NativeAudioCore.isLoaded) {
+        try {
+          NativeAudioCore.nativeStop()
+        } catch (_: Throwable) {
+          // ignore
+        }
+      }
+      appContext.reactContext?.let {
+        AudiophilePlaybackService.stop(it)
+      }
     }
 
     Function("pause") {
@@ -371,5 +440,7 @@ class AudiophileCoreModule : Module() {
     "activeAltSetting" to null,
     "activeEndpoint" to null,
     "lastError" to "",
+    "lastErrorCode" to "",
+    "recentLogs" to emptyList<String>(),
   )
 }

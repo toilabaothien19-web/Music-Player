@@ -5,7 +5,7 @@
      `src/i18n/context.jsonc`, and where a string shows up is read off the
      code, so both are fixed at the source and this page follows. -->
 
-Every string the app can show, under the screen it shows up on. 1254 of them.
+Every string the app can show, under the screen it shows up on. 1271 of them.
 The second column is only filled in where the English is ambiguous on its own.
 If one tripped you up and the column is empty, that is worth telling us, and
 the answer goes into `src/i18n/context.jsonc` where the next translator of the
@@ -962,6 +962,7 @@ you are actually typing into, which is easier than reading it here.
 | `Includes signal path and UAC descriptor tree` | The line under “Copy diagnostics log”, explaining it |
 | `Initial safe level` |  |
 | `Invalid AutoEQ preset` |  |
+| `No playback events logged yet.` |  |
 | `No USB DAC connected` |  |
 | `No USB DAC found or permission denied` |  |
 | `Output mode` |  |
@@ -970,6 +971,7 @@ you are actually typing into, which is easier than reading it here.
 | `PEQ bands` |  |
 | `PEQ preamp` |  |
 | `Play 440 Hz test tone` |  |
+| `Recent playback & connection logs` |  |
 | `Reset PEQ bands` |  |
 | `Rust audio core binary is not loaded on this build. Settings are saved and will activate automatically on Android arm64-v8a builds.` |  |
 | `Safe volume on new DAC` |  |
@@ -1200,6 +1202,7 @@ you are actually typing into, which is easier than reading it here.
 | String | What it is |
 | --- | --- |
 | `Add address` | The button. `Add server address` is the title of what it opens |
+| `Add server` |  |
 | `Add server address` | Title of the dialog for adding another address for this account |
 | `Add your outside address too, so the server works away from home.` |  |
 | `Address added` | Toast |
@@ -1212,6 +1215,7 @@ you are actually typing into, which is easier than reading it here.
 | `In use` | Beside a server address: the one the app is connecting through now |
 | `Local` | An address on the same network (LAN). Nothing to do with the local profile |
 | `Network` | Screen with the server's addresses: at home and from outside |
+| `No active server` |  |
 | `Not responding` | Beside a server address: it could not be reached |
 | `Remote` | An address reachable from outside the home network |
 | `Server addresses` | Section header: a profile can have several addresses for the same account, one at home and one from outside |
@@ -1222,6 +1226,7 @@ you are actually typing into, which is easier than reading it here.
 
 | String | What it is |
 | --- | --- |
+| `Add server` |  |
 | `Already changed it on the server? Save the new one here` | Change password screen, link under the button: switches to only saving on this phone a password that was changed elsewhere |
 | `Change it on the server instead` | Change password screen, link that switches back to changing the password on the server |
 | `Change password` | Profile row, the title of its screen and its button: changes the account's password on the server |
@@ -1230,6 +1235,7 @@ you are actually typing into, which is easier than reading it here.
 | `Current password` | Change password screen: field for the password in use now, which proves the account is yours |
 | `For a password that was already changed on the server. It is checked with the server and saved on this phone.` |  |
 | `New password` |  |
+| `No active server` |  |
 | `Password updated` |  |
 | `Repeat the new password` | Change password screen: the new password typed a second time, to catch a typo |
 | `The new password is the same as the current one` |  |
@@ -1465,7 +1471,9 @@ you are actually typing into, which is easier than reading it here.
 | String | What it is |
 | --- | --- |
 | `Account` | Section title on the Profile page. |
+| `Add a music server or switch to local music on this device.` |  |
 | `Add a photo` | Profile page: pick a profile photo from the gallery. Kept on this phone only. |
+| `Add server` |  |
 | `Addresses` | Profile page row: the server addresses (opens Network). |
 | `API key` | Login field placeholder when signing in with an OpenSubsonic API key instead of a password. Keep 'API' as is. |
 | `Change password` | Profile row, the title of its screen and its button: changes the account's password on the server |
@@ -1474,6 +1482,7 @@ you are actually typing into, which is easier than reading it here.
 | `Its downloads and its offline copy of the library will be deleted from this device.` | The line under that title |
 | `Library` | The settings section, and a folder in the car |
 | `Name` | The Name field when editing a playlist or a station |
+| `No active server` |  |
 | `None` | No choice at all. For the buttons next to play on the mini player, and for the lyrics providers |
 | `Profile` | Section header over what kind of server the profile is. Not a user profile |
 | `Profile photo` | Title of the dialog a tap on the profile picture opens when it has one: change it or remove it. |
@@ -1486,6 +1495,7 @@ you are actually typing into, which is easier than reading it here.
 | `Server` | Section title on the Profile page: the server this profile signs in to. |
 | `Session` | Profile page, Signs in with: a Jellyfin session token. |
 | `Signs in with` | Profile page field label; value is Password, API key or Session. |
+| `Use local music` |  |
 | `Username` | The username field |
 
 ## Settings › Scrobbling
@@ -1645,6 +1655,7 @@ you are actually typing into, which is easier than reading it here.
 | `Artists` | A heading over a list of them, never a count |
 | `Ascending` | Sort option: the order of a list |
 | `Asked {name} to add it` | Notice: the song waits for the leader's yes |
+| `Audio file not found on server (HTTP 404)` |  |
 | `Auto-download off` | The toast that says it was turned off |
 | `Auto-download on` | The toast that says it was turned on |
 | `Back` | Screen reader label for the back arrow. A direction, not a verb |
@@ -1653,7 +1664,12 @@ you are actually typing into, which is easier than reading it here.
 | `Close` | Read out by the screen reader for a button that closes what is open. A verb |
 | `Columns` | The same menu's title on a screen that has no list to switch to, so all it chooses is the density |
 | `Connect to Wi-Fi to download` | Toast: downloading over mobile data is turned off in the settings |
+| `Could not connect to server` |  |
+| `Could not connect to server (Timeout)` |  |
 | `Could not connect to the server` |  |
+| `Could not decode audio stream` |  |
+| `Could not open audio output` |  |
+| `Could not resolve server address (DNS)` |  |
 | `Couldn't add to the playlist` | Toast: the server refused |
 | `Couldn't complete the action` | What the app says when it does not know what went wrong. Deliberately vague |
 | `Couldn't create the playlist` | Toast: the server refused |
@@ -1667,6 +1683,7 @@ you are actually typing into, which is easier than reading it here.
 | `Default` | Sorting pill: what you get when nothing is sorted, which is the order the server keeps its songs in. Not alphabetical, and not Resonus deciding. On a playlist it is the order the list came in, which is the one you made by dragging the songs if it is an ordinary playlist and the one its rules produced if it is a smart one — hence a word that is true of both rather than "custom" or "pre-defined" |
 | `Delete downloads` | Menu action: delete the downloaded files of everything here |
 | `Descending` | Sort option: the order of a list |
+| `Details` |  |
 | `Direction` | Sort sheet: the ascending vs descending toggle. Not a compass direction |
 | `Discover` | Home section: discovery suggestions |
 | `Download` | The confirm button of the download dialog, and what the screen reader calls the download button. A verb |
@@ -1736,8 +1753,12 @@ you are actually typing into, which is easier than reading it here.
 | `Retry` | The button on an error message: try again. A verb |
 | `Save` | The confirm button of an edit sheet. A verb |
 | `Search` | The search tab, and the action of searching |
+| `Secure connection failed (TLS/SSL)` |  |
 | `Select all` | Tick every song in the list at once |
+| `Server authentication failed (HTTP 401)` |  |
 | `Server default` | Codec option meaning "let the server decide" what to transcode to |
+| `Server denied access (HTTP 403)` |  |
+| `Server error while streaming (HTTP 5xx)` |  |
 | `Server took too long to respond` |  |
 | `Session expired: sign in again` | Error: the server no longer accepts the saved session |
 | `Settings restored` | Toast after putting the settings back to their defaults |

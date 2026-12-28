@@ -82,6 +82,8 @@ export interface DiagnosticsInfo {
   activeAltSetting: number | null;
   activeEndpoint: number | null;
   lastError: string;
+  lastErrorCode: string;
+  recentLogs: string[];
 }
 
 export interface PlaybackStateEvent {
@@ -95,6 +97,11 @@ export interface TrackTransitionEvent {
   uri: string;
 }
 
+export interface PlaybackErrorEvent {
+  code: string;
+  message: string;
+}
+
 export interface DacStateEvent {
   attached: boolean;
   connected: boolean;
@@ -103,12 +110,14 @@ export interface DacStateEvent {
 }
 
 export interface EngineErrorEvent {
+  code?: string;
   message: string;
 }
 
 type AudiophileEvents = {
   onPlaybackStateChange: (event: PlaybackStateEvent) => void;
   onTrackTransition: (event: TrackTransitionEvent) => void;
+  onPlaybackError: (event: PlaybackErrorEvent) => void;
   onDacStateChange: (event: DacStateEvent) => void;
   onError: (event: EngineErrorEvent) => void;
 };
@@ -119,8 +128,9 @@ interface NativeAudiophileCore {
   connectDac: (vidPid?: string | null) => Promise<UsbDacInfo | null>;
   disconnectDac: () => Promise<void>;
   setOutputMode: (mode: OutputMode) => void;
-  play: (uri: string, headers?: Record<string, string>) => Promise<{ ok: boolean; error?: string }>;
-  prepareNext: (uri: string, headers?: Record<string, string>) => Promise<{ ok: boolean; error?: string }>;
+  play: (uri: string, headers?: Record<string, string>) => Promise<{ ok: boolean; code?: string; error?: string }>;
+  prepareNext: (uri: string, headers?: Record<string, string>) => Promise<{ ok: boolean; code?: string; error?: string }>;
+  stop: () => void;
   pause: () => void;
   resume: () => void;
   seekTo: (ms: number) => void;

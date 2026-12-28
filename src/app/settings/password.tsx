@@ -12,15 +12,16 @@
  * delete the profile and sign in again.
  */
 import { useRouter } from 'expo-router';
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { ActivityIndicator, Pressable, Text, View } from 'react-native';
 
+import Icon from '@/components/Icon';
 import { SettingsGroup, SettingsPage, SettingsScroll, TextRow } from '@/components/SettingsUI';
 import { useAccent } from '@/hooks/useAccent';
 import { useT } from '@/i18n';
 import { useAuthStore } from '@/store/auth';
 import { useToast } from '@/store/toast';
-import { colors, fontSize, spacing, themed, useTheme } from '@/theme';
+import { colors, fontSize, radius, spacing, themed, useTheme } from '@/theme';
 
 const MAX = 128;
 
@@ -30,6 +31,8 @@ export default function PasswordScreen() {
   const router = useRouter();
   const accent = useAccent();
   const toast = useToast((s) => s.show);
+  const auth = useAuthStore((s) => s.auth);
+  const offline = useAuthStore((s) => s.offline);
   const changePassword = useAuthStore((s) => s.changePassword);
   const savePassword = useAuthStore((s) => s.savePassword);
   // 'change' changes it on the server; 'save' only stores one changed elsewhere.
@@ -39,6 +42,11 @@ export default function PasswordScreen() {
   const [repeat, setRepeat] = useState('');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!auth && !offline) router.replace('/login');
+    else if (!auth && offline) router.replace('/(tabs)');
+  }, [auth, offline, router]);
 
   const mismatch = mode === 'change' && repeat.length > 0 && next !== repeat;
   const same = mode === 'change' && next.length > 0 && next === current;
@@ -70,6 +78,24 @@ export default function PasswordScreen() {
     setNext('');
     setRepeat('');
   };
+
+  if (!auth) {
+    return (
+      <SettingsPage title={t('Change password')}>
+        <View style={{ flex: 1, alignItems: 'center', justifyContent: 'center', padding: spacing.xl, gap: spacing.md }}>
+          <Icon name="server-outline" size={40} color={colors.textMuted} />
+          <Text style={{ color: colors.text, fontWeight: '700', textAlign: 'center' }}>{t('No active server')}</Text>
+          <Pressable
+            accessibilityRole="button"
+            style={{ backgroundColor: accent, paddingVertical: spacing.md, paddingHorizontal: spacing.xl, borderRadius: radius.pill }}
+            onPress={() => router.replace('/login')}
+          >
+            <Text style={{ color: colors.onAccent, fontWeight: '700' }}>{t('Add server')}</Text>
+          </Pressable>
+        </View>
+      </SettingsPage>
+    );
+  }
 
   return (
     <SettingsPage title={t('Change password')}>

@@ -89,6 +89,22 @@ mod android {
         });
     }
 
+    pub fn emit_playback_error(code: &str, message: &str) {
+        with_bridge((), |env, cls| {
+            let local = env.new_local_ref(cls.as_obj())?;
+            let cls_obj = JClass::from(local);
+            let j_code = env.new_string(code)?;
+            let j_msg = env.new_string(message)?;
+            env.call_static_method(
+                cls_obj,
+                "onNativePlaybackError",
+                "(Ljava/lang/String;Ljava/lang/String;)V",
+                &[JValue::Object(&j_code), JValue::Object(&j_msg)],
+            )?;
+            Ok(())
+        });
+    }
+
     pub fn direct_audio_track_open(
         sample_rate: i32,
         channels: i32,
@@ -286,7 +302,7 @@ mod android {
     ) -> jstring {
         let u = get_string(&mut env, uri);
         let h = parse_headers(&get_string(&mut env, headers_json));
-        let err = engine().play(&u, h).err().unwrap_or_default();
+        let err = engine().play(&u, h).err().map(|e| e.encode_wire()).unwrap_or_default();
         env.new_string(err).unwrap().into_raw()
     }
 
@@ -299,8 +315,20 @@ mod android {
     ) -> jstring {
         let u = get_string(&mut env, uri);
         let h = parse_headers(&get_string(&mut env, headers_json));
-        let err = engine().prepare_next(&u, h).err().unwrap_or_default();
+        let err = engine()
+            .prepare_next(&u, h)
+            .err()
+            .map(|e| e.encode_wire())
+            .unwrap_or_default();
         env.new_string(err).unwrap().into_raw()
+    }
+
+    #[no_mangle]
+    pub extern "system" fn Java_expo_modules_audiophilecore_NativeAudioCore_nativeStop(
+        _env: JNIEnv,
+        _class: JClass,
+    ) {
+        engine().stop();
     }
 
     #[no_mangle]

@@ -40,6 +40,7 @@ import {
   reportPlayback,
   savePlayQueue,
   scrobble,
+  streamHeaders,
   streamUrl,
   SubsonicRequestError,
   supportsPlaybackReport,
@@ -50,6 +51,7 @@ import {
   type SubsonicAuth,
 } from '@/api/backend';
 import { CLIENT_NAME, streamReachable } from '@/api/subsonic';
+import { appendPlaybackLog, classifyPlaybackError, sanitizeLogUrl } from '@/lib/playbackLog';
 // The data layer's, not the backend's: `getRandomSongs` honours the library
 // filter and asks each library for its share (the rest of the mix cannot be
 // filtered, see `radioCandidates`), and `coverArtUrl` hands back the file on
@@ -263,18 +265,123 @@ function fireSleepTimer() {
 let audiophileActive = false;
 let audiophileQueuedNext: { index: number; id: string; uri: string } | null = null;
 
+const LOAD_WATCH_MS = 15_000;
+let loadWatchTimer: ReturnType<typeof setTimeout> | null = null;
+
+function clearLoadWatch() {
+  if (loadWatchTimer) {
+    clearTimeout(loadWatchTimer);
+    loadWatchTimer = null;
+  }
+}
+
+function isHardStreamError(code: string | undefined): boolean {
+  const c = (code ?? '').toUpperCase();
+  return (
+    c === 'HTTP_401' ||
+    c === 'HTTP_403' ||
+    c === 'HTTP_404' ||
+    c === 'HTTP_4XX' ||
+    c === 'HTTP_5XX' ||
+    c === 'TIMEOUT' ||
+    c === 'DNS_ERROR' ||
+    c === 'TLS_ERROR' ||
+    c === 'NETWORK_ERROR'
+  );
+}
+
+function localizedPlaybackError(code: string, fallback: string): string {
+  switch (code) {
+    case 'HTTP_401':
+      return tg('Server authentication failed (HTTP 401)');
+    case 'HTTP_403':
+      return tg('Server denied access (HTTP 403)');
+    case 'HTTP_404':
+      return tg('Audio file not found on server (HTTP 404)');
+    case 'HTTP_5XX':
+      return tg('Server error while streaming (HTTP 5xx)');
+    case 'TIMEOUT':
+      return tg('Could not connect to server (Timeout)');
+    case 'DNS_ERROR':
+      return tg('Could not resolve server address (DNS)');
+    case 'TLS_ERROR':
+      return tg('Secure connection failed (TLS/SSL)');
+    case 'DECODE_ERROR':
+      return tg('Could not decode audio stream');
+    case 'SINK_ERROR':
+      return tg('Could not open audio output');
+    default:
+      return tg('Could not connect to server') || fallback;
+  }
+}
+
+function reportPlaybackFailure(
+  code: string | undefined,
+  rawMessage: string,
+  engineLabel: string,
+): void {
+  clearLoadWatch();
+  const cls = classifyPlaybackError(code, rawMessage);
+  appendPlaybackLog(`[${engineLabel}] [${cls.code}] ${cls.detail}`);
+  const message = localizedPlaybackError(cls.code, cls.messageKey);
+  usePlayerStore.setState({
+    isPlaying: false,
+    isBuffering: false,
+    playbackError: {
+      code: cls.code,
+      message,
+      detail: cls.detail,
+      at: Date.now(),
+    },
+  });
+  useToast.getState().show(message, {
+    label: tg('Details'),
+    run: () => {
+      try {
+        // eslint-disable-next-line @typescript-eslint/no-require-imports
+        require('expo-router').router.push('/settings/audio-engine');
+      } catch {
+        // ignore if router unavailable
+      }
+    },
+  });
+}
+
+function startLoadWatch(token: number, songId: string, engineLabel: string): void {
+  clearLoadWatch();
+  loadWatchTimer = setTimeout(() => {
+    loadWatchTimer = null;
+    if (token !== loadToken) return;
+    if (AppState.currentState !== 'active') return;
+    const st = usePlayerStore.getState();
+    const cur = st.queue[st.index];
+    if (!cur || cur.id !== songId) return;
+    if (st.isPlaying && st.isBuffering && st.positionSec < 0.2) {
+      if (audiophileActive) {
+        try {
+          audiophileNative?.stop?.();
+        } catch {
+          audiophileNative?.pause();
+        }
+      }
+      reportPlaybackFailure(
+        'TIMEOUT',
+        'No audio frames received within 15s (stuck at 0:00)',
+        engineLabel,
+      );
+    }
+  }, LOAD_WATCH_MS);
+}
+
 function rawStreamUriFor(song: Song): { uri: string; headers: Record<string, string> } | null {
   const local = localSourceFor(song);
   if (local) return { uri: local, headers: {} };
-  if (song.url) return { uri: song.url, headers: {} };
+  if (song.url) return { uri: song.url, headers: { 'User-Agent': CLIENT_NAME } };
   const auth = useAuthStore.getState().auth;
   if (!auth) return null;
   // Always request untranscoded original stream (maxBitRate = 0, format = 'raw')
   const uri = streamUrl(auth, song.id, 0, 0, 'raw');
-  const headers: Record<string, string> = {};
-  if (auth.serverType === 'jellyfin' && auth.jfToken) {
-    headers['X-Emby-Token'] = auth.jfToken;
-  }
+  const headers = streamHeaders(auth);
   return { uri, headers };
 }
 
@@ -311,11 +418,13 @@ registerAudiophilePlayerHandlers({
     if (!audiophileActive) return;
     const posSec = Math.max(0, e.positionMs / 1000);
     const durSec = e.durationMs > 0 ? e.durationMs / 1000 : usePlayerStore.getState().durationSec;
+    if (e.isPlaying) clearLoadWatch();
     usePlayerStore.setState({
       isPlaying: e.isPlaying,
       isBuffering: false,
       positionSec: posSec,
       durationSec: durSec,
+      ...(e.isPlaying ? { playbackError: null } : {}),
     });
     noteHeard(posSec, e.isPlaying);
     maybeScrobbleThreshold(posSec, e.isPlaying);
@@ -331,6 +440,7 @@ registerAudiophilePlayerHandlers({
   },
   onTransition: (e) => {
     if (!audiophileActive) return;
+    clearLoadWatch();
     const queued = audiophileQueuedNext;
     audiophileQueuedNext = null;
     const st = usePlayerStore.getState();
@@ -347,7 +457,9 @@ registerAudiophilePlayerHandlers({
       positionSec: 0,
       durationSec: song.duration ?? 0,
       isPlaying: true,
+      isBuffering: false,
       playbackEngine: 'audiophile',
+      playbackError: null,
     });
     resetListen();
     syncAudiophileReplayGain(song);
@@ -355,11 +467,16 @@ registerAudiophilePlayerHandlers({
     scheduleNextSource();
     audiophileNative?.updateNotificationMetadata(song.title, song.artist ?? '', true);
   },
+  onError: (e) => {
+    if (!audiophileActive) return;
+    reportPlaybackFailure(e.code, e.message, 'audiophile-core');
+  },
   onDacDetached: () => {
     if (!audiophileActive) return;
+    clearLoadWatch();
     audiophileActive = false;
     audiophileQueuedNext = null;
-    usePlayerStore.setState({ isPlaying: false, playbackEngine: 'default' });
+    usePlayerStore.setState({ isPlaying: false, isBuffering: false, playbackEngine: 'default' });
     useToast.getState().show(tg('USB DAC disconnected. Playback paused.'));
   },
 });
@@ -1369,6 +1486,7 @@ async function loadIndex(index: number, autoplay: boolean): Promise<boolean> {
       audiophileActive = true;
       syncAudiophileReplayGain(song);
       audiophileNative.updateNotificationMetadata(song.title, song.artist ?? '', autoplay);
+      appendPlaybackLog(`[audiophile-core] Play: ${sanitizeLogUrl(raw.uri)}`);
       usePlayerStore.setState({
         index,
         positionSec: startSec,
@@ -1376,7 +1494,10 @@ async function loadIndex(index: number, autoplay: boolean): Promise<boolean> {
         isPlaying: autoplay,
         isBuffering: autoplay,
         playbackEngine: 'audiophile',
+        playbackError: null,
       });
+      if (autoplay) startLoadWatch(token, song.id, 'audiophile-core');
+      else clearLoadWatch();
       const res = await audiophileNative.play(raw.uri, raw.headers);
       if (token !== loadToken) return true;
       if (res.ok) {
@@ -1386,13 +1507,28 @@ async function loadIndex(index: number, autoplay: boolean): Promise<boolean> {
         if (!bootQuiet) scheduleNextSource();
         return true;
       }
-      // Graceful fallback to expo-audio if native sink fails to open
+      const mode = useAudiophile.getState().outputMode;
+      if (isHardStreamError(res.code) || mode !== 'auto') {
+        audiophileActive = false;
+        reportPlaybackFailure(res.code, res.error ?? 'Stream failed to open', 'audiophile-core');
+        return false;
+      }
+      // Graceful fallback to expo-audio if local sink failed to open in Auto mode
+      appendPlaybackLog(
+        `[audiophile-core] Fallback to default player: ${res.code ?? 'SINK'} ${res.error ?? ''}`,
+      );
+      clearLoadWatch();
       audiophileActive = false;
     }
   } else if (audiophileActive) {
+    clearLoadWatch();
     audiophileActive = false;
     audiophileQueuedNext = null;
-    audiophileNative?.pause();
+    try {
+      audiophileNative?.stop?.();
+    } catch {
+      audiophileNative?.pause();
+    }
   }
   const p = ensurePlayer(activeIdx);
   // The player may have just been created, so the reset above had nothing to
@@ -1403,7 +1539,11 @@ async function loadIndex(index: number, autoplay: boolean): Promise<boolean> {
   // so it's cheap to ensure it here.
   useEqualizer.getState().attach(p.audioSessionId);
   try {
-    replaceSource(p, sourceFor(song));
+    const src = sourceFor(song);
+    if (typeof src === 'object' && src && 'uri' in src && typeof src.uri === 'string') {
+      appendPlaybackLog(`[default-player] Play: ${sanitizeLogUrl(src.uri)}`);
+    }
+    replaceSource(p, src);
   } catch (e) {
     // Counted apart from the failures the player reports on its own: this one
     // never got as far as the player, and the two look identical from the
@@ -1411,7 +1551,7 @@ async function loadIndex(index: number, autoplay: boolean): Promise<boolean> {
     // is unanswerable without knowing which it was (see `onPlaybackError`).
     bump(`player · could not install the source (${errorTag(String(e))})`);
     note(`could not install the source: ${errorTag(String(e))} · ${song.id}`);
-    useToast.getState().show(tg("Couldn't play the song"));
+    reportPlaybackFailure('DECODE_ERROR', String(e), 'default-player');
     return false;
   }
   // A song somebody asked for goes first; `onStatus` opens the gate once it has
@@ -1429,7 +1569,10 @@ async function loadIndex(index: number, autoplay: boolean): Promise<boolean> {
     isPlaying: autoplay,
     isBuffering: autoplay,
     playbackEngine: 'default',
+    playbackError: null,
   });
+  if (autoplay) startLoadWatch(token, song.id, 'default-player');
+  else clearLoadWatch();
   markEpisode(song, startSec);
   try {
     applyLoop(p);
@@ -3304,6 +3447,7 @@ function onPlaybackError(message: string, wasPlaying: boolean): void {
   note(
     `playback error: ${errorTag(message)} · ${song.id} · ${localSourceFor(song) ? 'file' : 'stream'} · attempt ${errorAttempts + 1}`,
   );
+  appendPlaybackLog(`[default-player] Attempt ${errorAttempts + 1} error: ${message}`);
   if (errorAttempts >= MAX_ERROR_ATTEMPTS) {
     bump('player · gave up on the track');
     awaitingSource = false;
@@ -3323,8 +3467,7 @@ function onPlaybackError(message: string, wasPlaying: boolean): void {
       startBgRetry();
       return;
     }
-    usePlayerStore.setState({ isPlaying: false, isBuffering: false });
-    useToast.getState().show(tg("Couldn't play the song"));
+    reportPlaybackFailure(undefined, message, 'default-player');
     return;
   }
   errorAttempts++;
@@ -3626,6 +3769,9 @@ function onStatus(status: AudioStatus, live = false) {
     buffering !== prev.isBuffering ||
     nextDurationSec !== prev.durationSec ||
     status.didJustFinish;
+  if ((status.playing && !buffering) || positionSec > 0.2) {
+    clearLoadWatch();
+  }
   if (material || now - lastBgPositionPush >= BG_POSITION_PUSH_MS) {
     lastBgPositionPush = now;
     usePlayerStore.setState({
@@ -3633,6 +3779,7 @@ function onStatus(status: AudioStatus, live = false) {
       durationSec: nextDurationSec,
       isPlaying: nextIsPlaying,
       isBuffering: buffering,
+      ...(status.playing && !buffering && prev.playbackError ? { playbackError: null } : {}),
     });
   }
   noteEpisodeBeat(status, prev.isPlaying && !status.playing);
@@ -4420,6 +4567,8 @@ export interface PlayerState {
   isPlaying: boolean;
   /** Which audio engine currently owns playback. */
   playbackEngine: 'audiophile' | 'default' | 'remote';
+  /** Latest fatal playback/connection error shown in a dismissible banner on Now Playing. */
+  playbackError: { code: string; message: string; detail: string; at: number } | null;
   /** Audio is loading/buffering and not yet playing. */
   isBuffering: boolean;
   positionSec: number;
@@ -4593,6 +4742,7 @@ export interface PlayerState {
    *  position and playback state. Called on network URL switch (the old
    *  source stopped responding). Doesn't affect radio/local/downloaded. */
   reloadCurrent: () => void;
+  clearPlaybackError: () => void;
   /**
    * Empties the queue and lets the player go. `forProfile` is the harder
    * version, for when the account itself is changing: it also forgets shuffle
@@ -4910,6 +5060,8 @@ export const usePlayerStore = create<PlayerState>((set, get) => ({
   queuedCount: 0,
   isPlaying: false,
   playbackEngine: 'default',
+  playbackError: null,
+  clearPlaybackError: () => set({ playbackError: null }),
   isBuffering: false,
   positionSec: 0,
   durationSec: 0,
@@ -5825,6 +5977,18 @@ export const usePlayerStore = create<PlayerState>((set, get) => ({
     if (remoteKind() === 'upnp') void upnpDisconnect(true);
     else if (remoteKind() === 'jukebox') void jukeboxDisconnect(true);
     cutCrossfade();
+    clearLoadWatch();
+    audiophileActive = false;
+    audiophileQueuedNext = null;
+    try {
+      audiophileNative?.stop?.();
+    } catch {
+      try {
+        audiophileNative?.pause();
+      } catch {
+        // ignore
+      }
+    }
     try {
       activePlayer()?.pause();
     } catch {
@@ -5850,6 +6014,8 @@ export const usePlayerStore = create<PlayerState>((set, get) => ({
       queuedCount: 0,
       isPlaying: false,
       isBuffering: false,
+      playbackEngine: 'default',
+      playbackError: null,
       positionSec: 0,
       durationSec: 0,
       // Shuffle and repeat are how somebody listens, not something a queue

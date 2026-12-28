@@ -6,6 +6,7 @@
  * remote). Only applies to server profiles.
  */
 import Icon from '@/components/Icon';
+import { useRouter } from 'expo-router';
 import { useEffect, useState } from 'react';
 import { Pressable, Text, View } from 'react-native';
 
@@ -28,9 +29,11 @@ export default function NetworkSettings() {
   // Repaints on a change of appearance or accent: a stack keeps this screen
   // mounted while you are on another one, out of reach of anything else.
   useTheme();
+  const router = useRouter();
   const t = useT();
   const toast = useToast((s) => s.show);
   const auth = useAuthStore((s) => s.auth);
+  const offline = useAuthStore((s) => s.offline);
   const setActiveUrl = useAuthStore((s) => s.setActiveUrl);
   const addServerUrl = useAuthStore((s) => s.addServerUrl);
   const editServerUrl = useAuthStore((s) => s.editServerUrl);
@@ -47,6 +50,11 @@ export default function NetworkSettings() {
 
   const activeUrl = auth?.serverUrl ?? '';
 
+  useEffect(() => {
+    if (!auth && !offline) router.replace('/login');
+    else if (!auth && offline) router.replace('/(tabs)');
+  }, [auth, offline, router]);
+
   // Checks whether the active URL responds right now (green/red check).
   useEffect(() => {
     if (!auth) return;
@@ -61,7 +69,21 @@ export default function NetworkSettings() {
   }, [auth, activeUrl]);
 
   if (!auth) {
-    return <SettingsPage title={t('Network')}>{null}</SettingsPage>;
+    return (
+      <SettingsPage title={t('Network')}>
+        <View style={{ flex: 1, alignItems: 'center', justifyContent: 'center', padding: spacing.xl, gap: spacing.md }}>
+          <Icon name="server-outline" size={40} color={colors.textMuted} />
+          <Text style={{ color: colors.text, fontWeight: '700', textAlign: 'center' }}>{t('No active server')}</Text>
+          <Pressable
+            accessibilityRole="button"
+            style={{ backgroundColor: accent, paddingVertical: spacing.md, paddingHorizontal: spacing.xl, borderRadius: radius.pill }}
+            onPress={() => router.replace('/login')}
+          >
+            <Text style={{ color: colors.onAccent, fontWeight: '700' }}>{t('Add server')}</Text>
+          </Pressable>
+        </View>
+      </SettingsPage>
+    );
   }
 
   const urls = auth.urls ?? [activeUrl];
