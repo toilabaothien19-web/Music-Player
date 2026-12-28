@@ -306,7 +306,21 @@ class AudiophileCoreModule : Module() {
       val keys = obj.keys()
       while (keys.hasNext()) {
         val k = keys.next()
-        out[k] = if (obj.isNull(k)) null else obj.get(k)
+        out[k] = when {
+          obj.isNull(k) -> null
+          else -> {
+            val v = obj.get(k)
+            if (v is JSONArray) {
+              val list = mutableListOf<Any?>()
+              for (i in 0 until v.length()) {
+                list.add(if (v.isNull(i)) null else v.get(i))
+              }
+              list
+            } else {
+              v
+            }
+          }
+        }
       }
       out
     } catch (_: Throwable) {
@@ -316,23 +330,32 @@ class AudiophileCoreModule : Module() {
 
   private fun defaultSignalPath(): Map<String, Any?> = mapOf(
     "sourceFormat" to "Idle",
+    "sourceCodec" to "Idle",
     "sourceSampleRate" to 0,
     "sourceBitDepth" to 0,
+    "sourceBitrateKbps" to 0,
     "sourceChannels" to 0,
+    "sourcePathOrServer" to "",
     "decoder" to "—",
     "dspStatus" to "Bit-Perfect Bypass (100% DSP Off)",
     "bitPerfect" to true,
+    "bitPerfectActive" to false,
     "activePeqBands" to 0,
+    "activeDspList" to emptyList<String>(),
     "resampled" to false,
-    "outputMode" to "Auto",
+    "outputMode" to "AUTO",
+    "outputDeviceName" to "—",
     "outputBackend" to "—",
     "outputSampleRate" to 0,
     "outputBitDepth" to 0,
     "isDop" to false,
     "isRawDsd" to false,
     "feedbackHz" to 0.0,
+    "feedbackRateHz" to 0.0,
+    "hardwareVolumeDb" to -20.0,
     "urbErrors" to 0,
     "underruns" to 0,
+    "audioSessionId" to -1,
     "isPlaying" to false,
     "testTone" to false,
   )

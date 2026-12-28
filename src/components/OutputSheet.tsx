@@ -90,7 +90,15 @@ function outputLabel(device: UpnpDevice, devices: UpnpDevice[]): string {
   return twice ? `${name} (Cast)` : name;
 }
 
-export function OutputSheet({ visible, onClose }: { visible: boolean; onClose: () => void }) {
+export function OutputSheet({
+  visible,
+  onClose,
+  onOpenSignalPath,
+}: {
+  visible: boolean;
+  onClose: () => void;
+  onOpenSignalPath?: () => void;
+}) {
   const t = useT();
   const toast = useToast((s) => s.show);
   const [busyAction, setBusyAction] = useState<string | null>(null);
@@ -317,6 +325,15 @@ export function OutputSheet({ visible, onClose }: { visible: boolean; onClose: (
               active={phoneActive}
               onPress={phoneActive ? undefined : () => void pickPhone()}
             />
+
+            {onOpenSignalPath ? (
+              <Row
+                icon={<Icon name="disc-outline" size={22} color={colors.accent} />}
+                label={t('Audio signal path')}
+                onPress={onOpenSignalPath}
+                action={<Icon name="chevron-forward" size={18} color={colors.textSecondary} />}
+              />
+            ) : null}
 
             {jukeboxAvailable ? (
               <Row

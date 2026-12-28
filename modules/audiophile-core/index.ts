@@ -41,23 +41,32 @@ export interface UsbDacInfo {
 
 export interface SignalPathInfo {
   sourceFormat: string;
+  sourceCodec: string;
   sourceSampleRate: number;
   sourceBitDepth: number;
+  sourceBitrateKbps: number;
   sourceChannels: number;
+  sourcePathOrServer: string;
   decoder: string;
   dspStatus: string;
   bitPerfect: boolean;
+  bitPerfectActive: boolean;
   activePeqBands: number;
+  activeDspList: string[];
   resampled: boolean;
   outputMode: string;
+  outputDeviceName: string;
   outputBackend: string;
   outputSampleRate: number;
   outputBitDepth: number;
   isDop: boolean;
   isRawDsd: boolean;
   feedbackHz: number;
+  feedbackRateHz: number;
+  hardwareVolumeDb: number;
   urbErrors: number;
   underruns: number;
+  audioSessionId: number;
   isPlaying: boolean;
   testTone: boolean;
 }

@@ -5,7 +5,7 @@
      `src/i18n/context.jsonc`, and where a string shows up is read off the
      code, so both are fixed at the source and this page follows. -->
 
-Every string the app can show, under the screen it shows up on. 1217 of them.
+Every string the app can show, under the screen it shows up on. 1254 of them.
 The second column is only filled in where the English is ambiguous on its own.
 If one tripped you up and the column is empty, that is worth telling us, and
 the answer goes into `src/i18n/context.jsonc` where the next translator of the
@@ -573,37 +573,73 @@ you are actually typing into, which is easier than reading it here.
 | String | What it is |
 | --- | --- |
 | `{count} listening` | How many people are in the Jam, from 1 |
+| `{n} Channels` |  |
 | `{n} selected` | How many songs are ticked right now |
 | `Add song` | Button in the player, while in somebody else's Jam |
 | `Add to the group` | Read out by the screen reader, never shown: the + beside a Sonos room in the output sheet, which sets that room playing along with the one already playing. Sonos only, and `group` is a group of SPEAKERS in the sense Sonos itself uses — rooms playing the same thing together. Whatever word Sonos uses in your language is the one |
 | `AirPlay` | Where the sound is playing. Apple's name, left as is |
+| `Audio core & DSP` |  |
+| `Audio Engine & USB DAC` |  |
+| `Audio output mode` |  |
+| `Audio session` |  |
+| `Audio signal path` |  |
 | `Back {count}` | Read out by the screen reader for the seek button. `{count}` is the seconds it is set to, already with its word: '30 seconds' |
+| `Bit depth` |  |
+| `Bit-Perfect` |  |
+| `Bit-Perfect Bypass` |  |
+| `Bitrate` |  |
 | `Bluetooth` | Where the sound is playing. The name of the technology, usually left as is |
 | `BPM` | A property of the audio: beats per minute |
 | `Car` | Fallback label for the car stereo the phone is playing through, beside the devices button, when the system gives no name |
 | `Catch up` | Button: jump to where the Jam is now |
+| `Channels` | A property of the audio: mono, stereo |
+| `Codec` |  |
+| `Copy log` |  |
 | `Currently playing on` | Heading above the output the music is coming out of right now, at the top of the output sheet |
+| `Default Android Player` |  |
 | `Devices` | The audio output devices to cast to |
+| `Diagnostics log copied` |  |
+| `Digital signal output` |  |
+| `Direct URL stream` |  |
+| `DirectPlay / Original` |  |
+| `DSP mode` |  |
+| `Engine` |  |
 | `Explicit` | A value of `Content`: the recording carries a parental advisory (strong language). Also read out for the E badge next to a title |
 | `Faster` | Button that raises the playback speed by 0.01. Read by screen readers only |
+| `Feedback clock` |  |
 | `Forward {count}` | Read out by the screen reader for the seek button. `{count}` is the seconds it is set to, already with its word: '30 seconds' |
+| `Hardware volume` |  |
 | `Headphones` | Fallback label for wired headphones the phone is playing through, beside the devices button, when the system gives no name |
 | `Jam` | Name of listening together, from Spotify. Keep it as Jam in every language |
+| `Local file` |  |
+| `Managed by Android mixer` |  |
 | `Mix of “{name}”` | What the player calls the queue once it has grown past its album into songs the app picked itself. `{name}` is the song it was grown from |
+| `Native direct stream` |  |
 | `No devices found` |  |
 | `No lyrics available for this song.` | Empty state on the lyrics screen |
 | `No sound on this phone` | On the player, under the Jam's name, for whoever joined as "Remote only" |
 | `NOW PLAYING` | Small label above the cover, in the same place and style as `PLAYING FROM`, when there is nothing to name |
 | `Output` | Title of the sheet to choose where the sound comes out: this phone, a speaker, another device |
+| `Output device` |  |
+| `Output format` |  |
 | `Pausing…` | In a Jam, while the pause that was asked for arrives |
+| `Phone speaker` |  |
 | `Playback speed` | How fast the audio plays, such as 1.5x |
 | `Playback stopped` | The mini player when there is nothing playing any more |
 | `Preserve pitch` | Switch in the playback speed sheet, on by default: the pitch stays the same at any speed. Turned off, the pitch goes up and down with the speed, like a record |
 | `Previous` | Player control: the previous track (accessibility label) |
 | `React` | Button on the cover, in a Jam: opens a few emojis that float over everybody's cover |
+| `Remote` | An address reachable from outside the home network |
+| `Remote output` |  |
+| `Remote renderer` |  |
+| `Remote Renderer` |  |
 | `Remove from the group` | The − beside `Add to the group`, and the same in reverse: it takes that room out of the group so it stops playing along. Read out by the screen reader, never shown, and Sonos only |
 | `Repeat` | Start again at the end |
+| `Resampled` |  |
 | `Resuming…` | In a Jam, while the play that was asked for arrives |
+| `Rust Audio Core` |  |
+| `Rust Core` |  |
+| `Sample rate` | A property of the audio, in kHz |
 | `Search again` | Looks for speakers and devices again. Not a text search |
 | `Searching for devices…` | In the output sheet: looking for speakers and TVs to cast to |
 | `Server speakers (Jukebox)` | Playing out of the speakers attached to the server itself, rather than the phone. Subsonic calls this jukebox mode |
@@ -613,10 +649,18 @@ you are actually typing into, which is easier than reading it here.
 | `Skipping…` | In a Jam, while the leader's phone gets to the skip that was asked for |
 | `Sleep timer` | Stop playing after a while, for falling asleep to |
 | `Slower` | Button that lowers the playback speed by 0.01. Read by screen readers only |
+| `Source` | The music source (which server, or local). Not source code |
+| `Source audio information` |  |
 | `Stations` | Internet radio stations, as a section and a filter. Not the artist radios on Home, which are called Radio(s) |
+| `Stream mode` |  |
+| `System / Default pipeline` |  |
 | `The Jam goes on without you` | Under "You paused", when the Jam is already on another song |
 | `The Jam is {time} ahead` | Under "You paused"; {time} is like 0:42 |
 | `This phone` | The on-device profile, with no server account |
+| `Transcoded` |  |
+| `Transcoded ({rate} kbps)` |  |
+| `URB errors` |  |
+| `USB Exclusive FD (usbdevfs)` |  |
 | `View queue` | Read out by the screen reader for the button that opens the queue |
 | `Vote` | Button: vote for a song to play sooner in the Jam |
 | `You paused` | Over the cover, when the user paused but the Jam goes on |

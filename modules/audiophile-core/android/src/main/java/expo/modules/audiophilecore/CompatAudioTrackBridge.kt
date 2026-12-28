@@ -69,6 +69,14 @@ class CompatAudioTrackBridge {
     }
   }
 
+  fun audioSessionId(): Int {
+    return try {
+      track?.audioSessionId ?: -1
+    } catch (_: Throwable) {
+      -1
+    }
+  }
+
   fun pause() {
     try {
       track?.pause()

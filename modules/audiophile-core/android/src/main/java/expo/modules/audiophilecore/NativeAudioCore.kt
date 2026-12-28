@@ -140,6 +140,24 @@ object NativeAudioCore {
     }
   }
 
+  @JvmStatic
+  fun directSessionId(): Int {
+    return try {
+      directBridge?.audioSessionId() ?: -1
+    } catch (_: Throwable) {
+      -1
+    }
+  }
+
+  @JvmStatic
+  fun compatSessionId(): Int {
+    return try {
+      compatBridge.audioSessionId()
+    } catch (_: Throwable) {
+      -1
+    }
+  }
+
   // --- Kotlin -> Rust JNI exports ---
 
   @JvmStatic external fun nativeInit()

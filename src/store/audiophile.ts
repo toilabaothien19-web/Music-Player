@@ -49,23 +49,32 @@ export interface UsbDacInfo {
 
 export interface SignalPathInfo {
   sourceFormat: string;
+  sourceCodec: string;
   sourceSampleRate: number;
   sourceBitDepth: number;
+  sourceBitrateKbps: number;
   sourceChannels: number;
+  sourcePathOrServer: string;
   decoder: string;
   dspStatus: string;
   bitPerfect: boolean;
+  bitPerfectActive: boolean;
   activePeqBands: number;
+  activeDspList: string[];
   resampled: boolean;
   outputMode: string;
+  outputDeviceName: string;
   outputBackend: string;
   outputSampleRate: number;
   outputBitDepth: number;
   isDop: boolean;
   isRawDsd: boolean;
   feedbackHz: number;
+  feedbackRateHz: number;
+  hardwareVolumeDb: number;
   urbErrors: number;
   underruns: number;
+  audioSessionId: number;
   isPlaying: boolean;
   testTone: boolean;
 }
@@ -143,23 +152,32 @@ export const audiophileNative = loadAudiophileNative();
 
 const EMPTY_SIGNAL_PATH: SignalPathInfo = {
   sourceFormat: 'Idle',
+  sourceCodec: 'Idle',
   sourceSampleRate: 0,
   sourceBitDepth: 0,
+  sourceBitrateKbps: 0,
   sourceChannels: 0,
+  sourcePathOrServer: '',
   decoder: '—',
   dspStatus: 'Bit-Perfect Bypass (100% DSP Off)',
   bitPerfect: true,
+  bitPerfectActive: false,
   activePeqBands: 0,
+  activeDspList: [],
   resampled: false,
-  outputMode: 'Auto',
+  outputMode: 'AUTO',
+  outputDeviceName: '—',
   outputBackend: '—',
   outputSampleRate: 0,
   outputBitDepth: 0,
   isDop: false,
   isRawDsd: false,
   feedbackHz: 0,
+  feedbackRateHz: 0,
+  hardwareVolumeDb: -20,
   urbErrors: 0,
   underruns: 0,
+  audioSessionId: -1,
   isPlaying: false,
   testTone: false,
 };

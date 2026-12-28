@@ -66,13 +66,27 @@ pub struct NegotiatedFormat {
     pub backend_label: String,
 }
 
-#[derive(Debug, Clone, Default, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 pub struct SinkTelemetry {
     pub feedback_hz: f64,
     pub urb_errors: u64,
     pub underruns: u64,
     pub active_alt_setting: Option<u8>,
     pub active_endpoint: Option<u8>,
+    pub audio_session_id: i32,
+}
+
+impl Default for SinkTelemetry {
+    fn default() -> Self {
+        Self {
+            feedback_hz: 0.0,
+            urb_errors: 0,
+            underruns: 0,
+            active_alt_setting: None,
+            active_endpoint: None,
+            audio_session_id: -1,
+        }
+    }
 }
 
 pub trait AudioSink: Send {

@@ -392,9 +392,18 @@ impl AudioSink for OboeSink {
     }
 
     fn telemetry(&self) -> SinkTelemetry {
+        #[cfg(target_os = "android")]
+        let audio_session_id = if self.opensl_bridge_active {
+            crate::jni_bridge::compat_audio_track_session_id()
+        } else {
+            -1
+        };
+        #[cfg(not(target_os = "android"))]
+        let audio_session_id = -1;
         SinkTelemetry {
             feedback_hz: self.sample_rate as f64,
             underruns: self.underruns,
+            audio_session_id,
             ..Default::default()
         }
     }

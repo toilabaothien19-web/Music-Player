@@ -37,9 +37,11 @@ pub struct TrackFormat {
     pub sample_rate: u32,
     pub dsd_sample_rate: u32,
     pub bit_depth: u8,
+    pub bitrate_kbps: u32,
     pub channels: u16,
     pub duration_ms: u64,
     pub uri: String,
+    pub source_path_or_server: String,
 }
 
 impl TrackFormat {
@@ -206,17 +208,33 @@ fn extension_hint(uri: &str) -> Option<String> {
     }
 }
 
+fn sanitize_source_label(uri: &str) -> String {
+    let (path_or_url, is_http) = normalize_uri(uri);
+    if is_http {
+        if let Some((scheme, rest)) = path_or_url.split_once("://") {
+            let host = rest.split('/').next().unwrap_or(rest);
+            let host_clean = host.split('?').next().unwrap_or(host);
+            let host_no_creds = host_clean.rsplit('@').next().unwrap_or(host_clean);
+            return format!("{scheme}://{host_no_creds}");
+        }
+        return path_or_url.split('?').next().unwrap_or(path_or_url).to_string();
+    }
+    path_or_url.to_string()
+}
+
 impl OpenTrack {
     pub fn open(uri: &str, headers: &HashMap<String, String>) -> Result<Self, String> {
         let (path_or_url, is_http) = normalize_uri(uri);
+        let source_path_or_server = sanitize_source_label(uri);
+        let byte_len: Option<u64>;
         let source: Box<dyn MediaSource> = if is_http {
-            Box::new(HttpMediaSource::open(
-                path_or_url.to_string(),
-                headers.clone(),
-            )?)
+            let http = HttpMediaSource::open(path_or_url.to_string(), headers.clone())?;
+            byte_len = http.byte_len();
+            Box::new(http)
         } else {
             let file =
                 File::open(path_or_url).map_err(|e| format!("Failed to open file {path_or_url}: {e}"))?;
+            byte_len = file.metadata().ok().map(|m| m.len());
             Box::new(file)
         };
 
@@ -227,15 +245,19 @@ impl OpenTrack {
                 DsdContainer::Dsf => format!("DSF (DSD{})", dsd.info.dsd_sample_rate / 44_100),
                 DsdContainer::Dff => format!("DFF (DSD{})", dsd.info.dsd_sample_rate / 44_100),
             };
+            let bitrate_kbps =
+                ((dsd.info.dsd_sample_rate as u64 * dsd.info.channels as u64) / 1000) as u32;
             let info = TrackFormat {
                 codec_name,
                 kind: SourceKind::Dsd,
                 sample_rate: dsd.info.dop_pcm_rate,
                 dsd_sample_rate: dsd.info.dsd_sample_rate,
                 bit_depth: 1,
+                bitrate_kbps,
                 channels: dsd.info.channels,
                 duration_ms: dsd.info.duration_ms,
                 uri: uri.to_string(),
+                source_path_or_server,
             };
             return Ok(Self {
                 info,
@@ -281,6 +303,10 @@ impl OpenTrack {
             (Some(frames), None) => (frames as u128 * 1000 / sample_rate as u128) as u64,
             _ => 0,
         };
+        let bitrate_kbps = match (byte_len, duration_ms) {
+            (Some(len), dur) if dur > 0 => ((len as u128 * 8) / dur as u128) as u32,
+            _ => 0,
+        };
 
         let codec_name = symphonia::default::get_codecs()
             .get_codec(params.codec)
@@ -297,9 +323,11 @@ impl OpenTrack {
             sample_rate,
             dsd_sample_rate: 0,
             bit_depth,
+            bitrate_kbps,
             channels: channels as u16,
             duration_ms,
             uri: uri.to_string(),
+            source_path_or_server,
         };
 
         Ok(Self {

@@ -53,7 +53,9 @@ import { StyledCover } from '@/components/StyledCover';
 import { CoverLyrics, LyricsCard } from '@/components/LyricsCard';
 import { MarqueeText } from '@/components/MarqueeText';
 import { JamCatchUp, JamControl, JamCoverPeople, JamFloats, useJamWaiting } from '@/components/jam/JamPlayer';
+import { AudioSignalBar } from '@/components/AudioSignalBar';
 import { OutputSheet } from '@/components/OutputSheet';
+import { SignalPathSheet } from '@/components/SignalPathSheet';
 import { SpeedSheet } from '@/components/SpeedSheet';
 import { StarRating } from '@/components/StarRating';
 import { StatusBar } from 'expo-status-bar';
@@ -418,6 +420,7 @@ export default function PlayerScreen() {
   const localDevice = routeShown ? audioRoute?.name || t(routeShown.fallback) : null;
   const deviceLabel = remoteDevice ?? localDevice;
   const [outputOpen, setOutputOpen] = useState(false);
+  const [signalPathOpen, setSignalPathOpen] = useState(false);
   // The speed sheet holds its own visibility (see `SheetModal`): opening it
   // repaints the modal and not this screen, which is the whole reason the
   // player's other menus are built this way.
@@ -1801,6 +1804,7 @@ export default function PlayerScreen() {
               which is large: cover, gradient, quality badge, controls, queue
               sheet (#50). The seek buttons read the position when they are
               pressed instead of subscribing to it. */}
+          <AudioSignalBar song={song} onPress={() => setSignalPathOpen(true)} />
           <SeekBar duration={duration} style={styles.progress} tint={playFill} />
 
           {/* Lifted while the card is up, which sits over the seek bar. */}
@@ -1991,7 +1995,19 @@ export default function PlayerScreen() {
         {wantsArtistCard ? <ArtistPlayerCard /> : null}
         </Animated.ScrollView>
         </View>
-        <OutputSheet visible={outputOpen} onClose={() => setOutputOpen(false)} />
+        <OutputSheet
+          visible={outputOpen}
+          onClose={() => setOutputOpen(false)}
+          onOpenSignalPath={() => {
+            setOutputOpen(false);
+            setSignalPathOpen(true);
+          }}
+        />
+        <SignalPathSheet
+          visible={signalPathOpen}
+          song={song}
+          onClose={() => setSignalPathOpen(false)}
+        />
         <SpeedSheet openRef={openSpeedSheet} />
       </Animated.View>
     </GestureDetector>

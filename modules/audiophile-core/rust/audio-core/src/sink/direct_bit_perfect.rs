@@ -109,8 +109,13 @@ impl AudioSink for DirectBitPerfectSink {
     }
 
     fn telemetry(&self) -> SinkTelemetry {
+        #[cfg(target_os = "android")]
+        let audio_session_id = crate::jni_bridge::direct_audio_track_session_id();
+        #[cfg(not(target_os = "android"))]
+        let audio_session_id = -1;
         SinkTelemetry {
             feedback_hz: self.sample_rate as f64,
+            audio_session_id,
             ..Default::default()
         }
     }

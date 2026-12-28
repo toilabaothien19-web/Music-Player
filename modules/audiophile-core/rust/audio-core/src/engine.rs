@@ -29,23 +29,32 @@ use crate::usb_uac::parse_usb_descriptors;
 #[serde(rename_all = "camelCase")]
 pub struct SignalPathSnapshot {
     pub source_format: String,
+    pub source_codec: String,
     pub source_sample_rate: u32,
     pub source_bit_depth: u8,
+    pub source_bitrate_kbps: u32,
     pub source_channels: u16,
+    pub source_path_or_server: String,
     pub decoder: String,
     pub dsp_status: String,
     pub bit_perfect: bool,
+    pub bit_perfect_active: bool,
     pub active_peq_bands: usize,
+    pub active_dsp_list: Vec<String>,
     pub resampled: bool,
     pub output_mode: String,
+    pub output_device_name: String,
     pub output_backend: String,
     pub output_sample_rate: u32,
     pub output_bit_depth: u8,
     pub is_dop: bool,
     pub is_raw_dsd: bool,
     pub feedback_hz: f64,
+    pub feedback_rate_hz: f64,
+    pub hardware_volume_db: f32,
     pub urb_errors: u64,
     pub underruns: u64,
+    pub audio_session_id: i32,
     pub is_playing: bool,
     pub test_tone: bool,
 }
@@ -652,23 +661,114 @@ impl AudioEngine {
         } else {
             g.dsp_config.peq_filters.iter().filter(|f| f.enabled).count()
         };
-        let dsp_status = if bp {
-            "Bit-Perfect Bypass (100% DSP Off)".to_string()
-        } else if active_peq > 0 {
-            format!("64-bit DSP ({active_peq} PEQ bands)")
-        } else {
-            "64-bit DSP (Balance / Gain)".to_string()
-        };
         let source_rate = track.map(|t| t.sample_rate).unwrap_or(0);
         let out_rate = neg.map(|n| n.sample_rate).unwrap_or(0);
+        let resampled = source_rate > 0 && out_rate > 0 && source_rate != out_rate;
+        let is_dop = neg.map(|n| n.is_dop).unwrap_or(false);
+        let is_raw_dsd = neg.map(|n| n.is_raw_dsd).unwrap_or(false);
+
+        let mut active_dsp_list = Vec::new();
+        if !bp {
+            if active_peq > 0 {
+                active_dsp_list.push(format!("Parametric EQ ({active_peq} bands)"));
+            }
+            let rg_total = g.dsp_config.replay_gain_db + g.dsp_config.replay_gain_preamp_db;
+            if rg_total.abs() > 0.05 {
+                active_dsp_list.push(format!("ReplayGain ({rg_total:+.1} dB)"));
+            }
+            if g.dsp_config.channel_balance.abs() > 0.01 {
+                let side = if g.dsp_config.channel_balance < 0.0 { "L" } else { "R" };
+                let pct = (g.dsp_config.channel_balance.abs() * 100.0).round() as i32;
+                active_dsp_list.push(format!("Channel Balance ({side} {pct}%)"));
+            }
+            if resampled {
+                active_dsp_list.push(format!(
+                    "Resampler ({:.1} → {:.1} kHz)",
+                    source_rate as f64 / 1000.0,
+                    out_rate as f64 / 1000.0
+                ));
+            }
+        }
+        if is_dop {
+            active_dsp_list.push("DoP Packer (0x05/0xFA)".to_string());
+        }
+
+        let bit_perfect_active = bp
+            && !resampled
+            && neg.map(|n| n.is_bit_perfect).unwrap_or(false)
+            && active_peq == 0;
+
+        let dsp_status = if bit_perfect_active {
+            "Bit-Perfect Bypass (100% DSP Off)".to_string()
+        } else if !active_dsp_list.is_empty() {
+            format!("64-bit DSP ({})", active_dsp_list.join(", "))
+        } else if bp {
+            "Bit-Perfect Bypass (Requested)".to_string()
+        } else {
+            "64-bit DSP (Active)".to_string()
+        };
+
+        let output_mode = if let Some(usb) = &g.usb_conn {
+            if matches!(g.output_mode, OutputMode::Auto | OutputMode::UsbExclusive) {
+                if usb.uac_version.contains("UAC2") {
+                    "USB EXCLUSIVE (UAC2)".to_string()
+                } else if usb.uac_version.contains("UAC1") {
+                    "USB EXCLUSIVE (UAC1)".to_string()
+                } else {
+                    "USB EXCLUSIVE".to_string()
+                }
+            } else {
+                g.output_mode.label().to_uppercase()
+            }
+        } else {
+            match g.output_mode {
+                OutputMode::AndroidDirect => "DIRECT BIT-PERFECT".to_string(),
+                OutputMode::Aaudio => "AAUDIO".to_string(),
+                OutputMode::OpenslEs => "OPENSL ES".to_string(),
+                OutputMode::AudioTrack => "AUDIOTRACK".to_string(),
+                OutputMode::UsbExclusive => "USB EXCLUSIVE".to_string(),
+                OutputMode::Auto => {
+                    if let Some(n) = neg {
+                        if n.backend_label.contains("OpenSL") {
+                            "OPENSL ES".to_string()
+                        } else if n.backend_label.contains("AAudio") {
+                            "AAUDIO".to_string()
+                        } else {
+                            n.backend_label.to_uppercase()
+                        }
+                    } else {
+                        "AUTO".to_string()
+                    }
+                }
+            }
+        };
+
+        let output_device_name = if let Some(usb) = &g.usb_conn {
+            if matches!(g.output_mode, OutputMode::Auto | OutputMode::UsbExclusive) {
+                usb.device_name.clone()
+            } else {
+                neg.map(|n| n.backend_label.clone())
+                    .unwrap_or_else(|| "—".to_string())
+            }
+        } else {
+            neg.map(|n| n.backend_label.clone())
+                .unwrap_or_else(|| "—".to_string())
+        };
+
+        let codec = track
+            .map(|t| t.codec_name.clone())
+            .unwrap_or_else(|| "Idle".to_string());
 
         let snap = SignalPathSnapshot {
-            source_format: track
-                .map(|t| t.codec_name.clone())
-                .unwrap_or_else(|| "Idle".to_string()),
+            source_format: codec.clone(),
+            source_codec: codec,
             source_sample_rate: source_rate,
             source_bit_depth: track.map(|t| t.bit_depth).unwrap_or(0),
+            source_bitrate_kbps: track.map(|t| t.bitrate_kbps).unwrap_or(0),
             source_channels: track.map(|t| t.channels).unwrap_or(0),
+            source_path_or_server: track
+                .map(|t| t.source_path_or_server.clone())
+                .unwrap_or_default(),
             decoder: match track.map(|t| &t.kind) {
                 Some(SourceKind::Dsd) => "Native DSD Reader".to_string(),
                 Some(SourceKind::Pcm) => "Symphonia Lossless".to_string(),
@@ -676,19 +776,25 @@ impl AudioEngine {
             },
             dsp_status,
             bit_perfect: bp,
+            bit_perfect_active,
             active_peq_bands: active_peq,
-            resampled: source_rate > 0 && out_rate > 0 && source_rate != out_rate,
-            output_mode: g.output_mode.label().to_string(),
+            active_dsp_list,
+            resampled,
+            output_mode,
+            output_device_name,
             output_backend: neg
                 .map(|n| n.backend_label.clone())
                 .unwrap_or_else(|| "—".to_string()),
             output_sample_rate: out_rate,
             output_bit_depth: neg.map(|n| n.bit_depth).unwrap_or(0),
-            is_dop: neg.map(|n| n.is_dop).unwrap_or(false),
-            is_raw_dsd: neg.map(|n| n.is_raw_dsd).unwrap_or(false),
+            is_dop,
+            is_raw_dsd,
             feedback_hz: g.telemetry.feedback_hz,
+            feedback_rate_hz: g.telemetry.feedback_hz,
+            hardware_volume_db: g.hardware_volume_db,
             urb_errors: g.telemetry.urb_errors,
             underruns: g.telemetry.underruns,
+            audio_session_id: g.telemetry.audio_session_id,
             is_playing: g.is_playing.load(Ordering::Relaxed),
             test_tone: g.test_tone_enabled.load(Ordering::Relaxed),
         };

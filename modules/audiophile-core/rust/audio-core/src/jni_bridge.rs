@@ -199,6 +199,24 @@ mod android {
         });
     }
 
+    pub fn direct_audio_track_session_id() -> i32 {
+        with_bridge(-1, |env, cls| {
+            let local = env.new_local_ref(cls.as_obj())?;
+            let cls_obj = JClass::from(local);
+            let res = env.call_static_method(cls_obj, "directSessionId", "()I", &[])?;
+            Ok(res.i().unwrap_or(-1))
+        })
+    }
+
+    pub fn compat_audio_track_session_id() -> i32 {
+        with_bridge(-1, |env, cls| {
+            let local = env.new_local_ref(cls.as_obj())?;
+            let cls_obj = JClass::from(local);
+            let res = env.call_static_method(cls_obj, "compatSessionId", "()I", &[])?;
+            Ok(res.i().unwrap_or(-1))
+        })
+    }
+
     #[no_mangle]
     pub extern "system" fn Java_expo_modules_audiophilecore_NativeAudioCore_nativeInit(
         mut env: JNIEnv,

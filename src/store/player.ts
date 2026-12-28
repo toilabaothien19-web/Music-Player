@@ -297,6 +297,15 @@ function syncAudiophileReplayGain(song: Song | null | undefined) {
   }
 }
 
+export function activeDefaultAudioSessionId(): number | null {
+  try {
+    const sid = activePlayer()?.audioSessionId;
+    return typeof sid === 'number' && sid > 0 ? sid : null;
+  } catch {
+    return null;
+  }
+}
+
 registerAudiophilePlayerHandlers({
   onState: (e) => {
     if (!audiophileActive) return;
@@ -338,6 +347,7 @@ registerAudiophilePlayerHandlers({
       positionSec: 0,
       durationSec: song.duration ?? 0,
       isPlaying: true,
+      playbackEngine: 'audiophile',
     });
     resetListen();
     syncAudiophileReplayGain(song);
@@ -349,7 +359,7 @@ registerAudiophilePlayerHandlers({
     if (!audiophileActive) return;
     audiophileActive = false;
     audiophileQueuedNext = null;
-    usePlayerStore.setState({ isPlaying: false });
+    usePlayerStore.setState({ isPlaying: false, playbackEngine: 'default' });
     useToast.getState().show(tg('USB DAC disconnected. Playback paused.'));
   },
 });
@@ -1160,9 +1170,10 @@ async function remoteLoadIndex(index: number, autoplay: boolean, startSec = 0) {
     const device = isJukeboxActive() ? 'jukebox' : devices.find((d) => d.id === deviceId)?.name ?? '?';
     note(`cast refused: ${song.suffix ?? '?'} on ${device}`);
     useToast.getState().show(tg("This song can't be cast"));
-    usePlayerStore.setState({ index, isPlaying: false, isBuffering: false });
+    usePlayerStore.setState({ index, isPlaying: false, isBuffering: false, playbackEngine: 'remote' });
     return;
   }
+  usePlayerStore.setState({ playbackEngine: 'remote' });
   usePlayerStore.setState({
     index,
     positionSec: startSec,
@@ -1364,6 +1375,7 @@ async function loadIndex(index: number, autoplay: boolean): Promise<boolean> {
         durationSec: song.duration ?? 0,
         isPlaying: autoplay,
         isBuffering: autoplay,
+        playbackEngine: 'audiophile',
       });
       const res = await audiophileNative.play(raw.uri, raw.headers);
       if (token !== loadToken) return true;
@@ -1416,6 +1428,7 @@ async function loadIndex(index: number, autoplay: boolean): Promise<boolean> {
     durationSec: song.duration ?? 0,
     isPlaying: autoplay,
     isBuffering: autoplay,
+    playbackEngine: 'default',
   });
   markEpisode(song, startSec);
   try {
@@ -4405,6 +4418,8 @@ export interface PlayerState {
    */
   queuedCount: number;
   isPlaying: boolean;
+  /** Which audio engine currently owns playback. */
+  playbackEngine: 'audiophile' | 'default' | 'remote';
   /** Audio is loading/buffering and not yet playing. */
   isBuffering: boolean;
   positionSec: number;
@@ -4894,6 +4909,7 @@ export const usePlayerStore = create<PlayerState>((set, get) => ({
   index: 0,
   queuedCount: 0,
   isPlaying: false,
+  playbackEngine: 'default',
   isBuffering: false,
   positionSec: 0,
   durationSec: 0,
