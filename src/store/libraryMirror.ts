@@ -501,13 +501,20 @@ export const useLibraryMirror = create<MirrorState>((set, get) => ({
           const k = `${target.key}:${s.id}`;
           if (seen.has(k)) continue;
           seen.add(k);
-          out.push(multi ? { ...s, _serverKey: target.key } : s);
+          out.push(
+            multi
+              ? { ...s, _serverKey: target.key, _sourceType: target.auth.serverType || 'subsonic' }
+              : s,
+          );
         }
       } catch {
         // Keep reading remaining servers even if one mirror fails.
       }
     }
-    if (sourceFilter === 'all' || !sourceFilter || sourceFilter === 'local') {
+    if (
+      useAuthStore.getState().includeLocalSource !== false &&
+      (sourceFilter === 'all' || !sourceFilter || sourceFilter === 'local')
+    ) {
       try {
         const localMod = await import('@/lib/localQueries');
         const localSongs = await localMod.getSongList('server', 500, 0);
@@ -515,7 +522,7 @@ export const useLibraryMirror = create<MirrorState>((set, get) => ({
           const k = `local:${s.id}`;
           if (seen.has(k)) continue;
           seen.add(k);
-          out.push(s);
+          out.push(multi ? { ...s, _sourceType: 'local' } : s);
         }
       } catch {
         // Local catalog may be empty or uninitialized.
@@ -536,7 +543,11 @@ export const useLibraryMirror = create<MirrorState>((set, get) => ({
           const k = `${target.key}:${a.id}`;
           if (seen.has(k)) continue;
           seen.add(k);
-          out.push(multi ? { ...a, _serverKey: target.key } : a);
+          out.push(
+            multi
+              ? { ...a, _serverKey: target.key, _sourceType: target.auth.serverType || 'subsonic' }
+              : a,
+          );
         }
       } catch {
         // ignore single mirror read error
@@ -553,7 +564,11 @@ export const useLibraryMirror = create<MirrorState>((set, get) => ({
       try {
         const list = await Db.allArtists(target.dir, target.profile);
         for (const a of list) {
-          out.push(multi ? { ...a, _serverKey: target.key } : a);
+          out.push(
+            multi
+              ? { ...a, _serverKey: target.key, _sourceType: target.auth.serverType || 'subsonic' }
+              : a,
+          );
         }
       } catch {
         // ignore single mirror read error
@@ -574,7 +589,11 @@ export const useLibraryMirror = create<MirrorState>((set, get) => ({
           const k = `${target.key}:${p.id}`;
           if (seen.has(k)) continue;
           seen.add(k);
-          out.push(multi ? { ...p, _serverKey: target.key } : p);
+          out.push(
+            multi
+              ? { ...p, _serverKey: target.key, _sourceType: target.auth.serverType || 'subsonic' }
+              : p,
+          );
         }
       } catch {
         // ignore single mirror read error

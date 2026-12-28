@@ -1474,5 +1474,13 @@
   "Value": "Giá trị",
   "Song limit": "Giới hạn số bài",
   "All sources": "Tất cả nguồn",
-  "On this device": "Nhạc trên thiết bị"
+  "On this device": "Nhạc trên thiết bị",
+  "Music sources": "Nguồn nhạc",
+  "Jellyfin, Navidrome, Subsonic, and this device": "Jellyfin, Navidrome, Subsonic và nhạc trên máy",
+  "Add music source": "Thêm nguồn nhạc",
+  "Sync all": "Đồng bộ lại tất cả",
+  "Not synced yet": "Chưa đồng bộ",
+  "Synced": "Đã đồng bộ",
+  "Make primary": "Đặt làm chính",
+  "Servers and this device, in one library. At least one stays on.": "Máy chủ và nhạc trên máy, một thư viện. Luôn còn ít nhất một nguồn bật."
 }

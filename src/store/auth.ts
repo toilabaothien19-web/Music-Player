@@ -36,6 +36,8 @@ const OFFLINE_KEY = 'resonus.offline';
 const OFFLINE_AUTO_KEY = 'resonus.offlineAuto';
 const OFFLINE_SOURCE_KEY = 'resonus.offlineSource';
 const ACTIVE_SERVERS_KEY = 'resonus.activeServers';
+/** '0' hides on-device tracks from the unified library. Missing means on. */
+const INCLUDE_LOCAL_KEY = 'resonus.includeLocal';
 
 /** Where offline mode gets its music from. Several folders, since one profile
  *  can have its music spread over more than one (#158). */
@@ -178,6 +180,11 @@ interface AuthState {
    * uses `auth` alone. Keys are `serverProfileKey`.
    */
   activeServerKeys: string[];
+  /**
+   * On-device music mixed into the unified library beside the servers.
+   * Missing on disk means on, so older sessions keep the device tracks.
+   */
+  includeLocalSource: boolean;
   /** true while the saved session is being rehydrated on startup. */
   hydrating: boolean;
   login: (
@@ -200,7 +207,11 @@ interface AuthState {
    * The primary account stays active; at least one server is always left on.
    */
   toggleActiveServer: (profile: ServerProfile) => Promise<void>;
-  /** Active server credentials, primary first. One entry unless the user turned more on. */
+  /** Shows or hides on-device music in the unified library. A local-only session cannot turn it off. */
+  setIncludeLocalSource: (on: boolean) => Promise<void>;
+  /** Active server credentials, primary first. One entry unless the user turned more on.
+   *  Every saved server kind is eligible together: Jellyfin, Navidrome,
+   *  OpenSubsonic, Subsonic and Ampache. */
   getActiveServerAuths: () => SubsonicAuth[];
   /** Credentials for a tagged item, or the primary session when the key is missing. */
   resolveAuthFor: (serverKey?: string) => SubsonicAuth | null;
@@ -274,14 +285,15 @@ export const useAuthStore = create<AuthState>((set, get) => ({
   autoOffline: false,
   offlineSource: null,
   activeServerKeys: [],
+  includeLocalSource: true,
   hydrating: true,
 
   hydrate: async () => {
     try {
       // Timed because it is the first thing the app waits for and nothing is
-      // drawn until it answers: six reads out of SecureStore, which is the
+      // drawn until it answers: seven reads out of SecureStore, which is the
       // Android KeyStore decrypting one value at a time.
-      const [rawAuth, rawProfiles, rawOffline, rawAuto, rawSource, rawActive] = await timed(
+      const [rawAuth, rawProfiles, rawOffline, rawAuto, rawSource, rawActive, rawLocal] = await timed(
         'boot session',
         () =>
           Promise.all([
@@ -291,6 +303,7 @@ export const useAuthStore = create<AuthState>((set, get) => ({
             getItem(OFFLINE_AUTO_KEY),
             getItem(OFFLINE_SOURCE_KEY),
             getItem(ACTIVE_SERVERS_KEY),
+            getItem(INCLUDE_LOCAL_KEY),
           ]),
       );
       const profiles: Profile[] = rawProfiles
@@ -327,6 +340,7 @@ export const useAuthStore = create<AuthState>((set, get) => ({
         autoOffline: rawAuto === '1',
         offlineSource: rawSource ? migrateSource(JSON.parse(rawSource)) : null,
         activeServerKeys,
+        includeLocalSource: rawLocal !== '0',
       });
     } catch {
       // If something fails, login will be required again.
@@ -475,6 +489,15 @@ export const useAuthStore = create<AuthState>((set, get) => ({
     const next = [...current];
     await setItem(ACTIVE_SERVERS_KEY, JSON.stringify(next));
     set({ activeServerKeys: next });
+    void queryClient.invalidateQueries();
+  },
+
+  setIncludeLocalSource: async (on) => {
+    // The local profile is the whole session: turning it off would leave nothing.
+    if (!on && !get().auth) return;
+    if (get().includeLocalSource === on) return;
+    await setItem(INCLUDE_LOCAL_KEY, on ? '1' : '0');
+    set({ includeLocalSource: on });
     void queryClient.invalidateQueries();
   },
 

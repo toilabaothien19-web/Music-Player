@@ -5,7 +5,7 @@
      `src/i18n/context.jsonc`, and where a string shows up is read off the
      code, so both are fixed at the source and this page follows. -->
 
-Every string the app can show, under the screen it shows up on. 1476 of them.
+Every string the app can show, under the screen it shows up on. 1484 of them.
 The second column is only filled in where the English is ambiguous on its own.
 If one tripped you up and the column is empty, that is worth telling us, and
 the answer goes into `src/i18n/context.jsonc` where the next translator of the
@@ -162,7 +162,7 @@ you are actually typing into, which is easier than reading it here.
 | `Move “{name}” to` |  |
 | `Move to a folder` |  |
 | `Moved to “{name}”` | What moved is a playlist, and the name is the folder's |
-| `Music on your device` | Signing in to nothing at all and playing the phone's own files |
+| `Music sources` |  |
 | `Native direct stream` |  |
 | `New features` | Heading in the update prompt over the new things a release brings. The lines under it stay in English |
 | `New folder` | A folder to group playlists in Your library. Not a folder of files |
@@ -593,7 +593,6 @@ you are actually typing into, which is easier than reading it here.
 | `Listen to music stored on your device, without a server. Choose where from:` | The line under `Music on your device`, before the two ways of finding it |
 | `Local profile` | The on-device profile, with no server account. Its library screen is `Local music` |
 | `Media server` | The type subtitle under Jellyfin |
-| `Music on your device` | Signing in to nothing at all and playing the phone's own files |
 | `No server? Play the music on your phone` |  |
 | `Only the music in the folder you choose.` | The line under `Choose a folder (recommended)` |
 | `Plain-text password authentication` |  |
@@ -937,12 +936,13 @@ you are actually typing into, which is easier than reading it here.
 | `Home chips` | The row of tappable category chips |
 | `Home, navigation bar, Explore, Your library` |  |
 | `Its downloads and its offline copy of the library will be deleted from this device.` | The line under that title |
+| `Jellyfin, Navidrome, Subsonic, and this device` | The line under “Add music source”, explaining it |
 | `Lists` | Chip: how lists of songs look. Not playlists |
 | `Local profile` | The on-device profile, with no server account. Its library screen is `Local music` |
 | `Look` | Settings home: heading over the group of categories about how the app looks (Appearance, Home & tabs). A noun: the look of the app. |
 | `Mini player` | The small bar with the current song, over the navigation bar |
 | `Music folders, scan` |  |
-| `Music on your device` | Signing in to nothing at all and playing the phone's own files |
+| `Music sources` |  |
 | `Navigation bar` | Settings screen: which tabs are on the bar at the bottom, and in what order |
 | `Opening screen, vibration, screen, battery` |  |
 | `Primary` |  |
@@ -953,7 +953,7 @@ you are actually typing into, which is easier than reading it here.
 | `Search settings` |  |
 | `Sections` | Tab of Settings › Home & tabs: the rows of Home (Discover, Radios, Playlists…), their order, and the artist radios |
 | `Settings` | The app's settings, and the button that opens them |
-| `SMB, WebDAV, FTP, CUE sheets, SACD ISO` |  |
+| `SMB, WebDAV, FTP, CUE sheets, SACD ISO` | The line under “LAN & CUE / SACD”, explaining it |
 | `songs` | Profile card stat under a number (8,214 songs). Lower case, plural. |
 | `Streaming, equalizer, autoplay` |  |
 | `Switch profile` | Profile card button that opens the list of saved profiles. |
@@ -1702,6 +1702,27 @@ you are actually typing into, which is easier than reading it here.
 | `What comes after “Listening to” on top of your profile card.` | The line under “Card title”, explaining it |
 | `When a song counts as played` | How much of a song has to be heard before it is scrobbled |
 
+## Settings › Sources
+
+| String | What it is |
+| --- | --- |
+| `Add music source` |  |
+| `Also active` |  |
+| `Couldn't sign in; check the account` | Error when the server answered and refused the credentials |
+| `Jellyfin, Navidrome, Subsonic, and this device` | The line under “Add music source”, explaining it |
+| `LAN & CUE / SACD` |  |
+| `Local` | An address on the same network (LAN). Nothing to do with the local profile |
+| `Make primary` |  |
+| `Music sources` |  |
+| `Not synced yet` |  |
+| `Primary` |  |
+| `Servers and this device, in one library. At least one stays on.` |  |
+| `SMB, WebDAV, FTP, CUE sheets, SACD ISO` | The line under “LAN & CUE / SACD”, explaining it |
+| `Sync all` |  |
+| `Synced` |  |
+| `Syncing library…` |  |
+| `Syncing…` |  |
+
 ## Settings › Usb exclusive
 
 | String | What it is |
@@ -2013,6 +2034,7 @@ you are actually typing into, which is easier than reading it here.
 | `Lyrics` | The words of the song. Also a line of the storage bar, where it is their size on the phone |
 | `More` | A "see more" action, and the third button of the selection bar, the one that opens the rest of what it can do |
 | `More options` | Read out by the screen reader for the three-dot button, which is ⋮ on a song row and in the player and ⋯ in a screen's header |
+| `Music on your device` | Signing in to nothing at all and playing the phone's own files |
 | `New` | One-word marker beside an episode's date, with a dot in the app's own accent in front of it: this episode came over with the show's last sync, so it arrived since the feed was last read — it is not a claim that it was published recently, a feed's own date can be rewritten and says nothing about that. Keep it one short word: it sits on the row's quiet meta line, after a length and a date, and a long one gets cut off with an ellipsis. Languages that keep the English word are fine, since podcast apps borrow it. |
 | `New playlist` | Row at the top of the playlist picker, and the button on an empty library: make one |
 | `Next` | Player control: the next track (accessibility label) |

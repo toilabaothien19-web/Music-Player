@@ -41,7 +41,8 @@ export function SourceFilterBar({ stylePaddingHorizontal }: { stylePaddingHorizo
 
   const activeServers = useAuthStore(useShallow((s) => s.getActiveServerAuths()));
   const serverKeysKey = activeServers.map((a) => serverProfileKey(a)).join('|');
-  const showLocal = offline || hasDownloads;
+  const includeLocal = useAuthStore((s) => s.includeLocalSource);
+  const showLocal = (offline || hasDownloads) && includeLocal !== false;
   const totalSources = activeServers.length + (showLocal ? 1 : 0);
 
   // Reset filter automatically if the chosen server is turned off or removed.

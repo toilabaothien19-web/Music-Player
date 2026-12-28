@@ -58,7 +58,7 @@ export function tagWithServer<T extends { id?: string }>(
   items: T[],
   serverKey: string,
   kind: string,
-): (T & { _serverKey: string })[] {
+): (T & { _serverKey: string; _sourceType?: string })[] {
   return items.map((item) => {
     if (item?.id) {
       seenServer.set(`${kind}:${item.id}`, serverKey);
@@ -69,7 +69,11 @@ export function tagWithServer<T extends { id?: string }>(
       seenServer.set(`cover:${coverArt}`, serverKey);
       seenServer.set(`any:${coverArt}`, serverKey);
     }
-    return { ...item, _serverKey: serverKey };
+    return {
+      ...item,
+      _serverKey: serverKey,
+      _sourceType: useAuthStore.getState().resolveAuthFor(serverKey)?.serverType || 'subsonic',
+    };
   });
 }
 

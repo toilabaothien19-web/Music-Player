@@ -1474,5 +1474,13 @@
   "Value": "Value",
   "Song limit": "Song limit",
   "All sources": "All sources",
-  "On this device": "On this device"
+  "On this device": "On this device",
+  "Music sources": "Music sources",
+  "Jellyfin, Navidrome, Subsonic, and this device": "Jellyfin, Navidrome, Subsonic, and this device",
+  "Add music source": "Add music source",
+  "Sync all": "Sync all",
+  "Not synced yet": "Not synced yet",
+  "Synced": "Synced",
+  "Make primary": "Make primary",
+  "Servers and this device, in one library. At least one stays on.": "Servers and this device, in one library. At least one stays on."
 }
