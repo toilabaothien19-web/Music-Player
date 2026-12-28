@@ -1430,5 +1430,13 @@
   "Open battery settings": "Open battery settings",
   "USB diagnostics & test tone": "USB diagnostics & test tone",
   "Stop 440 Hz": "Stop 440 Hz",
-  "440 Hz Tone": "440 Hz Tone"
+  "440 Hz Tone": "440 Hz Tone",
+  "View profile": "View profile",
+  "Add account or server": "Add account or server",
+  "Audio Engine & USB Exclusive": "Audio Engine & USB Exclusive",
+  "Listening stats": "Listening stats",
+  "Main artist": "Main artist",
+  "Credits": "Credits",
+  "Up next": "Up next",
+  "Open queue": "Open queue"
 }

@@ -17,6 +17,7 @@ import { Freeze } from 'react-freeze';
 import { AppStartupTab } from '@/components/AppStartupTab';
 import { ArtistPickerSheet } from '@/components/ArtistPickerSheet';
 import { RadioMenuSheet } from '@/components/RadioMenuSheet';
+import { AppDrawer } from '@/components/AppDrawer';
 import { Backdrop } from '@/components/Backdrop';
 import { BarBlurTarget } from '@/components/BarBlur';
 import { BatteryWarning } from '@/components/BatteryWarning';
@@ -580,6 +581,7 @@ export default function RootLayout() {
             {auth || offline ? <GlobalPlaylistPicker /> : null}
             {auth || offline ? <GlobalShareSheet /> : null}
             {auth || offline ? <GlobalSignalPathSheet /> : null}
+            {auth || offline ? <AppDrawer /> : null}
             {auth ? <JamSheet /> : null}
             </Freeze>
             {/* Outside the freeze: it is what keeps the car up to date, and

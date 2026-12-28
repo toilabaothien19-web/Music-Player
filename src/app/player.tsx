@@ -40,6 +40,8 @@ import { CACHED_COVER, COVER, canGoIntoPlaylist, songCoverUrl, star, unstar, typ
 import { episodeHeart, heartedSong, togglePodcastHeart } from '@/api/podcasts';
 import { ArtistPlayerCard } from '@/components/ArtistPlayerCard';
 import { AudioQualityBadge } from '@/components/AudioQualityBadge';
+import { CreditsPlayerCard, hasSongCredits } from '@/components/CreditsPlayerCard';
+import { UpNextPlayerCard } from '@/components/UpNextPlayerCard';
 import { SeekBar } from '@/components/SeekBar';
 import { Cover, coverRadius, useRedrawOnReturn, useSettledSource } from '@/components/Cover';
 import {
@@ -50,7 +52,7 @@ import {
 import { ExplicitBadge } from '@/components/ExplicitBadge';
 import { FavoriteButton } from '@/components/FavoriteButton';
 import { StyledCover } from '@/components/StyledCover';
-import { CoverLyrics, LyricsCard } from '@/components/LyricsCard';
+import { CoverLyrics, LyricsCard, SingleSyncedLyricLine } from '@/components/LyricsCard';
 import { MarqueeText } from '@/components/MarqueeText';
 import { JamCatchUp, JamControl, JamCoverPeople, JamFloats, useJamWaiting } from '@/components/jam/JamPlayer';
 import { AudioSignalBar } from '@/components/AudioSignalBar';
@@ -86,6 +88,7 @@ import { usePodcastFavoriteIds } from '@/lib/podcastFavorites';
 import { getItem, setItem } from '@/lib/storage';
 import { requestSearchFocus } from '@/lib/tabOrigin';
 import { useArtistPicker } from '@/store/artistPicker';
+import { useAudiophile } from '@/store/audiophile';
 import { useAuthStore } from '@/store/auth';
 import { jamAvailable, jamName, leaderOf, useJam, usePlaying } from '@/store/jam';
 import { openJamSheet } from '@/store/jamSheet';
@@ -418,7 +421,24 @@ export default function PlayerScreen() {
   const routeShown =
     remoteDevice || !showLocalOutput || !audioRoute ? null : routeLook(audioRoute.kind);
   const localDevice = routeShown ? audioRoute?.name || t(routeShown.fallback) : null;
-  const deviceLabel = remoteDevice ?? localDevice;
+  const connectedDac = useAudiophile((s) => s.connectedDac);
+  const outputDeviceName = useAudiophile((s) => s.signalPath.outputDeviceName);
+  const activeOutputName =
+    remoteDevice ??
+    (connectedDac?.productName ||
+      (outputDeviceName && outputDeviceName !== '—' ? outputDeviceName : '') ||
+      localDevice ||
+      t('Phone speaker'));
+  const activeOutputIcon = remoteDevice
+    ? 'laptop-outline'
+    : connectedDac
+      ? 'hardware-chip-outline'
+      : (routeShown?.icon ?? 'volume-medium-outline');
+  const deviceLabel =
+    remoteDevice ??
+    (connectedDac?.productName ||
+      (outputDeviceName && outputDeviceName !== '—' ? outputDeviceName : '') ||
+      localDevice);
   const [outputOpen, setOutputOpen] = useState(false);
   const [signalPathOpen, setSignalPathOpen] = useState(false);
   const playbackError = usePlayerStore((s) => s.playbackError);
@@ -743,6 +763,10 @@ export default function PlayerScreen() {
   /** Scrolled until the cover's top is off the status bar. */
   const [pastCover, setPastCover] = useState(false);
   const pastCoverSV = useSharedValue(false);
+  const stickyHeaderStyle = useAnimatedStyle(() => ({
+    opacity: withTiming(pastCoverSV.value ? 1 : 0, { duration: 180 }),
+    transform: [{ translateY: withTiming(pastCoverSV.value ? 0 : -12, { duration: 180 }) }],
+  }));
 
   // Cover art swipe: left → next, right → previous. It mirrors the prev/next
   // buttons, which don't wrap: you can't go back before the first track, and
@@ -1195,6 +1219,8 @@ export default function PlayerScreen() {
     speed: !buttonOn('speed') && canSpeed && speed === 1 ? () => openSpeedSheet.current() : undefined,
   });
 
+  const hasCredits = hasSongCredits(song);
+
   /** One button of the bottom row, or nothing when it is hidden. */
   const bottomButton = ({ key, enabled }: { key: string; enabled: boolean }) => {
     switch (key) {
@@ -1211,10 +1237,14 @@ export default function PlayerScreen() {
             accessibilityRole="button"
             accessibilityLabel={t('Devices')}
             onPress={() => setOutputOpen(true)}
+            onLongPress={() => {
+              haptic('light');
+              pushOnce('/settings/usb-exclusive');
+            }}
             style={styles.deviceRow}
           >
             <Icon
-              name={routeShown?.icon ?? 'laptop-outline'}
+              name={deviceLabel ? activeOutputIcon : (routeShown?.icon ?? 'laptop-outline')}
               size={26}
               color={deviceLabel ? colors.accent : ink}
             />
@@ -1422,7 +1452,7 @@ export default function PlayerScreen() {
           // shorter than the screen, so this padding was pure overflow and the
           // player scrolled by that much for nothing (#107).
           contentContainerStyle={
-            showsLyricsCard || wantsArtistCard
+            showsLyricsCard || wantsArtistCard || hasCredits || !!nextSong
               ? // The cards carry no bottom margin of their own, so the last one
                 // gets its air from here.
                 { paddingBottom: Math.max(insets.bottom, spacing.md) + spacing.xl }
@@ -1692,10 +1722,15 @@ export default function PlayerScreen() {
             },
           ]}
         >
+          {fullBleed && !inlineLyrics ? (
+            <SingleSyncedLyricLine song={song} color={ink} />
+          ) : null}
           <View style={styles.meta}>
-            {/* With the cover on the wall behind, a still copy of it sits by
-                the title, the height of the two lines of text. */}
-            {artworkLayout === 'background' && (isAnimatedCover || animatedVideoBackground) && cover ? (
+            {/* With the cover on the wall behind (background or full-bleed mode),
+                a still copy of it sits by the title, the height of the two lines of text. */}
+            {((artworkLayout === 'background' && (isAnimatedCover || animatedVideoBackground)) ||
+              (fullBleed && !landscape)) &&
+            cover ? (
               <Cover
                 uri={cover}
                 size={MINI_COVER}
@@ -2019,7 +2054,64 @@ export default function PlayerScreen() {
         </View>
         {showsLyricsCard ? <LyricsCard /> : null}
         {wantsArtistCard ? <ArtistPlayerCard /> : null}
+        {hasCredits ? <CreditsPlayerCard song={song} /> : null}
+        {nextSong ? <UpNextPlayerCard nextSong={nextSong} onPlayNext={next} /> : null}
         </Animated.ScrollView>
+        <Animated.View
+          pointerEvents={pastCover ? 'auto' : 'none'}
+          style={[
+            styles.stickyHeader,
+            {
+              paddingTop: insets.top + spacing.xs,
+              backgroundColor: background === 'none' ? colors.surface : dominant,
+            },
+            stickyHeaderStyle,
+          ]}
+        >
+          <Pressable
+            style={styles.stickyLeft}
+            accessibilityRole="button"
+            onPress={() => setOutputOpen(true)}
+            onLongPress={() => {
+              haptic('light');
+              pushOnce('/settings/usb-exclusive');
+            }}
+          >
+            <Text style={[styles.stickyTitle, { color: ink }]} numberOfLines={1}>
+              {`${title} • ${artistName}`}
+            </Text>
+            <View style={styles.stickyDeviceRow}>
+              <Icon name={activeOutputIcon} size={12} color={colors.accent} />
+              <Text style={styles.stickyDevice} numberOfLines={1}>
+                {activeOutputName}
+              </Text>
+            </View>
+          </Pressable>
+          <View style={styles.stickyRight}>
+            <FavoriteButton
+              id={song.id}
+              starred={favorited}
+              podcast={podcastHeart}
+              size={22}
+              hold={openPlaylistSheet}
+            />
+            <Pressable
+              hitSlop={10}
+              accessibilityRole="button"
+              accessibilityLabel={isPlaying ? t('Pause') : t('Play')}
+              onPress={() => {
+                playGlyph.release();
+                toggle();
+              }}
+            >
+              {playGlyph.glyph === 'spinner' ? (
+                <ActivityIndicator size="small" color={ink} />
+              ) : (
+                <Icon name={playGlyph.glyph} size={26} color={ink} />
+              )}
+            </Pressable>
+          </View>
+        </Animated.View>
         </View>
         <OutputSheet
           visible={outputOpen}
@@ -2270,5 +2362,44 @@ const styles = themed((colors) => ({
     color: '#FFFFFF',
     fontSize: fontSize.xs,
     fontWeight: '600',
+  },
+  stickyHeader: {
+    position: 'absolute',
+    top: 0,
+    left: 0,
+    right: 0,
+    zIndex: 20,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: spacing.md,
+    paddingHorizontal: spacing.xl,
+    paddingBottom: spacing.sm,
+    borderBottomWidth: StyleSheet.hairlineWidth,
+    borderBottomColor: 'rgba(255,255,255,0.12)',
+  },
+  stickyLeft: {
+    flex: 1,
+    gap: 1,
+  },
+  stickyTitle: {
+    fontSize: fontSize.sm,
+    fontWeight: '700',
+  },
+  stickyDeviceRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 4,
+  },
+  stickyDevice: {
+    flexShrink: 1,
+    color: colors.accent,
+    fontSize: fontSize.xs,
+    fontWeight: '500',
+  },
+  stickyRight: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: spacing.md,
   },
 }));

@@ -12,11 +12,12 @@ import { Image } from 'expo-image';
 import { useState } from 'react';
 import { Pressable, StyleSheet, Text, View } from 'react-native';
 
-import { CACHED_COVER, COVER, coverArtUrl, getArtistInfo } from '@/api/data';
-import { useT } from '@/i18n';
+import { CACHED_COVER, COVER, coverArtUrl, getArtist, getArtistInfo } from '@/api/data';
+import { albumsLabel, songsLabel, useT } from '@/i18n';
 import { pushOrReplace } from '@/lib/pushOrReplace';
 import { useAuthStore } from '@/store/auth';
 import { currentSong, usePlayerStore } from '@/store/player';
+import { useSettings } from '@/store/settings';
 import { fontSize, radius, spacing, themed, tracking } from '@/theme';
 
 /** Lines of biography shown before it is expanded. */
@@ -27,6 +28,7 @@ const BIO_TOGGLE_AT = 220;
 
 export function ArtistPlayerCard() {
   const t = useT();
+  const lang = useSettings((s) => s.language);
   const song = usePlayerStore(currentSong);
   const artistId = song?.artistId;
   // Same question the artist screen asks: offline answers from the phone, a
@@ -41,13 +43,28 @@ export function ArtistPlayerCard() {
     enabled: canFetch && !!artistId,
   });
 
+  const { data: artistData } = useQuery({
+    queryKey: ['artist', artistId],
+    queryFn: () => getArtist(artistId!),
+    enabled: canFetch && !!artistId,
+  });
+
   // The artist's photo, falling back to their cover art. Offline that can come
   // back marked (see `CACHED_COVER`), which only `Cover` knows how to read and
   // this banner is not square: rather than a broken request, no photo.
   const photo = info?.imageUrl ?? coverArtUrl(artistId, COVER.card);
   const imageUri = photo?.startsWith(CACHED_COVER) ? undefined : photo;
 
-  if (!song || !artistId || !info?.biography) return null;
+  if (!song || !artistId || (!info?.biography && !artistData)) return null;
+
+  const albumCount = artistData?.albums.length ?? 0;
+  const songCount = artistData
+    ? artistData.albums.reduce((sum, a) => sum + (a.songCount ?? 0), 0)
+    : 0;
+  const statsParts: string[] = [];
+  if (albumCount > 0) statsParts.push(albumsLabel(albumCount, lang));
+  if (songCount > 0) statsParts.push(songsLabel(songCount, lang));
+  const statsText = statsParts.join(' · ');
 
   return (
     <View style={styles.card}>
@@ -68,19 +85,28 @@ export function ArtistPlayerCard() {
         </View>
         <View style={styles.body}>
           <Text style={styles.name} numberOfLines={1}>
-            {song.artist}
+            {artistData?.artist.name ?? song.artist}
           </Text>
-          <Text style={styles.bio} numberOfLines={bioExpanded ? undefined : BIO_LINES}>
-            {info.biography}
-          </Text>
-          {info.biography.length > BIO_TOGGLE_AT ? (
-            <Pressable
-              accessibilityRole="button"
-              hitSlop={8}
-              onPress={() => setBioExpanded((on) => !on)}
-            >
-              <Text style={styles.more}>{bioExpanded ? t('Show less') : t('Show more')}</Text>
-            </Pressable>
+          {statsText ? (
+            <Text style={styles.stats} numberOfLines={1}>
+              {statsText}
+            </Text>
+          ) : null}
+          {info?.biography ? (
+            <>
+              <Text style={styles.bio} numberOfLines={bioExpanded ? undefined : BIO_LINES}>
+                {info.biography}
+              </Text>
+              {info.biography.length > BIO_TOGGLE_AT ? (
+                <Pressable
+                  accessibilityRole="button"
+                  hitSlop={8}
+                  onPress={() => setBioExpanded((on) => !on)}
+                >
+                  <Text style={styles.more}>{bioExpanded ? t('Show less') : t('Show more')}</Text>
+                </Pressable>
+              ) : null}
+            </>
           ) : null}
         </View>
       </Pressable>
@@ -130,6 +156,12 @@ const styles = themed((colors) => ({
     fontSize: fontSize.lg,
     letterSpacing: tracking.heading,
     fontWeight: '500',
+  },
+  stats: {
+    color: colors.textMuted,
+    fontSize: fontSize.xs,
+    fontWeight: '500',
+    marginTop: 2,
   },
   bio: {
     color: colors.textSecondary,

@@ -21,6 +21,7 @@ import { episodeHeart, heartedSong } from '@/api/podcasts';
 import { stationLook, stationOf } from '@/lib/stationLook';
 import { usePodcastFavoriteIds } from '@/lib/podcastFavorites';
 import { tintForMode, useDominantColor } from '@/hooks/useDominantColor';
+import { useAudioRoute } from '@/hooks/useAudioRoute';
 import { useFavoriteIds } from '@/hooks/useFavoriteIds';
 import { usePlayGlyph } from '@/hooks/usePlayGlyph';
 import { useT } from '@/i18n';
@@ -204,8 +205,10 @@ export function MiniPlayer({ active = true }: { active?: boolean }) {
   const buttons = useSettings((s) => s.miniPlayerButtons);
   const showProgress = useSettings((s) => s.miniPlayerProgress);
   const connectedDac = useAudiophile((s) => s.connectedDac);
+  const outputDeviceName = useAudiophile((s) => s.signalPath.outputDeviceName);
   const bitPerfectActive = useAudiophile((s) => s.signalPath.bitPerfectActive);
   const setSignalSheetOpen = useAudiophile((s) => s.setSignalSheetOpen);
+  const route = useAudioRoute();
   // Not "unless the file is on the phone": see the player screen, which had the
   // same test in the same two places and the same hole under it.
   const favIds = useFavoriteIds(!!song && buttons === 'favorite');
@@ -230,6 +233,33 @@ export function MiniPlayer({ active = true }: { active?: boolean }) {
     ? () => usePlaylistPicker.getState().open([song])
     : undefined;
 
+  const titleText = live?.title ?? song.title;
+  const artistText = live?.artist ?? song.artist;
+  const lineOneText = artistText ? `${titleText} • ${artistText}` : titleText;
+  const hasRealDevice =
+    !!connectedDac ||
+    bitPerfectActive ||
+    route?.kind === 'bluetooth' ||
+    route?.kind === 'wired' ||
+    route?.kind === 'car' ||
+    route?.kind === 'airplay';
+  const deviceName =
+    connectedDac?.productName ||
+    (outputDeviceName && outputDeviceName !== '—' ? outputDeviceName : '') ||
+    route?.name ||
+    t('Phone speaker');
+  const deviceIcon = connectedDac
+    ? 'hardware-chip-outline'
+    : route?.kind === 'bluetooth'
+      ? 'bluetooth'
+      : route?.kind === 'wired'
+        ? 'headset-outline'
+        : route?.kind === 'car'
+          ? 'car-outline'
+          : route?.kind === 'airplay'
+            ? 'tv-outline'
+            : 'volume-medium-outline';
+
   return (
     <GestureDetector gesture={pan}>
       <Animated.View style={cardStyle}>
@@ -248,16 +278,17 @@ export function MiniPlayer({ active = true }: { active?: boolean }) {
         <Cover uri={cover} size={44} autoplay={active} station={stationOf(song)} />
         <View style={styles.info}>
           <MarqueeText
-            text={live?.title ?? song.title}
+            text={lineOneText}
             style={styles.title}
             enabled={marqueeTitles}
             active={isPlaying}
           />
-          {live?.artist ?? song.artist ? (
-            <Text style={styles.artist} numberOfLines={1}>
-              {live?.artist ?? song.artist}
+          <View style={styles.deviceRow}>
+            <Icon name={deviceIcon} size={12} color={colors.accent} />
+            <Text style={styles.deviceText} numberOfLines={1}>
+              {deviceName}
             </Text>
-          ) : null}
+          </View>
         </View>
       </Animated.View>
       <Pressable
@@ -274,9 +305,9 @@ export function MiniPlayer({ active = true }: { active?: boolean }) {
         }}
       >
         <Icon
-          name={connectedDac ? 'hardware-chip-outline' : 'headset-outline'}
+          name={deviceIcon}
           size={20}
-          color={connectedDac || bitPerfectActive ? colors.accent : colors.textSecondary}
+          color={hasRealDevice ? colors.accent : colors.textSecondary}
         />
       </Pressable>
       {buttons === 'favorite' ? (
@@ -387,12 +418,12 @@ const styles = themed((colors) => ({
     left: restyled(14, spacing.sm),
     right: restyled(14, spacing.sm),
     bottom: 0,
-    height: 3,
+    height: 2.5,
     borderRadius: radius.pill,
     backgroundColor: colors.highlight,
     overflow: 'hidden',
   },
-  progressFill: { height: 3, borderRadius: radius.pill, backgroundColor: colors.text },
+  progressFill: { height: 2.5, borderRadius: radius.pill, backgroundColor: colors.text },
   spinner: { width: 28, height: 28 },
   details: {
     flex: 1,
@@ -406,10 +437,18 @@ const styles = themed((colors) => ({
   title: {
     color: colors.text,
     fontSize: fontSize.sm,
-    fontWeight: '500',
+    fontWeight: '600',
   },
-  artist: {
-    color: colors.textSecondary,
+  deviceRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 4,
+    marginTop: 1,
+  },
+  deviceText: {
+    flexShrink: 1,
+    color: colors.accent,
     fontSize: fontSize.xs,
+    fontWeight: '500',
   },
 }));

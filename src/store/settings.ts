@@ -746,9 +746,9 @@ const BOTTOM_TAB_KEYS: TabSegment[] = [
 export const DEFAULT_BOTTOM_TABS: BottomTab[] = [
   { key: 'index', enabled: true },
   { key: 'search', enabled: true },
-  { key: 'explore', enabled: true },
+  { key: 'explore', enabled: false },
   { key: 'library', enabled: true },
-  { key: 'options', enabled: true },
+  { key: 'options', enabled: false },
   // Explore's sections, for whoever wants one a tap away. Off: Explore has them all.
   { key: 'browse-albums', enabled: false },
   { key: 'browse-artists', enabled: false },
@@ -1635,7 +1635,7 @@ const DEFAULTS = {
   showPlaylistDescription: true,
   alwaysShowTabs: true,
   blurBars: true,
-  navBarStyle: 'solid' as NavBarStyle,
+  navBarStyle: 'gradient' as NavBarStyle,
   blurMiniPlayer: true,
   showSongDuration: false,
   showListRating: false,
@@ -1719,19 +1719,18 @@ const DEFAULTS = {
   miniPlayerColorBackground: true,
   // Off by default: the card pushes the controls up on shorter screens, and
   // the lyrics screen is one tap away on the cover.
-  showLyricsCard: false,
+  showLyricsCard: true,
   // Off for the same reason, and it also needs a biography to show anything.
-  showArtistCard: false,
+  showArtistCard: true,
   // By default, tapping the cover opens the lyrics screen (as always).
   coverTapAction: 'screen' as CoverTapAction,
   // Nothing: see `CoverDoubleTapAction`.
   coverDoubleTapAction: 'none' as CoverDoubleTapAction,
   marqueeTitles: true,
   playerButtons: DEFAULT_PLAYER_BUTTONS.map((b) => ({ ...b })),
-  playerButtonsLayout: 'spread' as PlayerButtonsLayout,
-  // Off: a speaker the phone plays through is not a cast target, and its name
-  // took the room the rest of the row was spread across (#274).
-  showLocalOutput: false,
+  playerButtonsLayout: 'split' as PlayerButtonsLayout,
+  // On: shows the active USB DAC / Bluetooth / speaker output on the player.
+  showLocalOutput: true,
   seekButtonsSec: 0,
   previousButtonMode: 'restart' as PreviousButtonMode,
   keepPausedOnSkip: false,
@@ -1740,7 +1739,7 @@ const DEFAULTS = {
   swipeAction: 'queue' as SwipeAction,
   swipeLeftAction: 'off' as SwipeAction,
   homeSections: DEFAULT_HOME_SECTIONS.map((s) => ({ ...s })),
-  showQuickGrid: false,
+  showQuickGrid: true,
   showPlayingElsewhere: true,
   quickGridFavorites: true,
   quickGridAlbums: true,

@@ -40,7 +40,12 @@ const styles = themed((palette) => ({
     // A capsule with Round, a rounded rectangle with Pointier.
     borderRadius: restyled(radius.pill, radius.md),
   },
+  barLight: {
+    backgroundColor: '#FFFFFF',
+    borderRadius: radius.md,
+  },
   field: { flex: 1, color: palette.text, fontSize: fontSize.md, padding: 0 },
+  fieldLight: { color: '#121212' },
 }));
 
 export function SearchBox({
@@ -54,6 +59,7 @@ export function SearchBox({
   after,
   style,
   fieldStyle,
+  variant = 'default',
 }: {
   /** What the screen asks for, already spoken by the screen itself. */
   placeholder: string;
@@ -79,20 +85,24 @@ export function SearchBox({
   style?: StyleProp<ViewStyle>;
   /** The field's own type: the smaller face inside a playlist and on the favorites screen. */
   fieldStyle?: StyleProp<TextStyle>;
+  /** High-contrast light surface for the main Spotify-style Search box. */
+  variant?: 'default' | 'light';
 }) {
   // Its own subscription to the theme: the screens around it have one, but a
   // component that reads a colour is the one that has to be told to paint again.
   useTheme();
   const t = useT();
-  const tone = iconColor ?? colors.textMuted;
+  const light = variant === 'light';
+  const tone = iconColor ?? (light ? '#121212' : colors.textMuted);
+  const placeholderTone = iconColor ?? (light ? '#535353' : colors.textMuted);
   return (
-    <View style={[styles.bar, style]}>
+    <View style={[styles.bar, light && styles.barLight, style]}>
       <Icon name="search" size={18} color={tone} />
       <TextInput
         ref={ref}
-        style={[styles.field, fieldStyle]}
+        style={[styles.field, light && styles.fieldLight, fieldStyle]}
         placeholder={placeholder}
-        placeholderTextColor={tone}
+        placeholderTextColor={placeholderTone}
         autoCapitalize="none"
         autoCorrect={false}
         value={value}

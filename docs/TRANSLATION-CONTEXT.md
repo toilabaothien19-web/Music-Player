@@ -5,7 +5,7 @@
      `src/i18n/context.jsonc`, and where a string shows up is read off the
      code, so both are fixed at the source and this page follows. -->
 
-Every string the app can show, under the screen it shows up on. 1432 of them.
+Every string the app can show, under the screen it shows up on. 1440 of them.
 The second column is only filled in where the English is ambiguous on its own.
 If one tripped you up and the column is empty, that is worth telling us, and
 the answer goes into `src/i18n/context.jsonc` where the next translator of the
@@ -58,6 +58,7 @@ you are actually typing into, which is easier than reading it here.
 | `1 month` | How long a shared link lasts, counted from the moment it is made |
 | `1 week` | How long a shared link lasts, counted from the moment it is made |
 | `A code has {count} letters and numbers` | Error: the code typed is not whole. {count} is 4, letters and numbers together |
+| `Add account or server` |  |
 | `Add songs and vote without playing them on this phone.` | Under "Remote only" in a Jam |
 | `After {n} songs` | Sleep timer: stop once that many songs have played |
 | `Allow downloads` | Whether whoever gets the link can download the music, not only listen to it |
@@ -66,6 +67,7 @@ you are actually typing into, which is easier than reading it here.
 | `Ask for the code, or open the link you were sent. It has to be on the same server as you.` | In the sheet to join; "it" is the Jam |
 | `Audio core & DSP` |  |
 | `Audio Engine & USB DAC` |  |
+| `Audio Engine & USB Exclusive` |  |
 | `Audio output mode` |  |
 | `Audio session` |  |
 | `Audio signal path` |  |
@@ -150,7 +152,9 @@ you are actually typing into, which is easier than reading it here.
 | `Link` | Song menu, after Share: share a link to the song, made by the server |
 | `Listen here` | Option in a Jam: this phone plays the music too |
 | `Listening` | Settings home: heading over the group of categories about playback, downloads and services. |
+| `Listening stats` |  |
 | `Local file` |  |
+| `Local profile` | The on-device profile, with no server account. Its library screen is `Local music` |
 | `Managed by Android mixer` |  |
 | `Mark as played` |  |
 | `Mark as unplayed` |  |
@@ -161,6 +165,7 @@ you are actually typing into, which is easier than reading it here.
 | `Move “{name}” to` |  |
 | `Move to a folder` |  |
 | `Moved to “{name}”` | What moved is a playlist, and the name is the folder's |
+| `Music on your device` | Signing in to nothing at all and playing the phone's own files |
 | `Native direct stream` |  |
 | `New features` | Heading in the update prompt over the new things a release brings. The lines under it stay in English |
 | `New folder` | A folder to group playlists in Your library. Not a folder of files |
@@ -216,6 +221,7 @@ you are actually typing into, which is easier than reading it here.
 | `Send to another app` | A value of `Export`: hand the file to another app |
 | `Sending to another app isn't available on this device` | Toast: this phone has nothing that takes a shared file |
 | `Server didn't allow downloads` | Warning after sharing: the link was made and works, but the call that turns downloading on did not go through |
+| `Settings` | The app's settings, and the button that opens them |
 | `Share “{name}”` | The sheet's title, with what is being shared |
 | `Share link` | Button: share the Jam's link |
 | `Show it on this server` | Switch: the Jam shows on Home to others on the same server |
@@ -252,6 +258,7 @@ you are actually typing into, which is easier than reading it here.
 | `Update available` |  |
 | `URB errors` |  |
 | `USB Exclusive FD (usbdevfs)` |  |
+| `View profile` |  |
 | `View queue` | Read out by the screen reader for the button that opens the queue |
 | `What's new` | Opens what changed in this version |
 | `When the song ends` | A value of the sleep timer: stop when this song finishes, however long that is |
@@ -354,7 +361,6 @@ you are actually typing into, which is easier than reading it here.
 | String | What it is |
 | --- | --- |
 | `A-Z` | Sort option: the order of a list |
-| `Album artist` | Sort option for albums: by the name of the artist the album is by |
 | `Find an album` | The search box's placeholder on that screen |
 | `New releases` | Home shelf and album sort: albums by the year they came out, newest first. Not "Recently added", which is when the server got hold of them |
 | `No albums yet` | Empty state heading |
@@ -493,7 +499,6 @@ you are actually typing into, which is easier than reading it here.
 | `Paused on {player}` | Same card as `Playing on {player}`, while that player has the song paused |
 | `Play here` | Button on that card: takes the song and the queue over to this phone |
 | `Playing on {player}` | Heading of the card at the top of Home: a song playing right now in another app or on another device of the same account. {player} is that app's name, like Feishin |
-| `Profile` | Section header over what kind of server the profile is. Not a user profile |
 | `Radios` | Section on Home: mixes the app builds around an artist. Not internet stations, which are `Radio` |
 | `Random albums` | A section of Home: albums picked at random, to happen upon something |
 | `Random artists` | A section of Home: artists picked at random |
@@ -630,6 +635,7 @@ you are actually typing into, which is easier than reading it here.
 | `Add song` | Button in the player, while in somebody else's Jam |
 | `Add to the group` | Read out by the screen reader, never shown: the + beside a Sonos room in the output sheet, which sets that room playing along with the one already playing. Sonos only, and `group` is a group of SPEAKERS in the sense Sonos itself uses — rooms playing the same thing together. Whatever word Sonos uses in your language is the one |
 | `AirPlay` | Where the sound is playing. Apple's name, left as is |
+| `Album artist` | Sort option for albums: by the name of the artist the album is by |
 | `Audio core & DSP` |  |
 | `Audio Engine & USB DAC` |  |
 | `Audio output mode` |  |
@@ -646,6 +652,7 @@ you are actually typing into, which is easier than reading it here.
 | `Channels` | A property of the audio: mono, stereo |
 | `Codec` |  |
 | `Copy log` |  |
+| `Credits` |  |
 | `Currently playing on` | Heading above the output the music is coming out of right now, at the top of the output sheet |
 | `Default Android Player` |  |
 | `Devices` | The audio output devices to cast to |
@@ -662,6 +669,7 @@ you are actually typing into, which is easier than reading it here.
 | `Headphones` | Fallback label for wired headphones the phone is playing through, beside the devices button, when the system gives no name |
 | `Jam` | Name of listening together, from Spotify. Keep it as Jam in every language |
 | `Local file` |  |
+| `Main artist` |  |
 | `Managed by Android mixer` |  |
 | `Mix of “{name}”` | What the player calls the queue once it has grown past its album into songs the app picked itself. `{name}` is the song it was grown from |
 | `Native direct stream` |  |
@@ -669,6 +677,7 @@ you are actually typing into, which is easier than reading it here.
 | `No lyrics available for this song.` | Empty state on the lyrics screen |
 | `No sound on this phone` | On the player, under the Jam's name, for whoever joined as "Remote only" |
 | `NOW PLAYING` | Small label above the cover, in the same place and style as `PLAYING FROM`, when there is nothing to name |
+| `Open queue` |  |
 | `Output` | Title of the sheet to choose where the sound comes out: this phone, a speaker, another device |
 | `Output device` |  |
 | `Output format` |  |
@@ -709,6 +718,7 @@ you are actually typing into, which is easier than reading it here.
 | `This phone` | The on-device profile, with no server account |
 | `Transcoded` |  |
 | `Transcoded ({rate} kbps)` |  |
+| `Up next` |  |
 | `URB errors` |  |
 | `USB Exclusive FD (usbdevfs)` |  |
 | `View queue` | Read out by the screen reader for the button that opens the queue |
@@ -1086,7 +1096,6 @@ you are actually typing into, which is easier than reading it here.
 | `Diagnostics` | The screen's title, and the row in About that opens it |
 | `Everything asked of the server, most often first. The music itself is not here: the player opens that connection and this never sees it.` | The line under that header, saying what the list covers and what it leaves out |
 | `Measuring is off (Settings › About), so there is nothing to show.` | Empty state on the Diagnostics screen when `Measure performance` has never been switched on |
-| `Profile` | Section header over what kind of server the profile is. Not a user profile |
 | `Requests` | Section header on the Diagnostics screen: how many times each server endpoint was asked, and how big the answers were |
 | `Share report` | Button: hands the numbers over as plain text, to paste into an issue |
 | `Start over` | Button: clears the measurements and starts counting again. Not "start playback" |
@@ -1621,7 +1630,6 @@ you are actually typing into, which is easier than reading it here.
 | `Name` | The Name field when editing a playlist or a station |
 | `No active server` |  |
 | `None` | No choice at all. For the buttons next to play on the mini player, and for the lyrics providers |
-| `Profile` | Section header over what kind of server the profile is. Not a user profile |
 | `Profile photo` | Title of the dialog a tap on the profile picture opens when it has one: change it or remove it. |
 | `Remove photo` | Takes the profile picture off (on this phone, and on the server for Jellyfin). |
 | `Remove profile` | Profile page button that deletes this saved profile and its downloads. |
@@ -1969,6 +1977,7 @@ you are actually typing into, which is easier than reading it here.
 | `Playlist` | A list saved on the server. Not the queue |
 | `Playlist name` | The name field when making or renaming a playlist |
 | `Playlists` | A section on Home and in the library, and a folder in the car |
+| `Profile` | Section header over what kind of server the profile is. Not a user profile |
 | `Queue` | The list of songs waiting to play. Not a playlist |
 | `Radio` | Internet radio stations. Most languages keep the word |
 | `Rate {n} stars` | Read out by the screen reader for each star. `{n}` is which star it is |

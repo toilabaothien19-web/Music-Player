@@ -43,6 +43,7 @@ import { ArtistCard } from '@/components/ArtistCard';
 import { JamCards } from '@/components/jam/JamCard';
 import { PlayingElsewhereCard } from '@/components/PlayingElsewhereCard';
 import { Cover } from '@/components/Cover';
+import { DrawerAvatarButton } from '@/components/DrawerAvatarButton';
 import { FavoritesArt } from '@/components/FavoritesArt';
 import { Message } from '@/components/Message';
 import { OfflineIndicator } from '@/components/OfflineIndicator';
@@ -1333,14 +1334,7 @@ export default function HomeScreen() {
           style={styles.spotifyFilterRow}
           contentContainerStyle={styles.spotifyFilters}
         >
-          <Pressable
-            accessibilityRole="button"
-            accessibilityLabel={t('Profile')}
-            onPress={() => router.push('/settings/profile')}
-            style={styles.avatarPill}
-          >
-            <Icon name="person" size={16} color={colors.text} />
-          </Pressable>
+          <DrawerAvatarButton size={34} />
           {(
             [
               { key: 'all', label: 'All' },
@@ -1490,14 +1484,6 @@ const styles = themed((colors) => ({
     alignItems: 'center',
     gap: spacing.sm,
     paddingHorizontal: spacing.lg,
-  },
-  avatarPill: {
-    width: 34,
-    height: 34,
-    borderRadius: 17,
-    alignItems: 'center',
-    justifyContent: 'center',
-    backgroundColor: colors.cardHighlight,
   },
   spotifyChip: {
     paddingVertical: 7,

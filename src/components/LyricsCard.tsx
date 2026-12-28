@@ -35,7 +35,7 @@ import Animated, {
 } from 'react-native-reanimated';
 import { scheduleOnRN } from 'react-native-worklets';
 
-import { COVER, songCoverUrl } from '@/api/data';
+import { COVER, songCoverUrl, type Song } from '@/api/data';
 import { useCoverRadius } from '@/components/Cover';
 import { KaraokeWords } from '@/components/KaraokeWords';
 import { type LyricLine, type LyricWord } from '@/api/subsonic';
@@ -63,6 +63,32 @@ import { motion } from '@/theme/motion';
 /** No lines picked: one shared empty set, so "nothing" is always the same value. */
 const NO_LINES: ReadonlySet<number> = new Set();
 
+/** Single live synced lyric line for Full-bleed Now Playing hero mode. */
+export function SingleSyncedLyricLine({ song, color }: { song: Song; color?: string }) {
+  const { data } = useLyrics(song);
+  const lines = data?.synced ? data.lines : undefined;
+  const currentIdx = usePlayerStore((s) => {
+    if (!lines || lines.length === 0) return -1;
+    const posMs = s.positionSec * 1000 + 250;
+    let at = -1;
+    for (let i = 0; i < lines.length && (lines[i].start ?? 0) <= posMs; i++) at = i;
+    return at;
+  });
+
+  if (!lines || currentIdx < 0) return null;
+  const text = lines[currentIdx]?.value?.trim();
+  if (!text) return null;
+
+  return (
+    <Text
+      style={[styles.singleLyric, color ? { color } : null]}
+      numberOfLines={2}
+    >
+      {text}
+    </Text>
+  );
+}
+
 export function LyricsCard() {
   const t = useT();
   const song = usePlayerStore(currentSong);
@@ -80,11 +106,40 @@ export function LyricsCard() {
   const lineStyle = useLyricsLineStyle();
   const centered = useSettings((s) => s.lyricsAlign) === 'center';
 
-  if (!data) return null;
+  if (!data || !song) return null;
+
+  const handleShare = () => {
+    const allIndices = data.lines.map((_, i) => i);
+    const message = lyricsShareText(data.lines, allIndices, song.title, song.artist);
+    if (!message) return;
+    void Share.share({ message });
+  };
 
   return (
     <View style={[styles.card, { backgroundColor: bg }]}>
-      <Text style={styles.title}>{t('Lyrics')}</Text>
+      <View style={styles.cardHeader}>
+        <Text style={styles.title}>{t('Lyrics')}</Text>
+        <View style={styles.cardActions}>
+          <Pressable
+            style={({ pressed }) => [styles.cardIconBtn, pressed && { opacity: 0.7 }]}
+            accessibilityRole="button"
+            accessibilityLabel={t('Share')}
+            hitSlop={8}
+            onPress={handleShare}
+          >
+            <Icon name="share-outline" size={16} color={colors.text} />
+          </Pressable>
+          <Pressable
+            style={({ pressed }) => [styles.cardIconBtn, pressed && { opacity: 0.7 }]}
+            accessibilityRole="button"
+            accessibilityLabel={t('Lyrics')}
+            hitSlop={8}
+            onPress={() => pushOnce('/lyrics')}
+          >
+            <Icon name="expand-outline" size={16} color={colors.text} />
+          </Pressable>
+        </View>
+      </View>
       <View style={styles.body}>
         {data.synced ? (
           <SyncedLyricsView lines={data.lines} nested fadeColor={bg} />
@@ -98,15 +153,6 @@ export function LyricsCard() {
           </ScrollView>
         )}
       </View>
-      <Pressable
-        style={({ pressed }) => [styles.expand, pressed && { opacity: 0.7 }]}
-        accessibilityRole="button"
-        accessibilityLabel={t('Lyrics')}
-        hitSlop={8}
-        onPress={() => pushOnce('/lyrics')}
-      >
-        <Icon name="expand-outline" size={16} color={colors.onInverse} />
-      </Pressable>
     </View>
   );
 }
@@ -850,7 +896,35 @@ const styles = themed((colors) => ({
     marginHorizontal: spacing.lg,
     padding: spacing.lg,
   },
-  title: { color: colors.text, fontSize: fontSize.md, fontWeight: '500', marginBottom: spacing.sm },
+  cardHeader: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    marginBottom: spacing.sm,
+  },
+  cardActions: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: spacing.xs,
+  },
+  cardIconBtn: {
+    width: 30,
+    height: 30,
+    borderRadius: 15,
+    backgroundColor: 'rgba(0, 0, 0, 0.25)',
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  singleLyric: {
+    fontSize: fontSize.md,
+    fontWeight: '600',
+    lineHeight: 22,
+    marginBottom: spacing.sm,
+    textShadowColor: 'rgba(0, 0, 0, 0.7)',
+    textShadowOffset: { width: 0, height: 1 },
+    textShadowRadius: 4,
+  },
+  title: { color: colors.text, fontSize: fontSize.md, fontWeight: '700' },
   body: { height: CARD_BODY_H, overflow: 'hidden' },
   // Lyrics in place of the cover: box exactly the size of the cover.
   coverBox: { overflow: 'hidden', padding: spacing.lg },

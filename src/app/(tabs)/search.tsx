@@ -17,10 +17,11 @@ import {
 import { ScrollView } from 'react-native-gesture-handler';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
-import { COVER, coverArtUrl, getGenres, getPlaylists, search } from '@/api/data';
+import { COVER, coverArtUrl, getAlbumList, getGenres, getPlaylists, search } from '@/api/data';
 import { type Album, type Artist } from '@/api/backend';
 import { AlbumCard } from '@/components/AlbumCard';
 import { Cover } from '@/components/Cover';
+import { DrawerAvatarButton } from '@/components/DrawerAvatarButton';
 import { EmptyState } from '@/components/EmptyState';
 import { Message } from '@/components/Message';
 import { OfflineIndicator } from '@/components/OfflineIndicator';
@@ -116,6 +117,11 @@ export default function SearchScreen() {
   const { data: genres = [] } = useQuery({
     queryKey: ['genres'],
     queryFn: () => getGenres(),
+    enabled: canSearch,
+  });
+  const { data: genreArtAlbums = [] } = useQuery({
+    queryKey: ['albumList', 'newest', 'genreArt'],
+    queryFn: () => getAlbumList('newest', 24),
     enabled: canSearch,
   });
   const [query, setQuery] = useState('');
@@ -359,13 +365,20 @@ export default function SearchScreen() {
 
   return (
     <View style={[styles.safe, { paddingTop: insets.top }]}>
+      <View style={[styles.header, { paddingHorizontal: pagePad }]}>
+        <View style={styles.headerLeft}>
+          <DrawerAvatarButton size={34} />
+          <Text style={styles.heading}>{t('Search')}</Text>
+        </View>
+        <OfflineIndicator />
+      </View>
       <SearchBox
-        style={{ margin: spacing.lg }}
+        variant="light"
+        style={{ marginHorizontal: pagePad, marginBottom: spacing.md }}
         ref={inputRef}
         placeholder={t('What do you want to listen to?')}
         value={query}
         onChangeText={setQuery}
-        after={<OfflineIndicator />}
       />
 
       {/* Only while something is being searched for. With the box empty this
@@ -447,6 +460,13 @@ export default function SearchScreen() {
             <View style={styles.genreGrid}>
               {genres.slice(0, 24).map((g, idx) => {
                 const bg = GENRE_PALETTE[idx % GENRE_PALETTE.length];
+                const matchingAlbum =
+                  genreArtAlbums.find(
+                    (a) => a.genre && a.genre.toLowerCase() === g.value.toLowerCase(),
+                  ) ?? genreArtAlbums[idx % Math.max(1, genreArtAlbums.length)];
+                const coverUri = matchingAlbum
+                  ? coverArtUrl(matchingAlbum.coverArt ?? matchingAlbum.id, COVER.thumb)
+                  : undefined;
                 return (
                   <Link
                     key={g.value}
@@ -463,7 +483,11 @@ export default function SearchScreen() {
                         {g.value}
                       </Text>
                       <View style={styles.genreCardDecor}>
-                        <Icon name="musical-notes" size={34} color="rgba(255,255,255,0.28)" />
+                        {coverUri ? (
+                          <Cover uri={coverUri} size={68} />
+                        ) : (
+                          <Icon name="musical-notes" size={32} color="rgba(255,255,255,0.45)" />
+                        )}
                       </View>
                     </Pressable>
                   </Link>
@@ -675,6 +699,25 @@ const styles = themed((colors) => ({
     flex: 1,
     backgroundColor: colors.page,
   },
+  header: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    paddingTop: spacing.lg,
+    paddingBottom: spacing.md,
+  },
+  headerLeft: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: spacing.md,
+    flexShrink: 1,
+  },
+  heading: {
+    color: colors.text,
+    fontSize: fontSize.xxl,
+    letterSpacing: tracking.display,
+    fontWeight: '700',
+  },
   content: {
     paddingHorizontal: spacing.lg,
   },
@@ -745,8 +788,8 @@ const styles = themed((colors) => ({
     gap: spacing.sm,
   },
   genreCard: {
-    height: 94,
-    borderRadius: 14,
+    height: 100,
+    borderRadius: radius.md,
     padding: spacing.md,
     overflow: 'hidden',
     justifyContent: 'flex-start',
@@ -755,13 +798,21 @@ const styles = themed((colors) => ({
     color: '#FFFFFF',
     fontSize: fontSize.md,
     fontWeight: '700',
-    paddingRight: 28,
+    maxWidth: '72%',
   },
   genreCardDecor: {
+    width: 68,
+    height: 68,
+    borderRadius: 8,
     position: 'absolute',
-    right: -4,
-    bottom: -4,
-    transform: [{ rotate: '18deg' }],
+    right: -12,
+    bottom: -10,
+    transform: [{ rotate: '25deg' }],
+    backgroundColor: 'rgba(0,0,0,0.22)',
+    alignItems: 'center',
+    justifyContent: 'center',
+    overflow: 'hidden',
+    boxShadow: '0px 4px 10px rgba(0, 0, 0, 0.3)',
   },
   artist: {
     alignItems: 'center',

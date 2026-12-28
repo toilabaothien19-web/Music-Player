@@ -34,6 +34,7 @@ import { ArtistRow } from '@/components/ArtistRow';
 import { PlaylistRow } from '@/components/PlaylistRow';
 import { PodcastRow } from '@/components/PodcastRow';
 import { Cover } from '@/components/Cover';
+import { DrawerAvatarButton } from '@/components/DrawerAvatarButton';
 import { DownloadSub } from '@/components/DownloadSub';
 import { SheetModal } from '@/components/SheetModal';
 import { useAlbumAvailability } from '@/hooks/useAlbumAvailability';
@@ -1681,6 +1682,7 @@ const styles = themed((colors) => ({
     paddingTop: spacing.lg,
     paddingBottom: spacing.md,
   },
+  headerLeft: { flexDirection: 'row', alignItems: 'center', gap: spacing.md, flexShrink: 1 },
   heading: { color: colors.text, fontSize: fontSize.xxl, letterSpacing: tracking.display, fontWeight: '400' },
   headerActions: { flexDirection: 'row', alignItems: 'center', gap: spacing.lg },
   segments: {
