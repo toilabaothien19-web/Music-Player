@@ -63,6 +63,11 @@ export function tagWithServer<T extends { id?: string }>(
       seenServer.set(`${kind}:${item.id}`, serverKey);
       seenServer.set(`any:${item.id}`, serverKey);
     }
+    const coverArt = (item as { coverArt?: string } | null | undefined)?.coverArt;
+    if (coverArt) {
+      seenServer.set(`cover:${coverArt}`, serverKey);
+      seenServer.set(`any:${coverArt}`, serverKey);
+    }
     return { ...item, _serverKey: serverKey };
   });
 }
@@ -290,7 +295,10 @@ export function coverArtUrl(id: string | undefined, _size?: number, serverKey?: 
     return CACHED_COVER + Subsonic.coverArtUrl(auth(), id, _size);
   }
   const many = manyAuths();
-  const a = many && serverKey ? (useAuthStore.getState().resolveAuthFor(serverKey) ?? auth()) : auth();
+  const key = many
+    ? serverKey || seenServer.get(`cover:${id}`) || seenServer.get(`any:${id}`)
+    : undefined;
+  const a = key ? (useAuthStore.getState().resolveAuthFor(key) ?? auth()) : auth();
   return Subsonic.coverArtUrl(a, id, _size);
 }
 
