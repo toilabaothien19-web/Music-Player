@@ -222,7 +222,7 @@ async function request<T>(
 
   if (res.status === 401) {
     clearTimeout(timer);
-    throw new SubsonicRequestError(tg('Session expired: sign in again'), false);
+    throw new SubsonicRequestError(tg('Session expired: sign in again'), false, 401);
   }
   if (!res.ok) {
     clearTimeout(timer);
@@ -1170,13 +1170,30 @@ interface JfTask {
 }
 
 export async function getScanStatus(auth: SubsonicAuth): Promise<ScanStatus> {
-  const tasks = await request<JfTask[]>(auth, '/ScheduledTasks');
-  const refresh = tasks.find((t) => t.Key === 'RefreshLibrary');
-  return {
-    scanning: refresh?.State === 'Running',
-    count: 0,
-    lastScan: refresh?.LastExecutionResult?.EndTimeUtc,
-  };
+  const counts = await request<{ SongCount?: number }>(auth, '/Items/Counts').catch(() => null);
+  const songCount = typeof counts?.SongCount === 'number' ? counts.SongCount : 0;
+  try {
+    const tasks = await request<JfTask[]>(auth, '/ScheduledTasks');
+    const refresh = tasks.find((t) => t.Key === 'RefreshLibrary');
+    const scanning = refresh?.State === 'Running';
+    return {
+      scanning,
+      count: songCount,
+      lastScan: refresh?.LastExecutionResult?.EndTimeUtc,
+      statusKind: scanning ? 'scanning' : 'idle',
+    };
+  } catch (e) {
+    if (e instanceof SubsonicRequestError && e.code === 403) {
+      return { scanning: false, count: songCount, statusKind: 'no_permission' };
+    }
+    if (
+      e instanceof SubsonicRequestError &&
+      (e.code === 404 || e.code === 405 || e.code === 501)
+    ) {
+      return { scanning: false, count: songCount, statusKind: 'unsupported' };
+    }
+    throw e;
+  }
 }
 
 export async function startScan(auth: SubsonicAuth): Promise<ScanStatus> {

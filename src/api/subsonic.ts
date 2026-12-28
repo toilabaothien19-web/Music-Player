@@ -614,7 +614,7 @@ async function request<T>(
   netTally(endpoint, Number(res.headers.get('content-length')) || 0);
   if (!res.ok) {
     clearTimeout(timer);
-    throw new SubsonicRequestError(`Network error (${res.status})`, false);
+    throw new SubsonicRequestError(`Network error (${res.status})`, false, res.status);
   }
   // Apart from the request: this is the part that runs on the JS thread, and
   // it grows with the size of the answer.
@@ -1521,6 +1521,7 @@ export interface ScanStatus {
   count: number;
   /** When the last scan finished, ISO. Navidrome sends it, plain Subsonic does not. */
   lastScan?: string;
+  statusKind?: 'idle' | 'scanning' | 'no_permission' | 'unsupported';
 }
 
 /** Status of the server library scan. */

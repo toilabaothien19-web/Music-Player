@@ -1,6 +1,7 @@
 /** Settings › Library: scanning and server libraries, or the local profile's music. */
 import Icon from '@/components/Icon';
 import { useQuery } from '@tanstack/react-query';
+import { useRouter } from 'expo-router';
 import { useEffect, useRef, useState } from 'react';
 import { Pressable, Text, View } from 'react-native';
 
@@ -9,25 +10,51 @@ import { startScan } from '@/api/backend';
 import { SettingsScroll, Field, SettingRow, SettingsGroup, SettingsPage, SwitchList, settingsStyles } from '@/components/SettingsUI';
 import { SheetModal } from '@/components/SheetModal';
 import { useServerSongs } from '@/hooks/useServerSongs';
-import { useT } from '@/i18n';
+import { useT, type TFunction } from '@/i18n';
 import { clearTemporaryData } from '@/lib/clearCache';
 import { formatCount, formatDateTime } from '@/lib/format';
+import { classifyScanError, type ClassifiedScanError } from '@/lib/librarySync';
 import { ensureAudioPermission, folderNameFromUri, pickFolder } from '@/lib/localLibrary';
+import { appendPlaybackLog } from '@/lib/playbackLog';
 import { queryClient } from '@/lib/query';
+import { getItem, setItem } from '@/lib/storage';
 import { useAuthStore } from '@/store/auth';
 import { profileKeyOf, useLibraries } from '@/store/libraries';
 import { useSettings } from '@/store/settings';
 import { useToast } from '@/store/toast';
 import { colors, fontSize, radius, spacing, themed, useTheme, tracking } from '@/theme';
 
+function localizedScanError(t: TFunction, cls: ClassifiedScanError): string {
+  switch (cls.kind) {
+    case 'offline':
+      return t('Server is offline');
+    case 'no_permission':
+      return t('Server denied scan (HTTP 403: admin permission required)');
+    case 'auth':
+      return t('Authentication error (check server credentials)');
+    case 'unsupported':
+      return t('Server does not support remote library scan');
+    case 'timeout':
+      return t('Scan request timed out');
+    case 'network':
+      return t('Could not reach server');
+    case 'http':
+      return cls.code && cls.code >= 500
+        ? t('Server error while starting scan (HTTP 5xx)')
+        : t('Scan request failed');
+  }
+}
+
 export default function LibrarySettings() {
   // Repaints on a change of appearance or accent: a stack keeps this screen
   // mounted while you are on another one, out of reach of anything else.
   useTheme();
+  const router = useRouter();
   const t = useT();
   const lang = useSettings((s) => s.language);
   const auth = useAuthStore((s) => s.auth);
   const offline = useAuthStore((s) => s.offline);
+  const isLocalProfile = offline && !auth;
   const source = useAuthStore((s) => s.offlineSource);
   const setSource = useAuthStore((s) => s.setOfflineSource);
   const setFolders = useAuthStore((s) => s.setOfflineFolders);
@@ -40,10 +67,36 @@ export default function LibrarySettings() {
   const folders = profileKey ? foldersMap[profileKey] ?? [] : [];
   const disabled = new Set(profileKey ? disabledMap[profileKey] ?? [] : []);
   const enabledCount = folders.filter((f) => !disabled.has(f.id)).length;
+  const syncStorageKey = profileKey ? `resonus.lastLibrarySync:${profileKey}` : null;
+
+  const [syncing, setSyncing] = useState(false);
+  const [lastSyncAt, setLastSyncAt] = useState<number | null>(null);
+  const [triggeringScan, setTriggeringScan] = useState(false);
+  const [scanErrorText, setScanErrorText] = useState<string | null>(null);
+  const [rescanning, setRescanning] = useState(false);
+  const openSource = useRef<() => void>(() => {});
 
   useEffect(() => {
-    if (auth) void useLibraries.getState().load(auth);
-  }, [auth]);
+    if (auth && !offline) void useLibraries.getState().load(auth);
+  }, [auth, offline]);
+
+  useEffect(() => {
+    if (!syncStorageKey) {
+      setLastSyncAt(null);
+      return;
+    }
+    let alive = true;
+    void getItem(syncStorageKey)
+      .then((raw) => {
+        if (!alive || !raw) return;
+        const parsed = Number(raw);
+        if (Number.isFinite(parsed) && parsed > 0) setLastSyncAt(parsed);
+      })
+      .catch(() => {});
+    return () => {
+      alive = false;
+    };
+  }, [syncStorageKey]);
 
   function toggleLibrary(id: string, enabled: boolean) {
     if (!auth) return;
@@ -54,9 +107,6 @@ export default function LibrarySettings() {
     }
     setEnabled(auth, id, enabled);
   }
-
-  const [rescanning, setRescanning] = useState(false);
-  const openSource = useRef<() => void>(() => {});
 
   async function chooseFolder() {
     const uri = await pickFolder();
@@ -102,13 +152,25 @@ export default function LibrarySettings() {
 
   async function rescanNow() {
     if (rescanning) return;
+    if (source?.mode === 'device') {
+      const granted = await ensureAudioPermission();
+      if (!granted) {
+        appendPlaybackLog('[local-scan] Audio permission denied (READ_MEDIA_AUDIO)');
+        toast(t('We need permission to read your device music.'));
+        return;
+      }
+    }
     setRescanning(true);
     toast(t('Rescanning your music…'));
+    appendPlaybackLog('[local-scan] Starting local library rescan');
     try {
       await rescanLocal();
-      queryClient.invalidateQueries();
+      await queryClient.invalidateQueries();
+      appendPlaybackLog('[local-scan] Local library updated');
       toast(t('Library updated'));
-    } catch {
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : String(e);
+      appendPlaybackLog(`[local-scan] Rescan failed: ${msg}`);
       toast(t("Couldn't rescan"));
     } finally {
       setRescanning(false);
@@ -118,19 +180,101 @@ export default function LibrarySettings() {
   const { data: info } = useQuery({
     queryKey: ['localInfo'],
     queryFn: () => localInfo(),
-    enabled: offline && !auth,
+    enabled: isLocalProfile,
   });
 
-  const { scan, songs, refetch: refetchScan } = useServerSongs(true);
+  const {
+    scan,
+    songs,
+    error: scanQueryError,
+    displayState,
+    refetch: refetchScan,
+  } = useServerSongs(!isLocalProfile);
+
+  const queryErrorText = (() => {
+    if (displayState !== 'error' || !scanQueryError) return null;
+    const cls = classifyScanError(scanQueryError);
+    const reason = localizedScanError(t, cls);
+    return cls.detail && cls.detail !== reason ? `${reason}: ${cls.detail}` : reason;
+  })();
+
+  const shownScanError = scanErrorText ?? queryErrorText;
+
+  const scanStatusValue = (() => {
+    const itemsSuffix =
+      songs != null && songs > 0 ? ` · ${t('{n} items', { n: formatCount(songs, lang) })}` : '';
+    switch (displayState) {
+      case 'loading':
+        return t('Checking…');
+      case 'scanning':
+        return t('Scanning…');
+      case 'offline':
+        return t('Offline');
+      case 'no_permission':
+        return `${t('No admin permission')}${itemsSuffix}`;
+      case 'unsupported':
+        return t('Unsupported');
+      case 'error':
+        return t('Unavailable');
+      case 'idle':
+        return `${t('Idle')}${itemsSuffix}`;
+    }
+  })();
+
+  async function syncLibraryNow() {
+    if (!auth || syncing || offline) return;
+    setSyncing(true);
+    appendPlaybackLog('[library-sync] Starting library cache refresh');
+    try {
+      await queryClient.invalidateQueries();
+      await useLibraries.getState().load(auth);
+      await refetchScan();
+      const now = Date.now();
+      setLastSyncAt(now);
+      if (syncStorageKey) {
+        await setItem(syncStorageKey, String(now));
+      }
+      appendPlaybackLog('[library-sync] Library cache refreshed');
+      toast(t('Library synced'));
+    } catch (e) {
+      const cls = classifyScanError(e);
+      const reason = localizedScanError(t, cls);
+      appendPlaybackLog(
+        `[library-sync] [${cls.kind}]${cls.code ? ` (code ${cls.code})` : ''} ${cls.detail}`,
+      );
+      toast(reason, {
+        label: t('Details'),
+        run: () => router.push('/settings/audio-engine'),
+      });
+    } finally {
+      setSyncing(false);
+    }
+  }
 
   async function scanNow() {
-    if (!auth) return;
+    if (!auth || triggeringScan || offline) return;
+    setTriggeringScan(true);
+    setScanErrorText(null);
+    appendPlaybackLog('[library-scan] Triggering server library scan');
     try {
       await startScan(auth);
+      appendPlaybackLog('[library-scan] Server scan started');
       toast(t('Scan started'));
-      setTimeout(() => refetchScan(), 1500);
-    } catch {
-      toast(t("Couldn't start the scan"));
+      setTimeout(() => void refetchScan(), 1500);
+    } catch (e) {
+      const cls = classifyScanError(e);
+      const reason = localizedScanError(t, cls);
+      const fullDetail = cls.detail && cls.detail !== reason ? `${reason}: ${cls.detail}` : reason;
+      appendPlaybackLog(
+        `[library-scan] [${cls.kind}]${cls.code ? ` (code ${cls.code})` : ''} ${cls.detail}`,
+      );
+      setScanErrorText(fullDetail);
+      toast(reason, {
+        label: t('Details'),
+        run: () => router.push('/settings/audio-engine'),
+      });
+    } finally {
+      setTriggeringScan(false);
     }
   }
 
@@ -140,9 +284,9 @@ export default function LibrarySettings() {
   }
 
   return (
-    <SettingsPage title={offline ? t('Local music') : t('Library')}>
+    <SettingsPage title={isLocalProfile ? t('Local music') : t('Library')}>
       <SettingsScroll>
-        {offline ? (
+        {isLocalProfile ? (
           <>
             <Field
               label={t('Source')}
@@ -193,20 +337,49 @@ export default function LibrarySettings() {
           </>
         ) : (
           <>
-            {/* The first title sticks to the header (no section margin). */}
-            <Text style={[settingsStyles.sectionTitle, { marginTop: 0 }]}>{t('Scan')}</Text>
-            {/* One card: what the server has, when it last looked, and the
-                button to make it look again. Two loose boxes over an empty
-                screen read as two unrelated things. */}
+            {/* Section 1: App cache refresh — works for all accounts (no admin needed). */}
+            <Text style={[settingsStyles.sectionTitle, { marginTop: 0 }]}>{t('Library sync')}</Text>
             <SettingsGroup>
               <Field
-                label={t('Scan status')}
-                value={scan?.scanning ? t('Scanning…') : songs == null ? '…' : t('{n} items', { n: formatCount(songs, lang) })}
+                label={t('Sync status')}
+                value={
+                  syncing
+                    ? t('Syncing…')
+                    : offline
+                      ? t('Offline')
+                      : lastSyncAt
+                        ? formatDateTime(lastSyncAt, lang)
+                        : t('Never synced')
+                }
               />
+              <SettingRow
+                icon="refresh"
+                label={syncing ? t('Syncing library…') : t('Sync library')}
+                description={t('Refresh albums, artists, songs, and playlists from server')}
+                disabled={syncing || offline}
+                onPress={syncLibraryNow}
+              />
+            </SettingsGroup>
+
+            {/* Section 2: Backend media folder scan — may require admin privileges. */}
+            <Text style={settingsStyles.sectionTitle}>{t('Server scan')}</Text>
+            <SettingsGroup>
+              <Field label={t('Scan status')} value={scanStatusValue} />
               {scan?.lastScan && !scan.scanning && Number.isFinite(Date.parse(scan.lastScan)) ? (
                 <Field label={t('Last scan')} value={formatDateTime(Date.parse(scan.lastScan), lang)} />
               ) : null}
-              <SettingRow icon="refresh" label={t('Scan now')} onPress={scanNow} />
+              {shownScanError ? (
+                <Text style={sheetStyles.errorNote} numberOfLines={3}>
+                  {shownScanError}
+                </Text>
+              ) : null}
+              <SettingRow
+                icon="server-outline"
+                label={triggeringScan ? t('Starting server scan…') : t('Trigger server scan')}
+                description={t('Ask the server to re-index its media folders (may require admin)')}
+                disabled={triggeringScan || offline}
+                onPress={scanNow}
+              />
             </SettingsGroup>
 
             {folders.length >= 2 ? (
@@ -274,4 +447,11 @@ const sheetStyles = themed((colors) => ({
   },
   optionTitle: { color: colors.text, fontSize: fontSize.md, fontWeight: '500' },
   optionSub: { color: colors.textSecondary, fontSize: fontSize.sm, marginTop: 2 },
+  errorNote: {
+    color: colors.danger,
+    fontSize: fontSize.xs,
+    lineHeight: 16,
+    paddingHorizontal: spacing.lg,
+    paddingBottom: spacing.sm,
+  },
 }));

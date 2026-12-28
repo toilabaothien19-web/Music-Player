@@ -5,7 +5,7 @@
      `src/i18n/context.jsonc`, and where a string shows up is read off the
      code, so both are fixed at the source and this page follows. -->
 
-Every string the app can show, under the screen it shows up on. 1271 of them.
+Every string the app can show, under the screen it shows up on. 1293 of them.
 The second column is only filled in where the English is ambiguous on its own.
 If one tripped you up and the column is empty, that is worth telling us, and
 the answer goes into `src/i18n/context.jsonc` where the next translator of the
@@ -867,6 +867,7 @@ you are actually typing into, which is easier than reading it here.
 | `Profiles` | Title of the sheet listing saved profiles. |
 | `Quick grid` | The grid of shortcut tiles on Home |
 | `Remove profile?` | Dialog title: take a saved account off this phone |
+| `Scan now` | Ask the server to look for new music |
 | `Scrobbling, Discord` |  |
 | `Search settings` |  |
 | `Sections` | Tab of Settings › Home & tabs: the rows of Home (Discover, Radios, Playlists…), their order, and the artist radios |
@@ -1155,36 +1156,58 @@ you are actually typing into, which is easier than reading it here.
 | `{n} items` | How many things the server's scan has found so far |
 | `Add another folder` | Adds one more phone folder to the local profile's list |
 | `All the music on your device.` | The line under `Scan the whole phone` |
+| `Ask the server to re-index its media folders (may require admin)` | The line under “Last scan”, explaining it |
+| `Authentication error (check server credentials)` |  |
 | `Change source` | The music source (which server, or local). Not source code |
+| `Checking…` |  |
 | `Choose a folder (recommended)` | One of the two ways to find the phone's own music: point at a folder |
 | `Choose which libraries appear across the app.` |  |
 | `Clear temporary data` | Throw away what was remembered from the server. Downloads are not touched |
+| `Could not reach server` |  |
 | `Couldn't rescan` | Toast: going through the phone's own files failed |
-| `Couldn't start the scan` | Toast: the server refused to start a scan |
 | `Device` | In offline mode, where the phone's own music is read from: the whole device, as opposed to `Folder`, one folder you picked. Not a server library |
 | `Folder` | A folder of playlists, under its name in Your library. Also, in offline mode, the folder the phone's own music is read from |
+| `Idle` |  |
 | `Keep at least one folder` | Refusing to remove the last folder of a local profile, which would leave it with no music |
 | `Keep at least one library on` | Toast: at least one of the server's libraries has to stay ticked |
 | `Last scan` | When the server last looked for new music in its folders. A date follows |
 | `Libraries` | Section header over the server's libraries, when it has more than one |
 | `Library` | The settings section, and a folder in the car |
+| `Library sync` |  |
+| `Library synced` |  |
 | `Library updated` | Toast after the phone finished going through its own files |
 | `Local music` | Music stored on the phone itself |
 | `Music folders` | Settings > Local music: the list of phone folders the local profile reads its music from |
+| `Never synced` |  |
+| `No admin permission` |  |
 | `Only the music in the folder you choose.` | The line under `Choose a folder (recommended)` |
+| `Refresh albums, artists, songs, and playlists from server` |  |
 | `Rescan` | Trigger the server's library scan again |
 | `Rescanning your music…` | The phone is going through its own files again, offline |
-| `Scan` | Trigger the server's library scan |
-| `Scan now` | Ask the server to look for new music |
+| `Scan request failed` |  |
+| `Scan request timed out` |  |
 | `Scan started` | Toast: the server is now looking for new music |
 | `Scan status` | How the server's library scan is going |
 | `Scan the whole phone` | The other way: look everywhere for audio files |
 | `Scanning…` | The server is looking for new music right now |
+| `Server denied scan (HTTP 403: admin permission required)` |  |
+| `Server does not support remote library scan` |  |
+| `Server error while starting scan (HTTP 5xx)` |  |
+| `Server is offline` |  |
+| `Server scan` |  |
 | `Source` | The music source (which server, or local). Not source code |
 | `Source updated` | Toast after changing where music is read from |
+| `Starting server scan…` |  |
 | `Storage` | Section header over the cache |
+| `Sync library` |  |
+| `Sync status` |  |
+| `Syncing library…` |  |
+| `Syncing…` |  |
 | `Temporary data cleared` | Toast: what was remembered from the server was thrown away. Downloads are untouched |
 | `That folder is already there` | The folder just picked is already in the local profile's list |
+| `Trigger server scan` |  |
+| `Unavailable` |  |
+| `Unsupported` |  |
 | `We need permission to read your device music.` | Android has not granted access to the phone's files yet |
 | `Where should we get your music?` | Heading when choosing where the phone's own music is read from |
 

@@ -682,6 +682,14 @@ export const SETTINGS_INDEX: SettingEntry[] = [
     "path": []
   },
   {
+    "label": "Details",
+    "screen": "library",
+    "root": "library",
+    "path": [
+      "Library"
+    ]
+  },
+  {
     "label": "Add another folder",
     "screen": "library",
     "root": "library",
@@ -699,14 +707,6 @@ export const SETTINGS_INDEX: SettingEntry[] = [
   },
   {
     "label": "Clear temporary data",
-    "screen": "library",
-    "root": "library",
-    "path": [
-      "Library"
-    ]
-  },
-  {
-    "label": "Scan now",
     "screen": "library",
     "root": "library",
     "path": [
