@@ -2,7 +2,7 @@
  * Mobile-friendly visual rule builder modal for creating/editing Smart Playlists.
  * Live-evaluates matching track count against the current unified song pool.
  */
-import { useMemo, useState } from 'react';
+import { useState } from 'react';
 import {
   Modal,
   Pressable,
@@ -164,31 +164,22 @@ function SmartPlaylistEditorForm({
     initial ? (initial.limit ? String(initial.limit) : '') : '100',
   );
 
-  const initialId = initial?.id ?? 'preview';
-  const initialAutoCache = initial?.autoCache ?? false;
-  const initialMaxCacheMb = initial?.maxCacheMb ?? 1024;
+  const parsedLimit = parseInt(limitText, 10);
+  const draft: SmartPlaylist = {
+    id: initial?.id ?? 'preview',
+    name: name.trim() || t('Smart playlist'),
+    matchMode,
+    rules,
+    sortBy,
+    sortDir,
+    limit: Number.isFinite(parsedLimit) && parsedLimit > 0 ? parsedLimit : undefined,
+    autoCache: initial?.autoCache ?? false,
+    maxCacheMb: initial?.maxCacheMb ?? 1024,
+    createdAt: 0,
+    updatedAt: 0,
+  };
 
-  const draft = useMemo<SmartPlaylist>(() => {
-    const parsedLimit = parseInt(limitText, 10);
-    return {
-      id: initialId,
-      name: name.trim() || t('Smart playlist'),
-      matchMode,
-      rules,
-      sortBy,
-      sortDir,
-      limit: Number.isFinite(parsedLimit) && parsedLimit > 0 ? parsedLimit : undefined,
-      autoCache: initialAutoCache,
-      maxCacheMb: initialMaxCacheMb,
-      createdAt: 0,
-      updatedAt: 0,
-    };
-  }, [initialId, initialAutoCache, initialMaxCacheMb, name, matchMode, rules, sortBy, sortDir, limitText, t]);
-
-  const matchCount = useMemo(
-    () => evaluateSmartPlaylist(draft, songPool, { primaryServerKey }).length,
-    [draft, songPool, primaryServerKey],
-  );
+  const matchCount = evaluateSmartPlaylist(draft, songPool, { primaryServerKey }).length;
 
   const updateRule = (id: string, patch: Partial<SmartRule>) => {
     setRules((prev) =>
