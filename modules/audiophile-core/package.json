@@ -1,0 +1,7 @@
+{
+  "name": "audiophile-core",
+  "version": "0.1.0",
+  "description": "Rust-backed UAPP Direct USB Audio (UAC1/UAC2) and Multi-Output + 64-bit DSP engine for Android (local Expo module)",
+  "main": "index.ts",
+  "private": true
+}

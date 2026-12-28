@@ -1,0 +1,413 @@
+//! Android JNI bridge connecting `expo.modules.audiophilecore.NativeAudioCore` to `AudioEngine`
+//! and forwarding Kotlin AudioTrack bridge calls (`DirectAudioTrackBridge` / `CompatAudioTrackBridge`).
+
+#[cfg(target_os = "android")]
+mod android {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+
+    use jni::objects::{GlobalRef, JByteArray, JClass, JString, JValue};
+    use jni::sys::{jboolean, jdouble, jfloat, jint, jlong, jstring, JNI_TRUE};
+    use jni::{JNIEnv, JavaVM};
+
+    use crate::dsp::{FilterType, PeqFilterSpec};
+    use crate::engine::AudioEngine;
+    use crate::sink::OutputMode;
+
+    static ENGINE: OnceLock<AudioEngine> = OnceLock::new();
+    static JVM: OnceLock<JavaVM> = OnceLock::new();
+    static BRIDGE_CLASS: OnceLock<Mutex<Option<GlobalRef>>> = OnceLock::new();
+
+    fn engine() -> &'static AudioEngine {
+        ENGINE.get_or_init(AudioEngine::new)
+    }
+
+    fn get_string(env: &mut JNIEnv, s: JString) -> String {
+        env.get_string(&s).map(|v| v.into()).unwrap_or_default()
+    }
+
+    fn parse_headers(json: &str) -> HashMap<String, String> {
+        if json.trim().is_empty() {
+            return HashMap::new();
+        }
+        serde_json::from_str(json).unwrap_or_default()
+    }
+
+    fn with_bridge<F, R>(default: R, f: F) -> R
+    where
+        F: FnOnce(&mut JNIEnv, &GlobalRef) -> jni::errors::Result<R>,
+    {
+        let Some(vm) = JVM.get() else {
+            return default;
+        };
+        let Some(cell) = BRIDGE_CLASS.get() else {
+            return default;
+        };
+        let Ok(guard) = cell.lock() else {
+            return default;
+        };
+        let Some(cls_ref) = guard.as_ref() else {
+            return default;
+        };
+        let Ok(mut env) = vm.attach_current_thread() else {
+            return default;
+        };
+        f(&mut env, cls_ref).unwrap_or(default)
+    }
+
+    pub fn emit_playback_state(playing: bool, pos_ms: u64, dur_ms: u64, ended: bool) {
+        with_bridge((), |env, cls| {
+            let cls_obj: &JClass = cls.as_obj().into();
+            env.call_static_method(
+                cls_obj,
+                "onNativePlaybackState",
+                "(ZJJZ)V",
+                &[
+                    JValue::Bool(if playing { 1 } else { 0 }),
+                    JValue::Long(pos_ms as i64),
+                    JValue::Long(dur_ms as i64),
+                    JValue::Bool(if ended { 1 } else { 0 }),
+                ],
+            )?;
+            Ok(())
+        });
+    }
+
+    pub fn emit_track_transition(next_uri: &str) {
+        with_bridge((), |env, cls| {
+            let cls_obj: &JClass = cls.as_obj().into();
+            let j_uri = env.new_string(next_uri)?;
+            env.call_static_method(
+                cls_obj,
+                "onNativeTrackTransition",
+                "(Ljava/lang/String;)V",
+                &[JValue::Object(&j_uri)],
+            )?;
+            Ok(())
+        });
+    }
+
+    pub fn direct_audio_track_open(
+        sample_rate: i32,
+        channels: i32,
+        bit_depth: i32,
+        bit_perfect: bool,
+    ) -> i32 {
+        with_bridge(-1, |env, cls| {
+            let cls_obj: &JClass = cls.as_obj().into();
+            let res = env.call_static_method(
+                cls_obj,
+                "directOpen",
+                "(IIIZ)I",
+                &[
+                    JValue::Int(sample_rate),
+                    JValue::Int(channels),
+                    JValue::Int(bit_depth),
+                    JValue::Bool(if bit_perfect { 1 } else { 0 }),
+                ],
+            )?;
+            Ok(res.i().unwrap_or(-1))
+        })
+    }
+
+    pub fn direct_audio_track_write(samples: &[i32]) -> i32 {
+        with_bridge(-1, |env, cls| {
+            let cls_obj: &JClass = cls.as_obj().into();
+            let arr = env.new_int_array(samples.len() as i32)?;
+            env.set_int_array_region(&arr, 0, samples)?;
+            let res = env.call_static_method(
+                cls_obj,
+                "directWrite",
+                "([I)I",
+                &[JValue::Object(&arr)],
+            )?;
+            Ok(res.i().unwrap_or(-1))
+        })
+    }
+
+    pub fn direct_audio_track_pause() {
+        with_bridge((), |env, cls| {
+            let cls_obj: &JClass = cls.as_obj().into();
+            env.call_static_method(cls_obj, "directPause", "()V", &[])?;
+            Ok(())
+        });
+    }
+
+    pub fn direct_audio_track_close() {
+        with_bridge((), |env, cls| {
+            let cls_obj: &JClass = cls.as_obj().into();
+            env.call_static_method(cls_obj, "directClose", "()V", &[])?;
+            Ok(())
+        });
+    }
+
+    pub fn compat_audio_track_open(sample_rate: i32, channels: i32, bit_depth: i32) -> i32 {
+        with_bridge(-1, |env, cls| {
+            let cls_obj: &JClass = cls.as_obj().into();
+            let res = env.call_static_method(
+                cls_obj,
+                "compatOpen",
+                "(III)I",
+                &[
+                    JValue::Int(sample_rate),
+                    JValue::Int(channels),
+                    JValue::Int(bit_depth),
+                ],
+            )?;
+            Ok(res.i().unwrap_or(-1))
+        })
+    }
+
+    pub fn compat_audio_track_write(samples: &[i32]) -> i32 {
+        with_bridge(-1, |env, cls| {
+            let cls_obj: &JClass = cls.as_obj().into();
+            let arr = env.new_int_array(samples.len() as i32)?;
+            env.set_int_array_region(&arr, 0, samples)?;
+            let res = env.call_static_method(
+                cls_obj,
+                "compatWrite",
+                "([I)I",
+                &[JValue::Object(&arr)],
+            )?;
+            Ok(res.i().unwrap_or(-1))
+        })
+    }
+
+    pub fn compat_audio_track_pause() {
+        with_bridge((), |env, cls| {
+            let cls_obj: &JClass = cls.as_obj().into();
+            env.call_static_method(cls_obj, "compatPause", "()V", &[])?;
+            Ok(())
+        });
+    }
+
+    pub fn compat_audio_track_close() {
+        with_bridge((), |env, cls| {
+            let cls_obj: &JClass = cls.as_obj().into();
+            env.call_static_method(cls_obj, "compatClose", "()V", &[])?;
+            Ok(())
+        });
+    }
+
+    #[no_mangle]
+    pub extern "system" fn Java_expo_modules_audiophilecore_NativeAudioCore_nativeInit(
+        env: JNIEnv,
+        class: JClass,
+    ) {
+        android_logger::init_once(
+            android_logger::Config::default()
+                .with_max_level(log::LevelFilter::Info)
+                .with_tag("AudiophileCore"),
+        );
+        if let Ok(vm) = env.get_java_vm() {
+            let _ = JVM.set(vm);
+        }
+        if let Ok(global) = env.new_global_ref(class) {
+            let cell = BRIDGE_CLASS.get_or_init(|| Mutex::new(None));
+            if let Ok(mut g) = cell.lock() {
+                *g = Some(global);
+            }
+        }
+        let _ = engine();
+    }
+
+    #[no_mangle]
+    pub extern "system" fn Java_expo_modules_audiophilecore_NativeAudioCore_nativeAttachUsbDac(
+        mut env: JNIEnv,
+        _class: JClass,
+        fd: jint,
+        raw_desc: JByteArray,
+        device_name: JString,
+    ) -> jstring {
+        let bytes = env.convert_byte_array(&raw_desc).unwrap_or_default();
+        let name = get_string(&mut env, device_name);
+        let json = match engine().attach_usb_dac(fd, bytes, name) {
+            Ok(ok) => ok,
+            Err(e) => serde_json::json!({ "error": e }).to_string(),
+        };
+        env.new_string(json).unwrap().into_raw()
+    }
+
+    #[no_mangle]
+    pub extern "system" fn Java_expo_modules_audiophilecore_NativeAudioCore_nativeDetachUsbDac(
+        _env: JNIEnv,
+        _class: JClass,
+    ) {
+        engine().detach_usb_dac();
+    }
+
+    #[no_mangle]
+    pub extern "system" fn Java_expo_modules_audiophilecore_NativeAudioCore_nativeSetOutputMode(
+        mut env: JNIEnv,
+        _class: JClass,
+        mode: JString,
+    ) {
+        let m = OutputMode::parse(&get_string(&mut env, mode));
+        engine().set_output_mode(m);
+    }
+
+    #[no_mangle]
+    pub extern "system" fn Java_expo_modules_audiophilecore_NativeAudioCore_nativePlay(
+        mut env: JNIEnv,
+        _class: JClass,
+        uri: JString,
+        headers_json: JString,
+    ) -> jstring {
+        let u = get_string(&mut env, uri);
+        let h = parse_headers(&get_string(&mut env, headers_json));
+        let err = engine().play(&u, h).err().unwrap_or_default();
+        env.new_string(err).unwrap().into_raw()
+    }
+
+    #[no_mangle]
+    pub extern "system" fn Java_expo_modules_audiophilecore_NativeAudioCore_nativePrepareNext(
+        mut env: JNIEnv,
+        _class: JClass,
+        uri: JString,
+        headers_json: JString,
+    ) -> jstring {
+        let u = get_string(&mut env, uri);
+        let h = parse_headers(&get_string(&mut env, headers_json));
+        let err = engine().prepare_next(&u, h).err().unwrap_or_default();
+        env.new_string(err).unwrap().into_raw()
+    }
+
+    #[no_mangle]
+    pub extern "system" fn Java_expo_modules_audiophilecore_NativeAudioCore_nativePause(
+        _env: JNIEnv,
+        _class: JClass,
+    ) {
+        engine().pause();
+    }
+
+    #[no_mangle]
+    pub extern "system" fn Java_expo_modules_audiophilecore_NativeAudioCore_nativeResume(
+        _env: JNIEnv,
+        _class: JClass,
+    ) {
+        engine().resume();
+    }
+
+    #[no_mangle]
+    pub extern "system" fn Java_expo_modules_audiophilecore_NativeAudioCore_nativeSeekToMs(
+        _env: JNIEnv,
+        _class: JClass,
+        ms: jlong,
+    ) {
+        engine().seek_to_ms(ms.max(0) as u64);
+    }
+
+    #[no_mangle]
+    pub extern "system" fn Java_expo_modules_audiophilecore_NativeAudioCore_nativeSetHardwareVolumeDb(
+        _env: JNIEnv,
+        _class: JClass,
+        db: jfloat,
+    ) {
+        engine().set_hardware_volume_db(db);
+    }
+
+    #[no_mangle]
+    pub extern "system" fn Java_expo_modules_audiophilecore_NativeAudioCore_nativeSetBitPerfect(
+        _env: JNIEnv,
+        _class: JClass,
+        enabled: jboolean,
+    ) {
+        engine().set_bit_perfect(enabled == JNI_TRUE);
+    }
+
+    #[no_mangle]
+    pub extern "system" fn Java_expo_modules_audiophilecore_NativeAudioCore_nativeSetPeqFilters(
+        mut env: JNIEnv,
+        _class: JClass,
+        enabled: jboolean,
+        preamp_db: jdouble,
+        filters_json: JString,
+    ) {
+        let json = get_string(&mut env, filters_json);
+        let parsed: Vec<serde_json::Value> = serde_json::from_str(&json).unwrap_or_default();
+        let filters: Vec<PeqFilterSpec> = parsed
+            .into_iter()
+            .filter_map(|v| {
+                let ty = FilterType::from_apo_code(v.get("type")?.as_str()?)?;
+                Some(PeqFilterSpec {
+                    enabled: v.get("enabled").and_then(|x| x.as_bool()).unwrap_or(true),
+                    filter_type: ty,
+                    freq_hz: v.get("freq")?.as_f64()?,
+                    gain_db: v.get("gain").and_then(|x| x.as_f64()).unwrap_or(0.0),
+                    q: v.get("q").and_then(|x| x.as_f64()).unwrap_or(0.707),
+                })
+            })
+            .collect();
+        engine().set_peq(enabled == JNI_TRUE, preamp_db, filters);
+    }
+
+    #[no_mangle]
+    pub extern "system" fn Java_expo_modules_audiophilecore_NativeAudioCore_nativeImportAutoEq(
+        mut env: JNIEnv,
+        _class: JClass,
+        preset_text: JString,
+    ) -> jstring {
+        let text = get_string(&mut env, preset_text);
+        let out = match engine().import_autoeq_preset(&text) {
+            Ok(json) => json,
+            Err(e) => serde_json::json!({ "error": e }).to_string(),
+        };
+        env.new_string(out).unwrap().into_raw()
+    }
+
+    #[no_mangle]
+    pub extern "system" fn Java_expo_modules_audiophilecore_NativeAudioCore_nativeSetReplayGain(
+        _env: JNIEnv,
+        _class: JClass,
+        track_gain_db: jdouble,
+        preamp_db: jdouble,
+    ) {
+        engine().set_replay_gain(track_gain_db, preamp_db);
+    }
+
+    #[no_mangle]
+    pub extern "system" fn Java_expo_modules_audiophilecore_NativeAudioCore_nativeSetChannelBalance(
+        _env: JNIEnv,
+        _class: JClass,
+        balance: jdouble,
+    ) {
+        engine().set_channel_balance(balance);
+    }
+
+    #[no_mangle]
+    pub extern "system" fn Java_expo_modules_audiophilecore_NativeAudioCore_nativeSetTargetSampleRate(
+        _env: JNIEnv,
+        _class: JClass,
+        sample_rate: jint,
+    ) {
+        engine().set_target_sample_rate(sample_rate.max(0) as u32);
+    }
+
+    #[no_mangle]
+    pub extern "system" fn Java_expo_modules_audiophilecore_NativeAudioCore_nativePlayTestTone(
+        _env: JNIEnv,
+        _class: JClass,
+        enabled: jboolean,
+    ) {
+        let _ = engine().play_test_tone(enabled == JNI_TRUE);
+    }
+
+    #[no_mangle]
+    pub extern "system" fn Java_expo_modules_audiophilecore_NativeAudioCore_nativeGetSignalPath(
+        env: JNIEnv,
+        _class: JClass,
+    ) -> jstring {
+        env.new_string(engine().signal_path_json()).unwrap().into_raw()
+    }
+
+    #[no_mangle]
+    pub extern "system" fn Java_expo_modules_audiophilecore_NativeAudioCore_nativeGetDiagnostics(
+        env: JNIEnv,
+        _class: JClass,
+    ) -> jstring {
+        env.new_string(engine().diagnostics_json()).unwrap().into_raw()
+    }
+}
+
+#[cfg(target_os = "android")]
+pub use android::*;

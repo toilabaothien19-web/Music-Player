@@ -1,0 +1,328 @@
+package expo.modules.audiophilecore
+
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
+import expo.modules.kotlin.Promise
+import expo.modules.kotlin.modules.Module
+import expo.modules.kotlin.modules.ModuleDefinition
+import org.json.JSONArray
+import org.json.JSONObject
+
+class AudiophileCoreModule : Module() {
+  private var volumeStore: DacVolumeStore? = null
+  private var usbManager: UsbDacManager? = null
+  private var lastTitle: String = "Resonus"
+  private var lastArtist: String = "Audiophile Engine"
+
+  override fun definition() = ModuleDefinition {
+    Name("AudiophileCore")
+
+    Events(
+      "onPlaybackStateChange",
+      "onTrackTransition",
+      "onDacStateChange",
+      "onError",
+    )
+
+    OnCreate {
+      val ctx = appContext.reactContext ?: return@OnCreate
+      NativeAudioCore.ensureContext(ctx)
+      val store = DacVolumeStore(ctx)
+      volumeStore = store
+
+      usbManager = UsbDacManager(ctx, store) { attached, connected, dacInfo, reason ->
+        sendEvent(
+          "onDacStateChange",
+          mapOf(
+            "attached" to attached,
+            "connected" to connected,
+            "dac" to dacInfo,
+            "reason" to reason,
+          ),
+        )
+      }.also { it.register() }
+
+      NativeAudioCore.playbackStateListener = { playing, posMs, durMs, ended ->
+        sendEvent(
+          "onPlaybackStateChange",
+          mapOf(
+            "isPlaying" to playing,
+            "positionMs" to posMs.toDouble(),
+            "durationMs" to durMs.toDouble(),
+            "ended" to ended,
+          ),
+        )
+      }
+
+      NativeAudioCore.trackTransitionListener = { nextUri ->
+        sendEvent(
+          "onTrackTransition",
+          mapOf("uri" to nextUri),
+        )
+      }
+    }
+
+    OnDestroy {
+      usbManager?.disconnect()
+      usbManager?.unregister()
+      usbManager = null
+      NativeAudioCore.playbackStateListener = null
+      NativeAudioCore.trackTransitionListener = null
+    }
+
+    Function("isNativeAvailable") {
+      NativeAudioCore.isLoaded
+    }
+
+    Function("detectDac") {
+      usbManager?.listAudioDacs() ?: emptyList<Map<String, Any?>>()
+    }
+
+    AsyncFunction("connectDac") { vidPid: String?, promise: Promise ->
+      val mgr = usbManager
+      if (mgr == null) {
+        promise.resolve(null)
+        return@AsyncFunction
+      }
+      mgr.connect(vidPid) { info, err ->
+        if (err != null) {
+          sendEvent("onError", mapOf("message" to err))
+          promise.resolve(null)
+        } else {
+          promise.resolve(info)
+        }
+      }
+    }
+
+    AsyncFunction("disconnectDac") { promise: Promise ->
+      usbManager?.disconnect()
+      promise.resolve(null)
+    }
+
+    Function("setOutputMode") { mode: String ->
+      if (NativeAudioCore.isLoaded) {
+        NativeAudioCore.nativeSetOutputMode(mode)
+      }
+    }
+
+    AsyncFunction("play") { uri: String, headers: Map<String, String>?, promise: Promise ->
+      if (!NativeAudioCore.isLoaded) {
+        promise.resolve(mapOf("ok" to false, "error" to "Native library libaudio_core.so not loaded"))
+        return@AsyncFunction
+      }
+      val headersJson = JSONObject(headers ?: emptyMap<String, String>()).toString()
+      val err = NativeAudioCore.nativePlay(uri, headersJson)
+      if (err.isEmpty()) {
+        appContext.reactContext?.let {
+          AudiophilePlaybackService.startOrUpdate(it, lastTitle, lastArtist, true)
+        }
+        promise.resolve(mapOf("ok" to true))
+      } else {
+        sendEvent("onError", mapOf("message" to err))
+        promise.resolve(mapOf("ok" to false, "error" to err))
+      }
+    }
+
+    AsyncFunction("prepareNext") { uri: String, headers: Map<String, String>?, promise: Promise ->
+      if (!NativeAudioCore.isLoaded) {
+        promise.resolve(mapOf("ok" to false, "error" to "Native library not loaded"))
+        return@AsyncFunction
+      }
+      val headersJson = JSONObject(headers ?: emptyMap<String, String>()).toString()
+      val err = NativeAudioCore.nativePrepareNext(uri, headersJson)
+      promise.resolve(
+        if (err.isEmpty()) mapOf("ok" to true) else mapOf("ok" to false, "error" to err),
+      )
+    }
+
+    Function("pause") {
+      if (NativeAudioCore.isLoaded) {
+        NativeAudioCore.nativePause()
+      }
+      appContext.reactContext?.let {
+        AudiophilePlaybackService.startOrUpdate(it, lastTitle, lastArtist, false)
+      }
+    }
+
+    Function("resume") {
+      if (NativeAudioCore.isLoaded) {
+        NativeAudioCore.nativeResume()
+      }
+      appContext.reactContext?.let {
+        AudiophilePlaybackService.startOrUpdate(it, lastTitle, lastArtist, true)
+      }
+    }
+
+    Function("seekTo") { ms: Double ->
+      if (NativeAudioCore.isLoaded) {
+        NativeAudioCore.nativeSeekToMs(ms.toLong().coerceAtLeast(0L))
+      }
+    }
+
+    Function("setHardwareVolume") { db: Double ->
+      val clamped = db.toFloat().coerceIn(-127f, 0f)
+      usbManager?.activeVidPid()?.let { vidPid ->
+        volumeStore?.saveVolume(vidPid, clamped)
+      }
+      if (NativeAudioCore.isLoaded) {
+        NativeAudioCore.nativeSetHardwareVolumeDb(clamped)
+      }
+    }
+
+    Function("setBitPerfect") { enabled: Boolean ->
+      if (NativeAudioCore.isLoaded) {
+        NativeAudioCore.nativeSetBitPerfect(enabled)
+      }
+    }
+
+    Function("setPeqFilters") { enabled: Boolean, preampDb: Double, filters: List<Map<String, Any?>> ->
+      if (NativeAudioCore.isLoaded) {
+        val arr = JSONArray()
+        for (f in filters) {
+          arr.put(JSONObject(f))
+        }
+        NativeAudioCore.nativeSetPeqFilters(enabled, preampDb, arr.toString())
+      }
+    }
+
+    AsyncFunction("importAutoEqPreset") { presetText: String, promise: Promise ->
+      if (!NativeAudioCore.isLoaded) {
+        promise.resolve(mapOf("preampDb" to 0.0, "filters" to emptyList<Any>(), "error" to "Native unavailable"))
+        return@AsyncFunction
+      }
+      try {
+        val raw = NativeAudioCore.nativeImportAutoEq(presetText)
+        val obj = JSONObject(raw)
+        if (obj.has("error")) {
+          promise.resolve(mapOf("preampDb" to 0.0, "filters" to emptyList<Any>(), "error" to obj.optString("error")))
+        } else {
+          val filtersJson = obj.optJSONArray("filters") ?: JSONArray()
+          val list = mutableListOf<Map<String, Any>>()
+          for (i in 0 until filtersJson.length()) {
+            val item = filtersJson.getJSONObject(i)
+            list.add(
+              mapOf(
+                "enabled" to item.optBoolean("enabled", true),
+                "type" to item.optString("type", "PK"),
+                "freq" to item.optDouble("freq", 1000.0),
+                "gain" to item.optDouble("gain", 0.0),
+                "q" to item.optDouble("q", 0.707),
+              ),
+            )
+          }
+          promise.resolve(mapOf("preampDb" to obj.optDouble("preampDb", 0.0), "filters" to list))
+        }
+      } catch (t: Throwable) {
+        promise.resolve(mapOf("preampDb" to 0.0, "filters" to emptyList<Any>(), "error" to (t.message ?: "Parse error")))
+      }
+    }
+
+    Function("setReplayGain") { trackGainDb: Double, preampDb: Double ->
+      if (NativeAudioCore.isLoaded) {
+        NativeAudioCore.nativeSetReplayGain(trackGainDb, preampDb)
+      }
+    }
+
+    Function("setChannelBalance") { balance: Double ->
+      if (NativeAudioCore.isLoaded) {
+        NativeAudioCore.nativeSetChannelBalance(balance.coerceIn(-1.0, 1.0))
+      }
+    }
+
+    Function("setTargetSampleRate") { sampleRate: Int ->
+      if (NativeAudioCore.isLoaded) {
+        NativeAudioCore.nativeSetTargetSampleRate(sampleRate.coerceAtLeast(0))
+      }
+    }
+
+    Function("setSafeVolumeOnNewDac") { enabled: Boolean, safeDb: Double ->
+      volumeStore?.configureSafeVolume(enabled, safeDb.toFloat())
+    }
+
+    Function("playTestTone") { enabled: Boolean ->
+      if (NativeAudioCore.isLoaded) {
+        NativeAudioCore.nativePlayTestTone(enabled)
+      }
+    }
+
+    Function("getSignalPath") {
+      if (!NativeAudioCore.isLoaded) {
+        return@Function defaultSignalPath()
+      }
+      parseJsonToMap(NativeAudioCore.nativeGetSignalPath(), defaultSignalPath())
+    }
+
+    Function("getDiagnostics") {
+      if (!NativeAudioCore.isLoaded) {
+        return@Function defaultDiagnostics()
+      }
+      parseJsonToMap(NativeAudioCore.nativeGetDiagnostics(), defaultDiagnostics())
+    }
+
+    Function("copyToClipboard") { text: String ->
+      val ctx = appContext.reactContext ?: return@Function
+      val cb = ctx.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+      cb?.setPrimaryClip(ClipData.newPlainText("UAC Diagnostics", text))
+    }
+
+    Function("updateNotificationMetadata") { title: String, artist: String, isPlaying: Boolean ->
+      lastTitle = title
+      lastArtist = artist
+      appContext.reactContext?.let {
+        AudiophilePlaybackService.startOrUpdate(it, title, artist, isPlaying)
+      }
+    }
+  }
+
+  private fun parseJsonToMap(json: String, fallback: Map<String, Any?>): Map<String, Any?> {
+    return try {
+      val obj = JSONObject(json)
+      val out = mutableMapOf<String, Any?>()
+      val keys = obj.keys()
+      while (keys.hasNext()) {
+        val k = keys.next()
+        out[k] = if (obj.isNull(k)) null else obj.get(k)
+      }
+      out
+    } catch (_: Throwable) {
+      fallback
+    }
+  }
+
+  private fun defaultSignalPath(): Map<String, Any?> = mapOf(
+    "sourceFormat" to "Idle",
+    "sourceSampleRate" to 0,
+    "sourceBitDepth" to 0,
+    "sourceChannels" to 0,
+    "decoder" to "—",
+    "dspStatus" to "Bit-Perfect Bypass (100% DSP Off)",
+    "bitPerfect" to true,
+    "activePeqBands" to 0,
+    "resampled" to false,
+    "outputMode" to "Auto",
+    "outputBackend" to "—",
+    "outputSampleRate" to 0,
+    "outputBitDepth" to 0,
+    "isDop" to false,
+    "isRawDsd" to false,
+    "feedbackHz" to 0.0,
+    "urbErrors" to 0,
+    "underruns" to 0,
+    "isPlaying" to false,
+    "testTone" to false,
+  )
+
+  private fun defaultDiagnostics(): Map<String, Any?> = mapOf(
+    "usbConnected" to false,
+    "usbDeviceName" to "",
+    "uacVersion" to "—",
+    "descriptorTree" to "Native library libaudio_core.so not loaded (build arm64-v8a first).",
+    "feedbackHz" to 0.0,
+    "urbErrors" to 0,
+    "underruns" to 0,
+    "activeAltSetting" to null,
+    "activeEndpoint" to null,
+    "lastError" to "",
+  )
+}

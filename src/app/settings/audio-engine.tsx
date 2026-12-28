@@ -1,0 +1,557 @@
+/**
+ * Settings › Audio Engine & USB DAC:
+ *   - Output mode selector (Auto, USB Exclusive UAPP, Android Direct / Bit-Perfect, AAudio, OpenSL ES, AudioTrack)
+ *   - USB DAC detection, connect/disconnect, auto-switch, hardware volume (dB)
+ *   - Bit-Perfect mode switch (100% DSP bypass)
+ *   - 64-bit Parametric EQ editor + AutoEQ / EqualizerAPO text preset import
+ *   - Channel balance (L/R) & Safe Volume on new DAC
+ *   - Signal Path & Diagnostics (pipeline stages, UAC descriptor tree + Copy log, 440 Hz test tone)
+ */
+import { useEffect, useState } from 'react';
+import { Modal, Pressable, ScrollView, Text, TextInput, View } from 'react-native';
+
+import Icon from '@/components/Icon';
+import {
+  SelectList,
+  SettingRow,
+  SettingsGroup,
+  SettingsPage,
+  SettingsScroll,
+  settingsStyles,
+  SliderRow,
+  SwitchList,
+} from '@/components/SettingsUI';
+import { useT } from '@/i18n';
+import {
+  useAudiophile,
+  type OutputMode,
+  type PeqFilterType,
+} from '@/store/audiophile';
+import { useToast } from '@/store/toast';
+import { fontSize, radius, spacing, themed, useTheme } from '@/theme';
+
+const OUTPUT_MODES: { value: OutputMode; label: string }[] = [
+  { value: 'auto', label: 'Auto' },
+  { value: 'usb_exclusive', label: 'USB Exclusive (UAPP)' },
+  { value: 'android_direct', label: 'Android Direct / Bit-Perfect' },
+  { value: 'aaudio', label: 'AAudio' },
+  { value: 'opensl_es', label: 'OpenSL ES' },
+  { value: 'audio_track', label: 'AudioTrack' },
+];
+
+const SAFE_VOLUMES: { value: number; label: string }[] = [
+  { value: -30, label: '-30 dB' },
+  { value: -24, label: '-24 dB' },
+  { value: -20, label: '-20 dB' },
+  { value: -15, label: '-15 dB' },
+];
+
+const TARGET_RATES: { value: number; label: string }[] = [
+  { value: 0, label: 'Native' },
+  { value: 44100, label: '44.1 kHz' },
+  { value: 48000, label: '48 kHz' },
+  { value: 96000, label: '96 kHz' },
+  { value: 192000, label: '192 kHz' },
+];
+
+const FILTER_TYPES: PeqFilterType[] = ['PK', 'LSC', 'HSC', 'LP', 'HP'];
+
+function formatDb(v: number): string {
+  return `${v > 0 ? '+' : ''}${v.toFixed(1)} dB`;
+}
+
+function formatBalance(v: number): string {
+  if (Math.abs(v) < 0.01) return 'Center';
+  const pct = Math.round(Math.abs(v) * 100);
+  return v < 0 ? `L ${pct}%` : `R ${pct}%`;
+}
+
+function formatFreq(hz: number): string {
+  return hz >= 1000 ? `${(hz / 1000).toFixed(hz % 1000 === 0 ? 0 : 1)} kHz` : `${Math.round(hz)} Hz`;
+}
+
+export default function AudioEngineSettings() {
+  useTheme();
+  const t = useT();
+  const toast = useToast((s) => s.show);
+
+  const nativeAvailable = useAudiophile((s) => s.nativeAvailable);
+  const outputMode = useAudiophile((s) => s.outputMode);
+  const autoSwitchUsbDac = useAudiophile((s) => s.autoSwitchUsbDac);
+  const bitPerfect = useAudiophile((s) => s.bitPerfect);
+  const peqEnabled = useAudiophile((s) => s.peqEnabled);
+  const peqPreampDb = useAudiophile((s) => s.peqPreampDb);
+  const peqFilters = useAudiophile((s) => s.peqFilters);
+  const channelBalance = useAudiophile((s) => s.channelBalance);
+  const targetSampleRate = useAudiophile((s) => s.targetSampleRate);
+  const safeVolumeOnNewDac = useAudiophile((s) => s.safeVolumeOnNewDac);
+  const safeVolumeDb = useAudiophile((s) => s.safeVolumeDb);
+  const detectedDacs = useAudiophile((s) => s.detectedDacs);
+  const connectedDac = useAudiophile((s) => s.connectedDac);
+  const hardwareVolumeDb = useAudiophile((s) => s.hardwareVolumeDb);
+  const testToneEnabled = useAudiophile((s) => s.testToneEnabled);
+  const signalPath = useAudiophile((s) => s.signalPath);
+  const diagnostics = useAudiophile((s) => s.diagnostics);
+  const lastError = useAudiophile((s) => s.lastError);
+
+  const setOutputMode = useAudiophile((s) => s.setOutputMode);
+  const setAutoSwitchUsbDac = useAudiophile((s) => s.setAutoSwitchUsbDac);
+  const setBitPerfect = useAudiophile((s) => s.setBitPerfect);
+  const setPeqEnabled = useAudiophile((s) => s.setPeqEnabled);
+  const setPeqPreampDb = useAudiophile((s) => s.setPeqPreampDb);
+  const updatePeqBand = useAudiophile((s) => s.updatePeqBand);
+  const addPeqBand = useAudiophile((s) => s.addPeqBand);
+  const removePeqBand = useAudiophile((s) => s.removePeqBand);
+  const resetPeqBands = useAudiophile((s) => s.resetPeqBands);
+  const importAutoEq = useAudiophile((s) => s.importAutoEq);
+  const setChannelBalance = useAudiophile((s) => s.setChannelBalance);
+  const setTargetSampleRate = useAudiophile((s) => s.setTargetSampleRate);
+  const setSafeVolumeOnNewDac = useAudiophile((s) => s.setSafeVolumeOnNewDac);
+  const setHardwareVolumeDb = useAudiophile((s) => s.setHardwareVolumeDb);
+  const detectDacs = useAudiophile((s) => s.detectDacs);
+  const connectDac = useAudiophile((s) => s.connectDac);
+  const disconnectDac = useAudiophile((s) => s.disconnectDac);
+  const toggleTestTone = useAudiophile((s) => s.toggleTestTone);
+  const refreshTelemetry = useAudiophile((s) => s.refreshTelemetry);
+  const copyDiagnosticsLog = useAudiophile((s) => s.copyDiagnosticsLog);
+
+  const [importOpen, setImportOpen] = useState(false);
+  const [presetText, setPresetText] = useState('');
+
+  useEffect(() => {
+    refreshTelemetry();
+    const timer = setInterval(refreshTelemetry, 1000);
+    return () => clearInterval(timer);
+  }, [refreshTelemetry]);
+
+  const handleImport = async () => {
+    const res = await importAutoEq(presetText);
+    if (res.ok) {
+      setImportOpen(false);
+      setPresetText('');
+      toast(t('Imported {n} PEQ filters', { n: res.count }));
+    } else {
+      toast(res.error ?? t('Invalid AutoEQ preset'));
+    }
+  };
+
+  return (
+    <SettingsPage title={t('Audio Engine & USB DAC')}>
+      <SettingsScroll>
+        {!nativeAvailable ? (
+          <View style={styles.noticeBox}>
+            <Text style={styles.noticeText}>
+              {t('Rust audio core binary is not loaded on this build. Settings are saved and will activate automatically on Android arm64-v8a builds.')}
+            </Text>
+          </View>
+        ) : null}
+
+        <Text style={settingsStyles.sectionTitle}>{t('Output mode')}</Text>
+        <SettingsGroup>
+          <SelectList
+            label={t('Audio output')}
+            options={OUTPUT_MODES.map((m) => ({ value: m.value, label: m.label }))}
+            value={outputMode}
+            onChange={setOutputMode}
+          />
+          <SwitchList
+            options={[
+              {
+                label: t('Auto-switch to USB DAC'),
+                value: autoSwitchUsbDac,
+                onChange: setAutoSwitchUsbDac,
+              },
+              {
+                label: t('Bit-Perfect mode'),
+                value: bitPerfect,
+                onChange: setBitPerfect,
+              },
+            ]}
+          />
+        </SettingsGroup>
+        <Text style={settingsStyles.sectionDescription}>
+          {t('Bit-Perfect mode bypasses 100% of DSP, EQ, ReplayGain, and resampling so original audio bits reach the DAC untouched.')}
+        </Text>
+
+        <Text style={settingsStyles.sectionTitle}>{t('USB DAC')}</Text>
+        <SettingsGroup>
+          <SettingRow
+            icon="headset-outline"
+            label={connectedDac ? connectedDac.productName : t('No USB DAC connected')}
+            description={
+              connectedDac
+                ? `${connectedDac.vidPid} · ${connectedDac.uacVersion ?? 'UAC'}`
+                : t('{n} audio devices detected', { n: detectedDacs.length })
+            }
+            onPress={() => {
+              const found = detectDacs();
+              toast(t('{n} audio devices detected', { n: found.length }));
+            }}
+          />
+          <SettingRow
+            icon={connectedDac ? 'close-circle-outline' : 'checkmark-circle-outline'}
+            label={connectedDac ? t('Disconnect USB DAC') : t('Connect USB DAC')}
+            onPress={() => {
+              if (connectedDac) {
+                void disconnectDac();
+              } else {
+                void connectDac(detectedDacs[0]?.vidPid ?? null).then((res) => {
+                  if (res) toast(t('Connected to {name}', { name: res.productName }));
+                  else toast(t('No USB DAC found or permission denied'));
+                });
+              }
+            }}
+          />
+          <SliderRow
+            label={t('Hardware volume')}
+            value={hardwareVolumeDb}
+            min={-96}
+            max={0}
+            step={0.5}
+            formatValue={formatDb}
+            disabled={!connectedDac}
+            onChange={setHardwareVolumeDb}
+          />
+          <SwitchList
+            options={[
+              {
+                label: t('Safe volume on new DAC'),
+                value: safeVolumeOnNewDac,
+                onChange: (on) => setSafeVolumeOnNewDac(on),
+              },
+            ]}
+          />
+          <SelectList
+            label={t('Initial safe level')}
+            options={SAFE_VOLUMES}
+            value={safeVolumeDb}
+            disabled={!safeVolumeOnNewDac}
+            onChange={(db) => setSafeVolumeOnNewDac(safeVolumeOnNewDac, db)}
+          />
+        </SettingsGroup>
+
+        <Text style={settingsStyles.sectionTitle}>{t('64-bit DSP & Parametric EQ')}</Text>
+        <SettingsGroup>
+          <SwitchList
+            options={[
+              {
+                label: t('Parametric EQ'),
+                value: peqEnabled,
+                onChange: setPeqEnabled,
+              },
+            ]}
+          />
+          <SelectList
+            label={t('Target sample rate')}
+            options={TARGET_RATES}
+            value={targetSampleRate}
+            disabled={bitPerfect}
+            onChange={setTargetSampleRate}
+          />
+          <SliderRow
+            label={t('Channel balance')}
+            value={channelBalance}
+            min={-1}
+            max={1}
+            step={0.02}
+            formatValue={formatBalance}
+            disabled={bitPerfect}
+            onChange={setChannelBalance}
+          />
+          {Math.abs(channelBalance) > 0.01 ? (
+            <SettingRow
+              icon="radio-outline"
+              label={t('Center balance')}
+              onPress={() => setChannelBalance(0)}
+            />
+          ) : null}
+          <SliderRow
+            label={t('PEQ preamp')}
+            value={peqPreampDb}
+            min={-24}
+            max={12}
+            step={0.5}
+            formatValue={formatDb}
+            disabled={bitPerfect || !peqEnabled}
+            onChange={setPeqPreampDb}
+          />
+          <SettingRow
+            icon="duplicate"
+            label={t('Import AutoEQ preset')}
+            description={t('Paste EqualizerAPO or AutoEQ text')}
+            onPress={() => setImportOpen(true)}
+          />
+        </SettingsGroup>
+
+        {peqEnabled && !bitPerfect ? (
+          <>
+            <Text style={settingsStyles.sectionTitle}>{t('PEQ bands')}</Text>
+            <SettingsGroup>
+              {peqFilters.map((band, i) => (
+                <View key={`${i}-${band.freq}`} style={styles.bandCard}>
+                  <View style={styles.bandHeader}>
+                    <Pressable
+                      onPress={() => updatePeqBand(i, { enabled: !band.enabled })}
+                      style={[styles.pill, band.enabled && styles.pillActive]}
+                    >
+                      <Text style={styles.pillText}>{band.enabled ? 'ON' : 'OFF'}</Text>
+                    </Pressable>
+                    <Pressable
+                      onPress={() => {
+                        const idx = FILTER_TYPES.indexOf(band.type);
+                        const nextType = FILTER_TYPES[(idx + 1) % FILTER_TYPES.length];
+                        updatePeqBand(i, { type: nextType });
+                      }}
+                      style={styles.pill}
+                    >
+                      <Text style={styles.pillText}>{band.type}</Text>
+                    </Pressable>
+                    <Text style={styles.bandSummary}>
+                      {formatFreq(band.freq)} · {formatDb(band.gain)} · Q {band.q.toFixed(2)}
+                    </Text>
+                    <Pressable onPress={() => removePeqBand(i)} hitSlop={8}>
+                      <Icon name="trash-outline" size={18} color="#9CA3AF" />
+                    </Pressable>
+                  </View>
+                  <SliderRow
+                    label={t('Gain')}
+                    value={band.gain}
+                    min={-15}
+                    max={15}
+                    step={0.5}
+                    formatValue={formatDb}
+                    disabled={!band.enabled}
+                    onChange={(g) => updatePeqBand(i, { gain: g })}
+                  />
+                  <SliderRow
+                    label={t('Frequency')}
+                    value={band.freq}
+                    min={20}
+                    max={20000}
+                    step={10}
+                    formatValue={formatFreq}
+                    disabled={!band.enabled}
+                    onChange={(f) => updatePeqBand(i, { freq: f })}
+                  />
+                </View>
+              ))}
+              <SettingRow
+                icon="add-circle-outline"
+                label={t('Add PEQ band')}
+                onPress={addPeqBand}
+              />
+              <SettingRow
+                icon="trash-outline"
+                label={t('Reset PEQ bands')}
+                onPress={resetPeqBands}
+              />
+            </SettingsGroup>
+          </>
+        ) : null}
+
+        <Text style={settingsStyles.sectionTitle}>{t('Signal path & diagnostics')}</Text>
+        <SettingsGroup>
+          <View style={styles.pathContainer}>
+            <Text style={styles.pathRow}>
+              {`Source → ${signalPath.sourceFormat} (${signalPath.sourceSampleRate} Hz / ${signalPath.sourceBitDepth}-bit)`}
+            </Text>
+            <Text style={styles.pathRow}>{`Decoder → ${signalPath.decoder}`}</Text>
+            <Text style={[styles.pathRow, signalPath.bitPerfect && styles.pathBitPerfect]}>
+              {`DSP → ${signalPath.dspStatus}`}
+            </Text>
+            <Text style={styles.pathRow}>{`Output → ${signalPath.outputMode}`}</Text>
+            <Text style={styles.pathRow}>
+              {`Hardware → ${signalPath.outputBackend} · ${signalPath.outputSampleRate} Hz / ${signalPath.outputBitDepth}-bit`}
+            </Text>
+            <Text style={styles.pathMeta}>
+              {`Feedback: ${signalPath.feedbackHz.toFixed(2)} Hz · URB errors: ${signalPath.urbErrors} · Underruns: ${signalPath.underruns}`}
+            </Text>
+            {lastError || diagnostics.lastError ? (
+              <Text style={styles.errorText}>{lastError || diagnostics.lastError}</Text>
+            ) : null}
+          </View>
+          <SettingRow
+            icon={testToneEnabled ? 'volume-high-outline' : 'play-outline'}
+            label={testToneEnabled ? t('Stop 440 Hz test tone') : t('Play 440 Hz test tone')}
+            description={t('Checks DAC hardware output at -12 dBFS')}
+            onPress={() => toggleTestTone(!testToneEnabled)}
+          />
+          <SettingRow
+            icon="duplicate"
+            label={t('Copy diagnostics log')}
+            description={t('Includes signal path and UAC descriptor tree')}
+            onPress={() => {
+              copyDiagnosticsLog();
+              toast(t('Diagnostics log copied'));
+            }}
+          />
+        </SettingsGroup>
+
+        <Text style={settingsStyles.sectionTitle}>{t('UAC descriptor tree')}</Text>
+        <View style={styles.logBox}>
+          <ScrollView horizontal>
+            <Text style={styles.logText} selectable>
+              {diagnostics.descriptorTree}
+            </Text>
+          </ScrollView>
+        </View>
+      </SettingsScroll>
+
+      <Modal visible={importOpen} transparent animationType="fade" onRequestClose={() => setImportOpen(false)}>
+        <View style={styles.modalBackdrop}>
+          <View style={styles.modalCard}>
+            <Text style={styles.modalTitle}>{t('Import AutoEQ preset')}</Text>
+            <TextInput
+              style={styles.presetInput}
+              multiline
+              autoCapitalize="none"
+              autoCorrect={false}
+              placeholder={'Preamp: -6.2 dB\nFilter 1: ON LSC Fc 105 Hz Gain 3.8 dB Q 0.70'}
+              placeholderTextColor="#6B7280"
+              value={presetText}
+              onChangeText={setPresetText}
+            />
+            <View style={styles.modalActions}>
+              <Pressable onPress={() => setImportOpen(false)} style={styles.modalBtn}>
+                <Text style={styles.modalBtnText}>{t('Cancel')}</Text>
+              </Pressable>
+              <Pressable onPress={() => void handleImport()} style={[styles.modalBtn, styles.modalBtnPrimary]}>
+                <Text style={styles.modalBtnText}>{t('Import')}</Text>
+              </Pressable>
+            </View>
+          </View>
+        </View>
+      </Modal>
+    </SettingsPage>
+  );
+}
+
+const styles = themed((colors) => ({
+  noticeBox: {
+    backgroundColor: colors.cardHighlight,
+    borderRadius: radius.md,
+    padding: spacing.md,
+    marginBottom: spacing.md,
+  },
+  noticeText: {
+    color: colors.textMuted,
+    fontSize: fontSize.sm,
+    lineHeight: 18,
+  },
+  bandCard: {
+    paddingVertical: spacing.sm,
+    paddingHorizontal: spacing.md,
+    borderBottomWidth: 0.5,
+    borderBottomColor: colors.highlight,
+  },
+  bandHeader: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: spacing.sm,
+    marginBottom: spacing.xs,
+  },
+  pill: {
+    paddingHorizontal: spacing.sm,
+    paddingVertical: 3,
+    borderRadius: radius.sm,
+    backgroundColor: colors.cardHighlight,
+  },
+  pillActive: {
+    backgroundColor: colors.accent,
+  },
+  pillText: {
+    color: colors.text,
+    fontSize: fontSize.xs,
+    fontWeight: '600',
+  },
+  bandSummary: {
+    flex: 1,
+    color: colors.text,
+    fontSize: fontSize.sm,
+    fontWeight: '500',
+  },
+  pathContainer: {
+    padding: spacing.md,
+    gap: spacing.xs,
+    borderBottomWidth: 0.5,
+    borderBottomColor: colors.highlight,
+  },
+  pathRow: {
+    color: colors.text,
+    fontSize: fontSize.sm,
+    fontVariant: ['tabular-nums'],
+  },
+  pathBitPerfect: {
+    color: colors.accent,
+    fontWeight: '600',
+  },
+  pathMeta: {
+    color: colors.textMuted,
+    fontSize: fontSize.xs,
+    marginTop: spacing.xs,
+    fontVariant: ['tabular-nums'],
+  },
+  errorText: {
+    color: '#EF4444',
+    fontSize: fontSize.xs,
+    marginTop: spacing.xs,
+  },
+  logBox: {
+    backgroundColor: colors.card,
+    borderRadius: radius.md,
+    padding: spacing.md,
+    marginBottom: spacing.xl,
+  },
+  logText: {
+    color: colors.textMuted,
+    fontSize: 11,
+    lineHeight: 16,
+    fontFamily: 'monospace',
+  },
+  modalBackdrop: {
+    flex: 1,
+    backgroundColor: 'rgba(0,0,0,0.65)',
+    justifyContent: 'center',
+    padding: spacing.lg,
+  },
+  modalCard: {
+    backgroundColor: colors.card,
+    borderRadius: radius.lg,
+    padding: spacing.lg,
+    gap: spacing.md,
+  },
+  modalTitle: {
+    color: colors.text,
+    fontSize: fontSize.lg,
+    fontWeight: '600',
+  },
+  presetInput: {
+    minHeight: 150,
+    backgroundColor: colors.cardHighlight,
+    borderRadius: radius.md,
+    padding: spacing.md,
+    color: colors.text,
+    fontSize: fontSize.xs,
+    textAlignVertical: 'top',
+    fontFamily: 'monospace',
+  },
+  modalActions: {
+    flexDirection: 'row',
+    justifyContent: 'flex-end',
+    gap: spacing.sm,
+  },
+  modalBtn: {
+    paddingHorizontal: spacing.lg,
+    paddingVertical: spacing.sm,
+    borderRadius: radius.md,
+    backgroundColor: colors.cardHighlight,
+  },
+  modalBtnPrimary: {
+    backgroundColor: colors.accent,
+  },
+  modalBtnText: {
+    color: colors.text,
+    fontSize: fontSize.sm,
+    fontWeight: '600',
+  },
+}));

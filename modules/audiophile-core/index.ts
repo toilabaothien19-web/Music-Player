@@ -1,0 +1,149 @@
+import { requireOptionalNativeModule } from 'expo-modules-core';
+
+export type OutputMode =
+  | 'auto'
+  | 'usb_exclusive'
+  | 'android_direct'
+  | 'aaudio'
+  | 'opensl_es'
+  | 'audio_track';
+
+export type PeqFilterType = 'PK' | 'LSC' | 'HSC' | 'LS' | 'HS' | 'LP' | 'HP' | 'BP' | 'NO' | 'AP';
+
+export interface PeqFilterBand {
+  enabled: boolean;
+  type: PeqFilterType;
+  freq: number;
+  gain: number;
+  q: number;
+}
+
+export interface AutoEqImportResult {
+  preampDb: number;
+  filters: PeqFilterBand[];
+  error?: string;
+}
+
+export interface UsbDacInfo {
+  deviceId: number;
+  vendorId: number;
+  productId: number;
+  vidPid: string;
+  productName: string;
+  manufacturerName: string;
+  hasPermission: boolean;
+  connected: boolean;
+  uacVersion?: string;
+  hasVolumeControl?: boolean;
+  initialVolumeDb?: number;
+  isFirstConnection?: boolean;
+}
+
+export interface SignalPathInfo {
+  sourceFormat: string;
+  sourceSampleRate: number;
+  sourceBitDepth: number;
+  sourceChannels: number;
+  decoder: string;
+  dspStatus: string;
+  bitPerfect: boolean;
+  activePeqBands: number;
+  resampled: boolean;
+  outputMode: string;
+  outputBackend: string;
+  outputSampleRate: number;
+  outputBitDepth: number;
+  isDop: boolean;
+  isRawDsd: boolean;
+  feedbackHz: number;
+  urbErrors: number;
+  underruns: number;
+  isPlaying: boolean;
+  testTone: boolean;
+}
+
+export interface DiagnosticsInfo {
+  usbConnected: boolean;
+  usbDeviceName: string;
+  uacVersion: string;
+  descriptorTree: string;
+  feedbackHz: number;
+  urbErrors: number;
+  underruns: number;
+  activeAltSetting: number | null;
+  activeEndpoint: number | null;
+  lastError: string;
+}
+
+export interface PlaybackStateEvent {
+  isPlaying: boolean;
+  positionMs: number;
+  durationMs: number;
+  ended: boolean;
+}
+
+export interface TrackTransitionEvent {
+  uri: string;
+}
+
+export interface DacStateEvent {
+  attached: boolean;
+  connected: boolean;
+  dac: UsbDacInfo | null;
+  reason?: string;
+}
+
+export interface EngineErrorEvent {
+  message: string;
+}
+
+type AudiophileEvents = {
+  onPlaybackStateChange: (event: PlaybackStateEvent) => void;
+  onTrackTransition: (event: TrackTransitionEvent) => void;
+  onDacStateChange: (event: DacStateEvent) => void;
+  onError: (event: EngineErrorEvent) => void;
+};
+
+interface NativeAudiophileCore {
+  isNativeAvailable: () => boolean;
+  detectDac: () => UsbDacInfo[];
+  connectDac: (vidPid?: string | null) => Promise<UsbDacInfo | null>;
+  disconnectDac: () => Promise<void>;
+  setOutputMode: (mode: OutputMode) => void;
+  play: (uri: string, headers?: Record<string, string>) => Promise<{ ok: boolean; error?: string }>;
+  prepareNext: (uri: string, headers?: Record<string, string>) => Promise<{ ok: boolean; error?: string }>;
+  pause: () => void;
+  resume: () => void;
+  seekTo: (ms: number) => void;
+  setHardwareVolume: (db: number) => void;
+  setBitPerfect: (enabled: boolean) => void;
+  setPeqFilters: (enabled: boolean, preampDb: number, filters: PeqFilterBand[]) => void;
+  importAutoEqPreset: (presetText: string) => Promise<AutoEqImportResult>;
+  setReplayGain: (trackGainDb: number, preampDb: number) => void;
+  setChannelBalance: (balance: number) => void;
+  setTargetSampleRate: (sampleRate: number) => void;
+  setSafeVolumeOnNewDac: (enabled: boolean, safeDb: number) => void;
+  playTestTone: (enabled: boolean) => void;
+  getSignalPath: () => SignalPathInfo;
+  getDiagnostics: () => DiagnosticsInfo;
+  copyToClipboard: (text: string) => void;
+  updateNotificationMetadata: (title: string, artist: string, isPlaying: boolean) => void;
+  addListener: <K extends keyof AudiophileEvents>(
+    eventName: K,
+    listener: AudiophileEvents[K],
+  ) => { remove: () => void };
+}
+
+const native = requireOptionalNativeModule<NativeAudiophileCore>('AudiophileCore');
+
+export const isAudiophileNativeAvailable = (): boolean => {
+  if (!native) return false;
+  try {
+    return native.isNativeAvailable();
+  } catch {
+    return false;
+  }
+};
+
+export const AudiophileCore = native;
+export default native;
