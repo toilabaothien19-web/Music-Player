@@ -799,7 +799,7 @@ const styles = themed((colors) => ({
     color: '#FFFFFF',
     fontSize: fontSize.md,
     fontWeight: '700',
-    maxWidth: '72%',
+    maxWidth: '64%',
     zIndex: 2,
   },
   genreCardDecor: {
