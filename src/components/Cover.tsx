@@ -4,7 +4,7 @@ import { Image, type ImageContentFit, type ImageStyle } from 'expo-image';
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, type RefObject } from 'react';
 import { AppState, StyleSheet, View, type StyleProp, type ViewStyle } from 'react-native';
 
-import { CACHED_COVER, COVER } from '@/api/data';
+import { CACHED_COVER, COVER, songCoverUrl, type Song } from '@/api/data';
 import { cacheWrite } from '@/lib/boundedCache';
 import { bump } from '@/lib/perfLog';
 import { useSettings, type CoverCorners } from '@/store/settings';
@@ -80,6 +80,18 @@ interface Props {
  * all at once, so the length of this list costs one round trip, not six.
  */
 const CACHE_SIZES = [COVER.card, COVER.full, COVER.thumb, 500, 300, 100] as const;
+
+/**
+ * Cover address for a song that may belong to a server other than the one
+ * signed in. Single-server songs have no `_serverKey`, and `songCoverUrl`
+ * then builds the URL exactly as before.
+ */
+export function playbackCoverUrl(
+  song: Pick<Song, 'coverArt' | 'albumId' | 'url' | '_serverKey'>,
+  size: number = COVER.thumb,
+): string | undefined {
+  return songCoverUrl(song, size);
+}
 
 /**
  * What each marked cover was found to be, so a lookup is done once.

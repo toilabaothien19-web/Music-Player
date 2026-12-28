@@ -661,6 +661,19 @@ export async function getSongsByGenre(
   return (res.Items ?? []).map(toSong);
 }
 
+/** One audio item, or null when Jellyfin has no such id. */
+export async function getSong(auth: SubsonicAuth, id: string): Promise<Song | null> {
+  try {
+    const item = await request<JfItem>(auth, `/Users/${auth.jfUserId}/Items/${id}`, {
+      Fields: SONG_FIELDS,
+    });
+    if (!item?.Id) return null;
+    return toSong(item);
+  } catch {
+    return null;
+  }
+}
+
 export async function getAlbum(
   auth: SubsonicAuth,
   id: string,

@@ -4,6 +4,7 @@
  * from the server or the local catalog based on the mode (online/offline).
  */
 import { profileScopeId, useAuthStore } from '@/store/auth';
+import { serverProfileKey } from '@/lib/profileIdentity';
 import {
   getDownloadShelf,
   getDownloadsCatalog,
@@ -44,6 +45,52 @@ import type { Song } from './subsonic';
 
 function isOffline() { return useAuthStore.getState().offline; }
 function auth() { return useAuthStore.getState().auth!; }
+
+/** Ids seen while several servers are on, so a later open by id hits the right one. */
+const seenServer = new Map<string, string>();
+
+/**
+ * Attaches `_serverKey` to rows from one server. No-op shape when the caller
+ * only has a single active server: those paths never call this.
+ */
+export function tagWithServer<T extends { id?: string }>(
+  items: T[],
+  serverKey: string,
+  kind: string,
+): (T & { _serverKey: string })[] {
+  return items.map((item) => {
+    if (item?.id) {
+      seenServer.set(`${kind}:${item.id}`, serverKey);
+      seenServer.set(`any:${item.id}`, serverKey);
+    }
+    return { ...item, _serverKey: serverKey };
+  });
+}
+
+/** Two or more servers enabled. Null keeps every caller on the original path. */
+function manyAuths(): Subsonic.SubsonicAuth[] | null {
+  const all = useAuthStore.getState().getActiveServerAuths();
+  return all.length > 1 ? all : null;
+}
+
+function authFor(kind: string, id: string, explicit?: string): Subsonic.SubsonicAuth {
+  if (!manyAuths()) return auth();
+  const key = explicit || seenServer.get(`${kind}:${id}`) || seenServer.get(`any:${id}`);
+  return (key ? useAuthStore.getState().resolveAuthFor(key) : null) ?? auth();
+}
+
+async function settled<T>(
+  auths: Subsonic.SubsonicAuth[],
+  run: (a: Subsonic.SubsonicAuth) => Promise<T>,
+): Promise<{ auth: Subsonic.SubsonicAuth; value: T }[]> {
+  const parts = await Promise.allSettled(auths.map(async (a) => ({ auth: a, value: await run(a) })));
+  const ok = parts.flatMap((p) => (p.status === 'fulfilled' ? [p.value] : []));
+  if (ok.length === 0) {
+    const bad = parts.find((p): p is PromiseRejectedResult => p.status === 'rejected');
+    throw bad?.reason ?? new Error('All servers failed');
+  }
+  return ok;
+}
 
 /** Offline mode WITH a server account (not the local files-only profile):
  *  here the Library is a mirror of the server (see store/libraryMirror). */
@@ -213,7 +260,7 @@ function isRemoteArt(id: string): boolean {
   return /^https?:\/\//i.test(id);
 }
 
-export function coverArtUrl(id: string | undefined, _size?: number): string | undefined {
+export function coverArtUrl(id: string | undefined, _size?: number, serverKey?: string): string | undefined {
   // Empty is an item the server says has no artwork (see `lib/absentCovers`).
   if (!id) return undefined;
   // A remote address (a podcast feed's picture, an iTunes artwork): a URL given
@@ -242,7 +289,9 @@ export function coverArtUrl(id: string | undefined, _size?: number): string | un
     if (!serverOffline()) return undefined;
     return CACHED_COVER + Subsonic.coverArtUrl(auth(), id, _size);
   }
-  return Subsonic.coverArtUrl(auth(), id, _size);
+  const many = manyAuths();
+  const a = many && serverKey ? (useAuthStore.getState().resolveAuthFor(serverKey) ?? auth()) : auth();
+  return Subsonic.coverArtUrl(a, id, _size);
 }
 
 /**
@@ -269,11 +318,11 @@ export function coverArtUrl(id: string | undefined, _size?: number): string | un
  * A station has no album to fall back to, and its `url` is what says so.
  */
 export function songCoverUrl(
-  song: Pick<Song, 'coverArt' | 'albumId' | 'url'>,
+  song: Pick<Song, 'coverArt' | 'albumId' | 'url' | '_serverKey'>,
   size?: number,
 ): string | undefined {
   const album = song.url ? undefined : song.albumId;
-  if (!isOffline()) return coverArtUrl(song.coverArt ?? album, size);
+  if (!isOffline()) return coverArtUrl(song.coverArt ?? album, size, song._serverKey);
   if (song.coverArt && Local.coverUrl(song.coverArt)) return coverArtUrl(song.coverArt, size);
   if (album && Local.coverUrl(album)) return coverArtUrl(album, size);
   // Nothing of it downloaded: the address it had online, since that is the one
@@ -281,7 +330,7 @@ export function songCoverUrl(
   // the cache for a picture it had never been given, and the cover that was on
   // screen a second before turned into the placeholder the moment the app went
   // offline.
-  return coverArtUrl(song.coverArt ?? album, size);
+  return coverArtUrl(song.coverArt ?? album, size, song._serverKey);
 }
 
 /**
@@ -334,9 +383,12 @@ const ND_ALBUM_LIST: Partial<Record<Subsonic.AlbumListType, Navidrome.NdAlbumSor
   alphabeticalByArtist: 'artist',
 };
 
-export function getAlbumList(type: Subsonic.AlbumListType = 'newest', size?: number, offset?: number): Promise<Subsonic.Album[]> {
-  if (isOffline()) return Local.getAlbumList(type, size, offset);
-  const a = auth();
+function albumListOne(
+  a: Subsonic.SubsonicAuth,
+  type: Subsonic.AlbumListType,
+  size?: number,
+  offset?: number,
+): Promise<Subsonic.Album[]> {
   const ids = enabledFolderIds(a);
   const merged = (folders: string[]) =>
     mergedAlbumPage(a, `albums|${type}`, type, folders, size ?? 20, offset ?? 0, (id, s, o) =>
@@ -359,6 +411,15 @@ export function getAlbumList(type: Subsonic.AlbumListType = 'newest', size?: num
               })
             : merged(ids);
   return type === 'recent' ? page.then(onlyPlayed) : page;
+}
+
+export function getAlbumList(type: Subsonic.AlbumListType = 'newest', size?: number, offset?: number): Promise<Subsonic.Album[]> {
+  if (isOffline()) return Local.getAlbumList(type, size, offset);
+  const many = manyAuths();
+  if (!many) return albumListOne(auth(), type, size, offset);
+  return settled(many, (a) => albumListOne(a, type, size, offset)).then((parts) =>
+    parts.flatMap(({ auth: a, value }) => tagWithServer(value, serverProfileKey(a), 'album')),
+  );
 }
 
 /**
@@ -398,14 +459,25 @@ function sameProfile(): () => boolean {
 export function getAlbum(
   id: string,
   viaSong?: string,
+  serverKey?: string,
 ): Promise<{ album: Subsonic.Album; songs: Subsonic.Song[] }> {
   if (isOffline()) return offlineAlbum(id, viaSong);
+  const many = manyAuths();
+  const a = many ? authFor('album', id, serverKey) : auth();
   const mine = sameProfile();
-  return Subsonic.getAlbum(auth(), id).then((res) => {
-    if (!mine()) return res;
-    useLibraryMirror.getState().saveAlbum(id, res.album, res.songs, useDownloads.getState());
-    void noteDownloadedAlbum(auth(), res.album, res.songs);
-    return res;
+  const primaryKey = many ? serverProfileKey(auth()) : '';
+  return Subsonic.getAlbum(a, id).then((res) => {
+    const key = serverProfileKey(a);
+    const out = many
+      ? {
+          album: tagWithServer([res.album], key, 'album')[0],
+          songs: tagWithServer(res.songs, key, 'song'),
+        }
+      : res;
+    if (!mine() || (many && key !== primaryKey)) return out;
+    useLibraryMirror.getState().saveAlbum(id, out.album, out.songs, useDownloads.getState());
+    void noteDownloadedAlbum(a, out.album, out.songs);
+    return out;
   });
 }
 
@@ -433,9 +505,7 @@ async function mirrorAlbum(
   return { album: { ...d.album, coverArt: d.album.id }, songs: annotate(d.songs) };
 }
 
-export function getArtists(): Promise<Subsonic.Artist[]> {
-  if (isOffline()) return Local.getArtists();
-  const a = auth();
+function artistsOne(a: Subsonic.SubsonicAuth): Promise<Subsonic.Artist[]> {
   const ids = enabledFolderIds(a);
   if (!ids) return Subsonic.getArtists(a);
   if (ids.length === 1) return Subsonic.getArtists(a, ids[0]);
@@ -444,6 +514,15 @@ export function getArtists(): Promise<Subsonic.Artist[]> {
     merged.sort(byArtistSortName);
     return merged;
   });
+}
+
+export function getArtists(): Promise<Subsonic.Artist[]> {
+  if (isOffline()) return Local.getArtists();
+  const many = manyAuths();
+  if (!many) return artistsOne(auth());
+  return settled(many, (a) => artistsOne(a)).then((parts) =>
+    parts.flatMap(({ auth: a, value }) => tagWithServer(value, serverProfileKey(a), 'artist')),
+  );
 }
 
 /** Few enough random albums to be a small answer, enough for a shelf of artists. */
@@ -500,7 +579,25 @@ export function refreshLocal(force = false): Promise<boolean> {
  */
 export function getGenres(): Promise<Subsonic.Genre[]> {
   if (isOffline()) return Promise.resolve([]);
-  return Subsonic.getGenres(auth());
+  const many = manyAuths();
+  if (!many) return Subsonic.getGenres(auth());
+  return settled(many, (a) => Subsonic.getGenres(a)).then((parts) => {
+    const merged = new Map<string, Subsonic.Genre>();
+    for (const { value } of parts) {
+      for (const genre of value) {
+        const prev = merged.get(genre.value);
+        if (!prev) merged.set(genre.value, { ...genre });
+        else {
+          merged.set(genre.value, {
+            ...prev,
+            songCount: (prev.songCount ?? 0) + (genre.songCount ?? 0),
+            albumCount: (prev.albumCount ?? 0) + (genre.albumCount ?? 0),
+          });
+        }
+      }
+    }
+    return [...merged.values()];
+  });
 }
 
 /**
@@ -715,13 +812,12 @@ async function derivedSongList(
  * local catalog, which can order itself because it is already in memory; on a
  * server it is whatever that server can do, which `songListSorts` states.
  */
-export function getSongList(
+function songListOne(
+  a: Subsonic.SubsonicAuth,
   sort: Subsonic.SongListSort = 'server',
   count = 50,
   offset = 0,
 ): Promise<Subsonic.Song[]> {
-  if (isOffline()) return Local.getSongList(sort, count, offset);
-  const a = auth();
   // Navidrome sorts and pages songs through its own API, which is the only way
   // any of this is alphabetical. If it says no (an older server, a password
   // that no longer works, anything), the Subsonic paths below still answer.
@@ -736,6 +832,19 @@ export function getSongList(
     });
   }
   return subsonicSongList(a, sort, count, offset);
+}
+
+export function getSongList(
+  sort: Subsonic.SongListSort = 'server',
+  count = 50,
+  offset = 0,
+): Promise<Subsonic.Song[]> {
+  if (isOffline()) return Local.getSongList(sort, count, offset);
+  const many = manyAuths();
+  if (!many) return songListOne(auth(), sort, count, offset);
+  return settled(many, (a) => songListOne(a, sort, count, offset)).then((parts) =>
+    parts.flatMap(({ auth: a, value }) => tagWithServer(value, serverProfileKey(a), 'song')),
+  );
 }
 
 /**
@@ -1016,13 +1125,19 @@ export function getMusicDirectory(id: string): Promise<Subsonic.FolderContents> 
   return Subsonic.getMusicDirectory(auth(), id);
 }
 
-export function getArtist(id: string): Promise<{ artist: Subsonic.Artist; albums: Subsonic.Album[] }> {
+export function getArtist(
+  id: string,
+  serverKey?: string,
+): Promise<{ artist: Subsonic.Artist; albums: Subsonic.Album[] }> {
   if (isOffline()) {
     if (serverOffline()) return mirrorArtist(id);
     return Local.getArtist(id);
   }
+  const many = manyAuths();
+  const a = many ? authFor('artist', id, serverKey) : auth();
   const mine = sameProfile();
-  return Subsonic.getArtist(auth(), id)
+  const primaryKey = many ? serverProfileKey(auth()) : '';
+  return Subsonic.getArtist(a, id)
     .catch(async (e: unknown) => {
       // An id the server does not know, which happens with an artist opened
       // from something that was written down offline: down there they are
@@ -1031,15 +1146,22 @@ export function getArtist(id: string): Promise<{ artist: Subsonic.Artist; albums
       // rather than an error message (see `Local.serverArtistId`).
       const mapped = await Local.serverArtistId(id);
       if (!mapped || mapped === id) throw e;
-      return Subsonic.getArtist(auth(), mapped);
+      return Subsonic.getArtist(a, mapped);
     })
     .then((res) => {
-      if (!mine()) return res;
-      useLibraryMirror.getState().saveArtist(res.artist.id, res.artist, res.albums);
+      const key = serverProfileKey(a);
+      const out = many
+        ? {
+            artist: tagWithServer([res.artist], key, 'artist')[0],
+            albums: tagWithServer(res.albums, key, 'album'),
+          }
+        : res;
+      if (!mine() || (many && key !== primaryKey)) return out;
+      useLibraryMirror.getState().saveArtist(out.artist.id, out.artist, out.albums);
       // Their picture, for the downloads, while there is a connection to get
       // it with. Only if their music is on the phone; it decides that itself.
-      void noteDownloadedArtist(auth(), res.artist);
-      return res;
+      void noteDownloadedArtist(a, out.artist);
+      return out;
     });
 }
 
@@ -1192,17 +1314,13 @@ async function randomSongs(size: number, genre?: string): Promise<Subsonic.Song[
   return shuffled(dedupeById(lists.flat())).slice(0, size);
 }
 
-export function getPlaylists(): Promise<Subsonic.Playlist[]> {
-  if (isOffline()) {
-    if (serverOffline()) return mirrorPlaylists();
-    return Local.getPlaylists();
-  }
+function playlistsOne(a: Subsonic.SubsonicAuth, effects: boolean): Promise<Subsonic.Playlist[]> {
   // Whose list this is, read before asking rather than when the answer lands:
   // a profile switch while the request is in flight would otherwise measure the
   // new profile's recents against the old one's playlists and delete the lot.
   const mine = sameProfile();
-  return Subsonic.getPlaylists(auth()).then((list) => {
-    if (!mine()) return list;
+  return Subsonic.getPlaylists(a).then((list) => {
+    if (!effects || !mine()) return list;
     useLibraryMirror.getState().savePlaylists(list);
     // These are all of them, so a playlist recorded as played and not in here
     // was deleted on the server. Its record outlived it and kept drawing a tile
@@ -1219,6 +1337,19 @@ export function getPlaylists(): Promise<Subsonic.Playlist[]> {
     void prefetchPlaylistDetails(list);
     return list;
   });
+}
+
+export function getPlaylists(): Promise<Subsonic.Playlist[]> {
+  if (isOffline()) {
+    if (serverOffline()) return mirrorPlaylists();
+    return Local.getPlaylists();
+  }
+  const many = manyAuths();
+  if (!many) return playlistsOne(auth(), true);
+  const primaryKey = serverProfileKey(auth());
+  return settled(many, (a) => playlistsOne(a, serverProfileKey(a) === primaryKey)).then((parts) =>
+    parts.flatMap(({ auth: a, value }) => tagWithServer(value, serverProfileKey(a), 'playlist')),
+  );
 }
 
 /**
@@ -1845,9 +1976,7 @@ export function searchSongs(query: string, count?: number): Promise<Subsonic.Son
   );
 }
 
-export function search(query: string): Promise<Subsonic.SearchResult> {
-  if (isOffline()) return Local.search(query);
-  const a = auth();
+function searchOne(a: Subsonic.SubsonicAuth, query: string): Promise<Subsonic.SearchResult> {
   const ids = enabledFolderIds(a);
   if (!ids) return Subsonic.search(a, query);
   if (ids.length === 1) return Subsonic.search(a, query, ids[0]);
@@ -1855,6 +1984,17 @@ export function search(query: string): Promise<Subsonic.SearchResult> {
     artists: dedupeById(parts.flatMap((p) => p.artists)),
     albums: dedupeById(parts.flatMap((p) => p.albums)),
     songs: dedupeById(parts.flatMap((p) => p.songs)),
+  }));
+}
+
+export function search(query: string): Promise<Subsonic.SearchResult> {
+  if (isOffline()) return Local.search(query);
+  const many = manyAuths();
+  if (!many) return searchOne(auth(), query);
+  return settled(many, (a) => searchOne(a, query)).then((parts) => ({
+    artists: parts.flatMap(({ auth: a, value }) => tagWithServer(value.artists, serverProfileKey(a), 'artist')),
+    albums: parts.flatMap(({ auth: a, value }) => tagWithServer(value.albums, serverProfileKey(a), 'album')),
+    songs: parts.flatMap(({ auth: a, value }) => tagWithServer(value.songs, serverProfileKey(a), 'song')),
   }));
 }
 
@@ -1898,6 +2038,7 @@ export async function getSongLyrics(
   // and it is what the person chose to carry.
   if (song.localUri) return getLocalLyrics(song, online, preferOnline);
   if (!useAuthStore.getState().auth) return null;
+  const lyricAuth = manyAuths() ? authFor('song', song.id, song._serverKey) : auth();
   if (__DEV__) {
     console.log(`[lyrics] asking · source=${source} · ${song.artist} — ${song.title}`);
   }
@@ -1909,7 +2050,7 @@ export async function getSongLyrics(
       if (found) return found;
     }
     try {
-      const structured = await Subsonic.getLyricsBySongId(auth(), song.id);
+      const structured = await Subsonic.getLyricsBySongId(lyricAuth, song.id);
       if (structured) return structured;
       // It answered, and it has nothing. The classic endpoint reads the same
       // place, so asking it as well was a second request per song for an answer
@@ -1920,7 +2061,7 @@ export async function getSongLyrics(
     } catch {
       // Server without the songLyrics extension: try the classic endpoint.
     }
-    const plain = await Subsonic.getLyrics(auth(), song.artist ?? '', song.title ?? '');
+    const plain = await Subsonic.getLyrics(lyricAuth, song.artist ?? '', song.title ?? '');
     if (plain) return { synced: false, lines: plain.split('\n').map((value) => ({ value })) };
     // The server has none: online if allowed and not already tried above.
     if (!preferOnline) return getOnlineLyrics(song, online);
@@ -2003,17 +2144,42 @@ export async function deletePlaylist(id: string): Promise<void> {
   return Subsonic.deletePlaylist(auth(), id);
 }
 
-export function getPlaylist(id: string): Promise<{ playlist: Subsonic.Playlist; songs: Subsonic.Song[] }> {
+export function getPlaylist(
+  id: string,
+  serverKey?: string,
+): Promise<{ playlist: Subsonic.Playlist; songs: Subsonic.Song[] }> {
   if (isOffline()) {
     if (serverOffline()) return mirrorPlaylist(id);
     return Local.getPlaylist(id);
   }
-  const a = auth();
+  const many = manyAuths();
+  const a = many ? authFor('playlist', id, serverKey) : auth();
   const mine = sameProfile();
+  const primaryKey = many ? serverProfileKey(auth()) : '';
   return Subsonic.getPlaylist(a, id).then(async (res) => {
-    if (mine()) useLibraryMirror.getState().savePlaylistDetail(id, res.playlist, res.songs);
-    return { ...res, songs: await keepToLibraries(a, id, res.songs) };
+    const key = serverProfileKey(a);
+    const songs = await keepToLibraries(a, id, res.songs);
+    const out = many
+      ? {
+          playlist: tagWithServer([res.playlist], key, 'playlist')[0],
+          songs: tagWithServer(songs, key, 'song'),
+        }
+      : { ...res, songs };
+    if (mine() && (!many || key === primaryKey)) {
+      useLibraryMirror.getState().savePlaylistDetail(id, out.playlist, out.songs);
+    }
+    return out;
   });
+}
+
+/** One song from the server it was tagged with. Single-server calls `auth()` only. */
+export async function getSong(id: string, serverKey?: string): Promise<Subsonic.Song | null> {
+  if (isOffline()) return null;
+  const many = manyAuths();
+  const a = many ? authFor('song', id, serverKey) : auth();
+  const song = await Subsonic.getSong(a, id);
+  if (!song) return null;
+  return many ? tagWithServer([song], serverProfileKey(a), 'song')[0] : song;
 }
 
 /**

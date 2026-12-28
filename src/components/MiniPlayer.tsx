@@ -7,6 +7,7 @@ import { useEffect } from 'react';
 import { ActivityIndicator, Pressable, StyleSheet, Text, View } from 'react-native';
 import { Gesture, GestureDetector } from 'react-native-gesture-handler';
 import Animated, {
+  Easing,
   Extrapolation,
   interpolate,
   useAnimatedStyle,
@@ -16,7 +17,7 @@ import Animated, {
 } from 'react-native-reanimated';
 import { scheduleOnRN } from 'react-native-worklets';
 
-import { COVER, canGoIntoPlaylist, songCoverUrl, type Song } from '@/api/data';
+import { COVER, canGoIntoPlaylist, type Song } from '@/api/data';
 import { episodeHeart, heartedSong } from '@/api/podcasts';
 import { stationLook, stationOf } from '@/lib/stationLook';
 import { usePodcastFavoriteIds } from '@/lib/podcastFavorites';
@@ -39,7 +40,7 @@ import { useToast } from '@/store/toast';
 import { colors, fontSize, PILL_RADIUS, radius, restyled, spacing, themed, useThemeMode } from '@/theme';
 import { motion } from '@/theme/motion';
 import { BarBlur, useBarBlur } from './BarBlur';
-import { Cover } from './Cover';
+import { Cover, playbackCoverUrl } from './Cover';
 import { FavoriteButton } from './FavoriteButton';
 import { MarqueeText } from './MarqueeText';
 
@@ -91,6 +92,59 @@ export function MiniPlayer({ active = true }: { active?: boolean }) {
   // diagonal movement.
   const translateX = useSharedValue(0);
   const translateY = useSharedValue(0);
+  // 1 = next (slides out to the left), -1 = previous, 0 = not a track swap.
+  const trackDir = useSharedValue(0);
+  const switching = useSharedValue(false);
+  // The exit animation was cancelled (a new touch, or the song arriving early).
+  // Drop the lock so the next swipe still works; do not spring over a finger.
+  const releaseTrackSwitch = () => {
+    switching.value = false;
+    if (trackDir.value !== 0) trackDir.value = 0;
+  };
+  const commitTrackSwipe = (dir: number) => {
+    const st = usePlayerStore.getState();
+    const beforeId = st.queue[st.index]?.id;
+    const beforeIndex = st.index;
+    const positionBefore = st.positionSec;
+    const repeat = st.repeat;
+    if (dir > 0) next();
+    else previous();
+    const after = usePlayerStore.getState();
+    const idNow = after.queue[after.index]?.id;
+    // Restarting the current song, or a next that the queue will not take,
+    // never changes `song.id`, so the enter spring below would not run.
+    const restarted =
+      dir < 0 &&
+      idNow === beforeId &&
+      after.index === beforeIndex &&
+      positionBefore > 3 &&
+      after.positionSec === 0;
+    const nextWasNoop =
+      dir > 0 &&
+      idNow === beforeId &&
+      after.index === beforeIndex &&
+      (repeat === 'one' ||
+        st.queue.length <= 1 ||
+        (repeat !== 'all' && beforeIndex >= st.queue.length - 1));
+    if (restarted || nextWasNoop) {
+      trackDir.value = 0;
+      switching.value = false;
+      translateX.value = withSpring(0, { damping: 24, stiffness: 280, mass: 0.9 });
+      return;
+    }
+    // History restore swaps the song before `previous()` returns. The effect
+    // glides that one in. `loadIndex` is the other path: the id changes only
+    // after the awaits, and if it never does the card must come back.
+    if (idNow !== beforeId) return;
+    setTimeout(() => {
+      const now = usePlayerStore.getState();
+      if (now.queue[now.index]?.id === beforeId && trackDir.value !== 0) {
+        trackDir.value = 0;
+        switching.value = false;
+        translateX.value = withSpring(0, { damping: 24, stiffness: 280, mass: 0.9 });
+      }
+    }, 1200);
+  };
   // Pulled up, the player comes with the finger (see `playerReveal`): it is
   // opened with no animation and `revealOffset` places it.
   const revealing = useSharedValue(false);
@@ -129,9 +183,23 @@ export function MiniPlayer({ active = true }: { active?: boolean }) {
       const horizontal = !revealing.value && Math.abs(e.translationX) > Math.abs(e.translationY);
       if (horizontal) {
         const swipeX = screenW * SWIPE_SHARE;
-        if (e.translationX < -swipeX || e.velocityX < -800) scheduleOnRN(next);
-        else if (e.translationX > swipeX || e.velocityX > 800) scheduleOnRN(previous);
-        translateX.value = withSpring(0, { damping: 20, stiffness: 200 });
+        const slideDist = Math.min(screenW * 0.45, 180);
+        const isNext = e.translationX < -swipeX || e.velocityX < -800;
+        const isPrev = !isNext && (e.translationX > swipeX || e.velocityX > 800);
+        if ((isNext || isPrev) && !switching.value) {
+          switching.value = true;
+          trackDir.value = isNext ? 1 : -1;
+          translateX.value = withTiming(
+            isNext ? -slideDist : slideDist,
+            { duration: 150, easing: Easing.out(Easing.cubic) },
+            (finished) => {
+              if (finished) scheduleOnRN(commitTrackSwipe, isNext ? 1 : -1);
+              else scheduleOnRN(releaseTrackSwitch);
+            },
+          );
+        } else if (!switching.value) {
+          translateX.value = withSpring(0, { damping: 24, stiffness: 280, mass: 0.9 });
+        }
         translateY.value = 0;
       } else if (revealing.value) {
         revealing.value = false;
@@ -176,15 +244,24 @@ export function MiniPlayer({ active = true }: { active?: boolean }) {
     opacity: interpolate(Math.abs(translateX.value), [0, screenW * 0.5], [1, 0.15], Extrapolation.CLAMP),
   }));
 
-  // When the song changes (or playback resumes) we return the card to its place
-  // in case it was offset from a previous gesture.
+  // A track change that this swipe started glides in from the other side.
+  // Anything else (a button, the notification, the queue) still snaps home.
   useEffect(() => {
-    translateX.value = 0;
+    if (trackDir.value === 0) {
+      translateX.value = 0;
+      translateY.value = 0;
+      return;
+    }
+    const dist = Math.min(screenW * 0.45, 180);
+    translateX.value = trackDir.value * dist * 0.7;
+    trackDir.value = 0;
+    switching.value = false;
+    translateX.value = withSpring(0, { damping: 24, stiffness: 260, mass: 0.9 });
     translateY.value = 0;
-  }, [song?.id, translateX, translateY]);
+  }, [song?.id, translateX, translateY, trackDir, switching, screenW]);
 
   // A radio has no album, but the station may carry its own image.
-  const cover = song ? songCoverUrl(song, COVER.thumb) : undefined;
+  const cover = song ? playbackCoverUrl(song, COVER.thumb) : undefined;
   // Dominant color from the cover art, if the setting is active; otherwise neutral surface.
   const miniColor = useSettings((s) => s.miniPlayerColorBackground);
   const marqueeTitles = useSettings((s) => s.marqueeTitles);
@@ -192,7 +269,7 @@ export function MiniPlayer({ active = true }: { active?: boolean }) {
   // with different sizes the quantization picks different colors and the mini
   // ended up one color and the player screen another for the same song.
   const colorSource = song
-    ? songCoverUrl(song, COVER.card)
+    ? playbackCoverUrl(song, COVER.card)
     : undefined;
   const coverTint = useDominantColor(miniColor ? colorSource : undefined);
   const mode = useThemeMode();

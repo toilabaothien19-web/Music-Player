@@ -157,6 +157,13 @@ import {
   syncUpnpRemoteQueue,
 } from './upnpRemoteSync';
 
+/** Credentials for this song when several servers are on; otherwise the signed-in one. */
+function playbackAuth(song?: { _serverKey?: string } | null): SubsonicAuth | null {
+  const store = useAuthStore.getState();
+  if (!song?._serverKey || store.getActiveServerAuths().length <= 1) return store.auth;
+  return store.resolveAuthFor(song._serverKey);
+}
+
 export type { RepeatMode };
 
 /**
@@ -378,7 +385,7 @@ function rawStreamUriFor(song: Song): { uri: string; headers: Record<string, str
   const local = localSourceFor(song);
   if (local) return { uri: local, headers: getLanHeaders(local) };
   if (song.url) return { uri: song.url, headers: { 'User-Agent': CLIENT_NAME, ...getLanHeaders(song.url) } };
-  const auth = useAuthStore.getState().auth;
+  const auth = playbackAuth(song);
   if (!auth) return null;
   // Always request untranscoded original stream (maxBitRate = 0, format = 'raw')
   const uri = streamUrl(auth, song.id, 0, 0, 'raw');
@@ -714,7 +721,7 @@ function sourceFor(song: Song, timeOffsetSec = 0): AudioSource {
       ? 'player · streamed although downloaded'
       : 'player · streamed, nothing downloaded',
   );
-  const auth = useAuthStore.getState().auth!;
+  const auth = playbackAuth(song) ?? useAuthStore.getState().auth!;
   const { bitRate, format } = streamTargetFor(song);
   return {
     uri: streamUrl(auth, song.id, bitRate, timeOffsetSec, format),
@@ -925,7 +932,7 @@ function seekActive(sec: number) {
 export function artworkUrlFor(song: Song): string | undefined {
   // A radio has no album to fall back to, but the server may hold an image for
   // the station, and one picked on the device arrives as a file:// path.
-  const url = coverArtUrl(song.coverArt ?? (song.url ? undefined : song.albumId), COVER.card);
+  const url = coverArtUrl(song.coverArt ?? (song.url ? undefined : song.albumId), COVER.card, song._serverKey);
   // Offline, a cover only in the image cache is no address at all, and the
   // media session throws on what it cannot parse as a URL.
   if (url && !url.startsWith(CACHED_COVER)) return url;
@@ -1760,19 +1767,21 @@ function reportState(state: PlaybackState, song: Song | undefined, positionSec: 
   // Incognito: the server is not told what is playing either.
   if (isIncognito()) return;
   const { auth, offline } = useAuthStore.getState();
-  if (!auth || offline) return;
-  void ensurePlaybackReportSupport(auth).then((supported) => {
+  const songAuth = playbackAuth(song) ?? auth;
+  if (!songAuth || offline) return;
+  void ensurePlaybackReportSupport(songAuth).then((supported) => {
     // The account may have gone, or gone offline, while it was being asked.
     const now = useAuthStore.getState();
-    if (now.auth !== auth || now.offline) return;
+    if (!now.auth || now.offline) return;
+    if (now.getActiveServerAuths().length <= 1 && now.auth !== auth) return;
     noteOwnReport(song.id);
     if (!supported) {
       // The classic API only knows how to say "this started", so the rest is
       // nothing it could carry.
-      if (state === 'starting') void scrobble(auth, song.id, false).catch(() => {});
+      if (state === 'starting') void scrobble(songAuth, song.id, false).catch(() => {});
       return;
     }
-    void reportPlayback(auth, song.id, state, positionSec).catch(() => {});
+    void reportPlayback(songAuth, song.id, state, positionSec).catch(() => {});
   });
 }
 
@@ -1794,6 +1803,7 @@ function maybeScrobbleThreshold(positionSec: number, playing: boolean) {
   scrobbledThisTrack = true;
   const at = Date.now();
   const { auth, offline } = useAuthStore.getState();
+  const songAuth = song ? playbackAuth(song) ?? auth : auth;
   // The listen is remembered locally whatever happens to the server: it feeds
   // "Most played" on this phone, which is nobody else's business.
   if (offline) {
@@ -1802,7 +1812,7 @@ function maybeScrobbleThreshold(positionSec: number, playing: boolean) {
     if (auth) useOfflineQueue.getState().addPlay(song.id, at);
     return;
   }
-  if (!auth) return; // a local profile has no server to tell
+  if (!songAuth) return; // a local profile has no server to tell
   // Online, so it goes straight up. But "online" is only what the mode says,
   // and the mode is a guess that takes two failed probes to change its mind:
   // there is a window on the way out of the house, and a whole trip if
@@ -1812,7 +1822,7 @@ function maybeScrobbleThreshold(positionSec: number, playing: boolean) {
   // (#126). A refusal from the network puts it in the same outbox an offline
   // one goes to, dated, so it goes up on the next reconnection either way.
   bump('scrobble · sent');
-  scrobble(auth, song.id, true).catch((e) => {
+  scrobble(songAuth, song.id, true).catch((e) => {
     if (!(e instanceof SubsonicRequestError) || !e.network) {
       bump('scrobble · server refused');
       return;
@@ -1986,8 +1996,8 @@ function resetWarmed() {
 function warmUpcoming() {
   if (bootQuiet) return; // see the boot window: nothing speculative on the way in
   if (!useSettings.getState().preloadUpcoming) return;
-  const auth = useAuthStore.getState().auth;
-  if (!auth || useAuthStore.getState().offline) return;
+  const store = useAuthStore.getState();
+  if (!store.auth || store.offline) return;
   const { queue, index, repeat } = usePlayerStore.getState();
   if (queue.length <= 1) return;
   for (let i = 1; i <= PRELOAD_AHEAD; i++) {
@@ -1998,8 +2008,11 @@ function warmUpcoming() {
     // What plays from disk, and radio, don't go through the server: nothing
     // to warm.
     if (!song || song.url || localSourceFor(song)) continue;
-    if (warmedIds.has(song.id)) continue;
-    warmedIds.add(song.id);
+    const auth = playbackAuth(song);
+    if (!auth) continue;
+    const warmId = song._serverKey ? `${song._serverKey}:${song.id}` : song.id;
+    if (warmedIds.has(warmId)) continue;
+    warmedIds.add(warmId);
     // Without `maxBitRate`: we warm the ORIGIN, not the transcoding. On an
     // Octo Fiesta-like proxy this still triggers the provider download (which is
     // the slow part), but does NOT lock in the transcoded session that playback

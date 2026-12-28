@@ -223,6 +223,12 @@ export interface Song {
     trackPeak?: number;
     albumPeak?: number;
   };
+  /**
+   * Which saved server this row came from, when more than one is active.
+   * Absent in the single-server path, so ids, caches and playback stay as
+   * they were. See `getActiveServerAuths`.
+   */
+  _serverKey?: string;
 }
 
 /** Whether a song's `url` is a stream the phone may reach: radio yes, a
@@ -308,6 +314,8 @@ export interface Album {
    * the fallback is "Disc N". May be missing or only include some discs.
    */
   discTitles?: { disc: number; title: string; coverArt?: string }[];
+  /** See `Song._serverKey`. Only set while several servers are active. */
+  _serverKey?: string;
 }
 
 /**
@@ -340,6 +348,8 @@ export interface Artist {
    * come up empty.
    */
   userRating?: number;
+  /** See `Song._serverKey`. Only set while several servers are active. */
+  _serverKey?: string;
 }
 
 export interface Playlist {
@@ -361,6 +371,8 @@ export interface Playlist {
   changed?: string;
   /** Offline only: whether any of its songs can play. Unset online. */
   availableOffline?: boolean;
+  /** See `Song._serverKey`. Only set while several servers are active. */
+  _serverKey?: string;
 }
 
 /** Generates a random salt in hexadecimal. */

@@ -13,6 +13,18 @@ export function folderSetKey(uris: string[]): string {
   return [...uris].sort().join('|');
 }
 
+/**
+ * Stable id for a saved server account. Same shape as a profile's storage
+ * scope (`primary URL|username`), including Jellyfin, so a second active
+ * server is not confused with the one signed in. Alternative URLs of the
+ * same account stay one key.
+ */
+export function serverProfileKey(
+  auth: Pick<SubsonicAuth, 'serverUrl' | 'username' | 'urls' | 'scopeUrl'>,
+): string {
+  return `${primaryUrl(auth)}|${auth.username}`;
+}
+
 export function same(a: Profile, b: Profile): boolean {
   if (a._type === 'offline' && b._type === 'offline') {
     return a.name === b.name;
