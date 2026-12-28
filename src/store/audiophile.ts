@@ -18,7 +18,7 @@ import {
   upsertDevicePreset,
   type DeviceEqPreset,
 } from '@/lib/deviceEq';
-import { appendPlaybackLog, getPlaybackLogs, mergeSanitizedLogs } from '@/lib/playbackLog';
+import { appendPlaybackLog } from '@/lib/playbackLog';
 import { getItem, setItem } from '@/lib/storage';
 import { useToast } from '@/store/toast';
 

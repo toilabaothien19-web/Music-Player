@@ -12,7 +12,6 @@ import { create } from 'zustand';
 import {
   changeServerPassword,
   makeAuth,
-  normalizeUrl,
   ping,
   reachable,
   SubsonicRequestError,

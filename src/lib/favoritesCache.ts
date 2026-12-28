@@ -15,7 +15,7 @@
 import { unstar } from '@/api/data';
 import type { Album, Artist, Song, StarType, Starred } from '@/api/subsonic';
 import { tg } from '@/i18n';
-import { showUndoToast, useToast } from '@/store/toast';
+import { showUndoToast } from '@/store/toast';
 import { queryClient } from './query';
 
 const KEY = ['starred'];

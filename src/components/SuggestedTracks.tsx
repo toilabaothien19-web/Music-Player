@@ -132,8 +132,9 @@ export function SuggestedTracks({
   const requestRef = useRef(0);
 
   useEffect(() => {
+    const counterRef = requestRef;
     return () => {
-      requestRef.current++;
+      counterRef.current++;
     };
   }, []);
 

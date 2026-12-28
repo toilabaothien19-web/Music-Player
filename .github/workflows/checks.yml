@@ -117,10 +117,21 @@ jobs:
         env:
           EXPO_PUBLIC_COMMIT: ${{ github.sha }}
         run: |
+          set -o pipefail
           chmod +x android/gradlew
           # RESONUS_KEYSTORE_FILE is unset here, so plugins/withReleaseSigning.js
           # automatically signs the release APK with signingConfigs.debug.
-          cd android && ./gradlew assembleRelease --no-daemon -PreactNativeArchitectures=arm64-v8a
+          if ! (cd android && ./gradlew assembleRelease --no-daemon -PreactNativeArchitectures=arm64-v8a) 2>&1 | tee /tmp/gradle.log; then
+            ERR_TAIL=$(grep -E "FAILURE:|What went wrong:|> |ERROR:|e: |Unresolved|Missing classes|duplicate|Duplicate|Exception" /tmp/gradle.log | tail -n 35 | tr '\n' ' ')
+            echo "::error title=Gradle assembleRelease failed::${ERR_TAIL:0:1200}"
+            {
+              echo "### Gradle failure excerpt"
+              echo '```'
+              tail -n 80 /tmp/gradle.log
+              echo '```'
+            } >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
       - name: Verify JS bundle and libaudio_core.so inside APK
         run: |
           APK="android/app/build/outputs/apk/release/app-release.apk"

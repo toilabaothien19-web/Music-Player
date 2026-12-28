@@ -10,7 +10,17 @@
 -dontwarn com.hierynomus.**
 -dontwarn org.bouncycastle.**
 -dontwarn org.slf4j.**
+-dontwarn net.engio.mbassy.**
 -dontwarn javax.naming.**
+-dontwarn javax.security.**
+-dontwarn javax.management.**
+-dontwarn javax.crypto.**
+-dontwarn java.lang.management.**
+-dontwarn java.beans.**
+-dontwarn java.awt.**
+-dontwarn java.nio.file.**
+-dontwarn org.ietf.jgss.**
+-dontwarn com.sun.**
 
 -keepclasseswithmembernames class * {
     native <methods>;

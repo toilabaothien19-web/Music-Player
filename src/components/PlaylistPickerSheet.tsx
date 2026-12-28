@@ -224,6 +224,7 @@ export function PlaylistPickerSheet({
   const marks = useMemo(() => ({ present, busy }), [present, busy]);
 
   useEffect(() => {
+    const openingRef = opening;
     setPresent({});
     setBusy({});
     setQuery('');
@@ -231,7 +232,7 @@ export function PlaylistPickerSheet({
     asked.current = new Set();
     tapped.current = new Set();
     return () => {
-      opening.current++;
+      openingRef.current++;
     };
   }, [songs]);
 

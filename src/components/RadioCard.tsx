@@ -19,7 +19,7 @@ import { useRadios, type RadioDef } from '@/store/radios';
 import { useUnwantedKey } from '@/store/ratings';
 import { radioShown } from '@/lib/radioBuild';
 import { tintForMode } from '@/hooks/useDominantColor';
-import { fontSize, lineHeight, radius, spacing, themed, useTheme, useThemeMode, type ThemeMode } from '@/theme';
+import { fontSize, lineHeight, radius, spacing, themed, useTheme, type ThemeMode } from '@/theme';
 
 /** Blending needs Android 10; before that the photo keeps its colours. */
 const CAN_BLEND = Platform.OS !== 'android' || Number(Platform.Version) >= 29;

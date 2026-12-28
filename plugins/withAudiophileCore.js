@@ -107,5 +107,37 @@ module.exports = function withAudiophileCore(config) {
     return cfg;
   });
 
+  const { withAppBuildGradle } = require('@expo/config-plugins');
+  config = withAppBuildGradle(config, (cfg) => {
+    if (cfg.modResults.language !== 'groovy') return cfg;
+    const marker = 'META-INF/versions/9/OSGI-INF/MANIFEST.MF';
+    if (!cfg.modResults.contents.includes(marker)) {
+      const block = `
+android {
+    packaging {
+        resources {
+            excludes += [
+                'META-INF/versions/9/OSGI-INF/MANIFEST.MF',
+                'META-INF/INDEX.LIST',
+                'META-INF/DEPENDENCIES',
+                'META-INF/LICENSE',
+                'META-INF/LICENSE.txt',
+                'META-INF/LICENSE.md',
+                'META-INF/NOTICE',
+                'META-INF/NOTICE.txt',
+                'META-INF/NOTICE.md',
+                'META-INF/*.SF',
+                'META-INF/*.DSA',
+                'META-INF/*.RSA',
+            ]
+        }
+    }
+}
+`;
+      cfg.modResults.contents += block;
+    }
+    return cfg;
+  });
+
   return config;
 };

@@ -2,7 +2,7 @@
  * The downloads asked for and not finished: what each one is, and the songs it
  * still owes. Pure half of `store/downloadJobs`, which keeps them on disk.
  */
-import type { Album, Playlist, Song } from '@/api/subsonic';
+import type { Album, Song } from '@/api/subsonic';
 
 export interface EpisodeRef {
   id: string;
