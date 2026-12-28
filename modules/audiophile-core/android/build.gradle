@@ -22,7 +22,7 @@ android {
       jniLibs.srcDirs = ['src/main/jniLibs']
     }
   }
-  packagingOptions {
+  packaging {
     jniLibs {
       useLegacyPackaging = false
     }

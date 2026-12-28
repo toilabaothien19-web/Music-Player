@@ -201,7 +201,7 @@ mod android {
 
     #[no_mangle]
     pub extern "system" fn Java_expo_modules_audiophilecore_NativeAudioCore_nativeInit(
-        env: JNIEnv,
+        mut env: JNIEnv,
         class: JClass,
     ) {
         android_logger::init_once(
@@ -212,7 +212,10 @@ mod android {
         if let Ok(vm) = env.get_java_vm() {
             let _ = JVM.set(vm);
         }
-        if let Ok(global) = env.new_global_ref(class) {
+        let target_cls = env
+            .find_class("expo/modules/audiophilecore/NativeAudioCore")
+            .unwrap_or(class);
+        if let Ok(global) = env.new_global_ref(target_cls) {
             let cell = BRIDGE_CLASS.get_or_init(|| Mutex::new(None));
             if let Ok(mut g) = cell.lock() {
                 *g = Some(global);

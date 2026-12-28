@@ -91,23 +91,23 @@ object NativeAudioCore {
 
   // --- Kotlin -> Rust JNI exports ---
 
-  external fun nativeInit()
-  external fun nativeAttachUsbDac(fd: Int, rawDesc: ByteArray, deviceName: String): String
-  external fun nativeDetachUsbDac()
-  external fun nativeSetOutputMode(mode: String)
-  external fun nativePlay(uri: String, headersJson: String): String
-  external fun nativePrepareNext(uri: String, headersJson: String): String
-  external fun nativePause()
-  external fun nativeResume()
-  external fun nativeSeekToMs(ms: Long)
-  external fun nativeSetHardwareVolumeDb(db: Float)
-  external fun nativeSetBitPerfect(enabled: Boolean)
-  external fun nativeSetPeqFilters(enabled: Boolean, preampDb: Double, filtersJson: String)
-  external fun nativeImportAutoEq(presetText: String): String
-  external fun nativeSetReplayGain(trackGainDb: Double, preampDb: Double)
-  external fun nativeSetChannelBalance(balance: Double)
-  external fun nativeSetTargetSampleRate(sampleRate: Int)
-  external fun nativePlayTestTone(enabled: Boolean)
-  external fun nativeGetSignalPath(): String
-  external fun nativeGetDiagnostics(): String
+  @JvmStatic external fun nativeInit()
+  @JvmStatic external fun nativeAttachUsbDac(fd: Int, rawDesc: ByteArray, deviceName: String): String
+  @JvmStatic external fun nativeDetachUsbDac()
+  @JvmStatic external fun nativeSetOutputMode(mode: String)
+  @JvmStatic external fun nativePlay(uri: String, headersJson: String): String
+  @JvmStatic external fun nativePrepareNext(uri: String, headersJson: String): String
+  @JvmStatic external fun nativePause()
+  @JvmStatic external fun nativeResume()
+  @JvmStatic external fun nativeSeekToMs(ms: Long)
+  @JvmStatic external fun nativeSetHardwareVolumeDb(db: Float)
+  @JvmStatic external fun nativeSetBitPerfect(enabled: Boolean)
+  @JvmStatic external fun nativeSetPeqFilters(enabled: Boolean, preampDb: Double, filtersJson: String)
+  @JvmStatic external fun nativeImportAutoEq(presetText: String): String
+  @JvmStatic external fun nativeSetReplayGain(trackGainDb: Double, preampDb: Double)
+  @JvmStatic external fun nativeSetChannelBalance(balance: Double)
+  @JvmStatic external fun nativeSetTargetSampleRate(sampleRate: Int)
+  @JvmStatic external fun nativePlayTestTone(enabled: Boolean)
+  @JvmStatic external fun nativeGetSignalPath(): String
+  @JvmStatic external fun nativeGetDiagnostics(): String
 }

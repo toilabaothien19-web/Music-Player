@@ -177,8 +177,6 @@ enum InnerDecoder {
         format: Box<dyn FormatReader>,
         decoder: Box<dyn SymphDecoder>,
         track_id: u32,
-        sample_rate: u32,
-        channels: usize,
     },
     Dsd(DsdReader<Box<dyn MediaSource>>),
 }
@@ -310,8 +308,6 @@ impl OpenTrack {
                 format,
                 decoder,
                 track_id,
-                sample_rate,
-                channels,
             },
         })
     }

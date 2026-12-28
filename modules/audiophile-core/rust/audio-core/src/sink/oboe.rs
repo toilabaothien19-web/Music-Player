@@ -4,7 +4,9 @@
 //! so the crate compiles cleanly without bundling C++ Oboe headers, while supporting
 //! explicit `AAudio`, explicit `OpenSL ES`, or Oboe-style automatic fallback (`AAudio -> OpenSL ES`).
 
+#[cfg(target_os = "android")]
 use std::ffi::{c_void, CString};
+#[cfg(target_os = "android")]
 use std::ptr;
 
 use crate::sink::{AudioSink, NegotiatedFormat, SinkTelemetry, StreamConfig};
@@ -19,26 +21,41 @@ pub enum OboeBackendPreference {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ActiveOboeBackend {
     None,
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
     Aaudio,
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
     OpenslEs,
 }
 
-// AAudio C API constants (from NDK aaudio/AAudio.h)
+#[cfg(target_os = "android")]
 const AAUDIO_DIRECTION_OUTPUT: i32 = 0;
+#[cfg(target_os = "android")]
 const AAUDIO_SHARING_MODE_EXCLUSIVE: i32 = 0;
+#[cfg(target_os = "android")]
 const AAUDIO_SHARING_MODE_SHARED: i32 = 1;
+#[cfg(target_os = "android")]
 const AAUDIO_PERFORMANCE_MODE_LOW_LATENCY: i32 = 12;
+#[cfg(target_os = "android")]
 const AAUDIO_FORMAT_PCM_I16: i32 = 1;
+#[cfg(target_os = "android")]
 const AAUDIO_FORMAT_PCM_I32: i32 = 4;
 
+#[cfg(target_os = "android")]
 type FnCreateStreamBuilder = unsafe extern "C" fn(*mut *mut c_void) -> i32;
+#[cfg(target_os = "android")]
 type FnBuilderSetInt = unsafe extern "C" fn(*mut c_void, i32);
+#[cfg(target_os = "android")]
 type FnBuilderOpenStream = unsafe extern "C" fn(*mut c_void, *mut *mut c_void) -> i32;
+#[cfg(target_os = "android")]
 type FnBuilderDelete = unsafe extern "C" fn(*mut c_void) -> i32;
+#[cfg(target_os = "android")]
 type FnStreamOp = unsafe extern "C" fn(*mut c_void) -> i32;
+#[cfg(target_os = "android")]
 type FnStreamWrite = unsafe extern "C" fn(*mut c_void, *const c_void, i32, i64) -> i32;
+#[cfg(target_os = "android")]
 type FnStreamGetInt = unsafe extern "C" fn(*mut c_void) -> i32;
 
+#[cfg(target_os = "android")]
 struct AAudioVtable {
     _lib: *mut c_void,
     create_builder: FnCreateStreamBuilder,
@@ -59,10 +76,11 @@ struct AAudioVtable {
     get_xrun_count: FnStreamGetInt,
 }
 
+#[cfg(target_os = "android")]
 unsafe impl Send for AAudioVtable {}
 
+#[cfg(target_os = "android")]
 impl AAudioVtable {
-    #[cfg(target_os = "android")]
     unsafe fn load() -> Result<Self, String> {
         let name = CString::new("libaaudio.so").unwrap();
         let lib = libc::dlopen(name.as_ptr(), libc::RTLD_NOW);
@@ -105,13 +123,17 @@ impl AAudioVtable {
 pub struct OboeSink {
     preference: OboeBackendPreference,
     active_backend: ActiveOboeBackend,
+    #[cfg(target_os = "android")]
     aaudio: Option<AAudioVtable>,
+    #[cfg(target_os = "android")]
     aaudio_stream: *mut c_void,
     sample_rate: u32,
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
     channels: u16,
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
     bit_depth: u8,
     underruns: u64,
-    // Fallback callback for OpenSL ES / Kotlin AudioTrack bridge when libOpenSLES is routed
+    #[cfg(target_os = "android")]
     opensl_bridge_active: bool,
 }
 
@@ -122,12 +144,15 @@ impl OboeSink {
         Self {
             preference,
             active_backend: ActiveOboeBackend::None,
+            #[cfg(target_os = "android")]
             aaudio: None,
+            #[cfg(target_os = "android")]
             aaudio_stream: ptr::null_mut(),
             sample_rate: 48_000,
             channels: 2,
             bit_depth: 24,
             underruns: 0,
+            #[cfg(target_os = "android")]
             opensl_bridge_active: false,
         }
     }

@@ -71,7 +71,6 @@ pub struct UsbExclusiveSink {
     descriptor: UsbAudioDescriptor,
     active_alt: Option<AudioStreamingAltSetting>,
     active_rate: u32,
-    active_bits: u8,
     feedback_tracker: Option<FeedbackTracker>,
     out_urbs: Vec<IsoUrbSlot>,
     fb_urbs: Vec<IsoUrbSlot>,
@@ -96,7 +95,6 @@ impl UsbExclusiveSink {
             descriptor,
             active_alt: None,
             active_rate: 0,
-            active_bits: 0,
             feedback_tracker: None,
             out_urbs: Vec::new(),
             fb_urbs: Vec::new(),
@@ -257,15 +255,10 @@ impl UsbExclusiveSink {
             urb.error_count = 0;
             urb.signr = 0;
             urb.usercontext = (0xF000 + idx) as *mut c_void;
+            let urb_ptr = slot.header_and_descs.as_mut_ptr() as *mut c_void;
 
-            if self
-                .ioctl_raw(
-                    USBDEVFS_SUBMITURB,
-                    slot.header_and_descs.as_mut_ptr() as *mut c_void,
-                )
-                .is_ok()
-            {
-                slot.in_flight = true;
+            if self.ioctl_raw(USBDEVFS_SUBMITURB, urb_ptr).is_ok() {
+                self.fb_urbs[idx].in_flight = true;
             } else {
                 self.urb_errors += 1;
             }
@@ -450,7 +443,6 @@ impl AudioSink for UsbExclusiveSink {
         };
 
         self.active_rate = cfg.sample_rate;
-        self.active_bits = alt.effective_bits();
         self.active_alt = Some(alt.clone());
         self.next_urb_idx = 0;
 
@@ -548,13 +540,11 @@ impl AudioSink for UsbExclusiveSink {
             urb.error_count = 0;
             urb.signr = 0;
             urb.usercontext = slot_idx as *mut c_void;
+            let urb_ptr = slot.header_and_descs.as_mut_ptr() as *mut c_void;
 
-            match self.ioctl_raw(
-                USBDEVFS_SUBMITURB,
-                slot.header_and_descs.as_mut_ptr() as *mut c_void,
-            ) {
+            match self.ioctl_raw(USBDEVFS_SUBMITURB, urb_ptr) {
                 Ok(_) => {
-                    slot.in_flight = true;
+                    self.out_urbs[slot_idx].in_flight = true;
                     self.next_urb_idx = self.next_urb_idx.wrapping_add(1);
                 }
                 Err(e) => {
@@ -611,12 +601,10 @@ impl AudioSink for UsbExclusiveSink {
         urb.buffer_length = copy_len as i32;
         urb.number_of_packets = pkts as i32;
         urb.usercontext = slot_idx as *mut c_void;
+        let urb_ptr = slot.header_and_descs.as_mut_ptr() as *mut c_void;
 
-        self.ioctl_raw(
-            USBDEVFS_SUBMITURB,
-            slot.header_and_descs.as_mut_ptr() as *mut c_void,
-        )?;
-        slot.in_flight = true;
+        self.ioctl_raw(USBDEVFS_SUBMITURB, urb_ptr)?;
+        self.out_urbs[slot_idx].in_flight = true;
         self.next_urb_idx = self.next_urb_idx.wrapping_add(1);
         Ok(copy_len)
     }

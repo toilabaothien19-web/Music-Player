@@ -87,7 +87,6 @@ struct EngineInner {
     playback_thread: Option<thread::JoinHandle<()>>,
     decoder_thread: Option<thread::JoinHandle<()>>,
     position_ms: Arc<AtomicU64>,
-    duration_ms: u64,
     is_playing: Arc<AtomicBool>,
     is_paused: Arc<AtomicBool>,
     test_tone_enabled: Arc<AtomicBool>,
@@ -122,7 +121,6 @@ impl AudioEngine {
                 playback_thread: None,
                 decoder_thread: None,
                 position_ms: Arc::new(AtomicU64::new(0)),
-                duration_ms: 0,
                 is_playing: Arc::new(AtomicBool::new(false)),
                 is_paused: Arc::new(AtomicBool::new(false)),
                 test_tone_enabled: Arc::new(AtomicBool::new(false)),
@@ -315,7 +313,6 @@ impl AudioEngine {
             let mut g = self.inner.lock().unwrap();
             g.test_tone_enabled.store(false, Ordering::SeqCst);
             g.active_track = Some(info.clone());
-            g.duration_ms = info.duration_ms;
             g.stop_flag = stop_flag;
             g.is_playing = is_playing;
             g.is_paused = is_paused;
@@ -500,7 +497,6 @@ impl AudioEngine {
                             dop_packer = DopPacker::new(current_fmt.channels as usize);
                             if let Ok(mut g) = engine_ref.lock() {
                                 g.active_track = Some(current_fmt.clone());
-                                g.duration_ms = current_fmt.duration_ms;
                                 g.negotiated = Some(negotiated.clone());
                             }
                             #[cfg(target_os = "android")]

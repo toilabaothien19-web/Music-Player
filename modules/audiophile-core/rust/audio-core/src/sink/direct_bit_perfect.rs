@@ -10,7 +10,6 @@ pub struct DirectBitPerfectSink {
     sample_rate: u32,
     channels: u16,
     bit_depth: u8,
-    is_bit_perfect_active: bool,
     opened: bool,
 }
 
@@ -20,7 +19,6 @@ impl DirectBitPerfectSink {
             sample_rate: 48_000,
             channels: 2,
             bit_depth: 24,
-            is_bit_perfect_active: false,
             opened: false,
         }
     }
@@ -43,7 +41,7 @@ impl AudioSink for DirectBitPerfectSink {
             if bp < 0 {
                 return Err("DirectAudioTrackBridge failed to open AudioTrack".to_string());
             }
-            self.is_bit_perfect_active = bp == 2;
+            let is_bit_perfect_active = bp == 2;
             self.sample_rate = cfg.sample_rate;
             self.channels = cfg.channels;
             self.bit_depth = cfg.bit_depth;
@@ -59,7 +57,7 @@ impl AudioSink for DirectBitPerfectSink {
                 channels: self.channels,
                 is_raw_dsd: false,
                 is_dop: false,
-                is_bit_perfect: self.is_bit_perfect_active,
+                is_bit_perfect: is_bit_perfect_active,
                 backend_label: label.to_string(),
             })
         }
