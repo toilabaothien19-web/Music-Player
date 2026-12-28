@@ -15,12 +15,12 @@ use std::ffi::c_void;
 
 use crate::sink::{AudioSink, NegotiatedFormat, SinkTelemetry, StreamConfig};
 use crate::usb_ioctl::{
-    db_to_uac_volume_i16, UsbDevFsCtrlTransfer, UsbDevFsIsoPacketDesc, UsbDevFsSetInterface,
-    UsbDevFsUrb, UAC1_EP_SAMPLING_FREQ_CONTROL, UAC1_SET_CUR, UAC2_CS_CUR,
-    UAC2_CS_SAM_FREQ_CONTROL, UAC_FU_MUTE_CONTROL, UAC_FU_VOLUME_CONTROL, USBDEVFS_CONTROL,
-    USBDEVFS_DISCARDURB, USBDEVFS_REAPURBNDELAY, USBDEVFS_SETINTERFACE, USBDEVFS_SUBMITURB,
-    USBDEVFS_URB_ISO_ASAP, USBDEVFS_URB_TYPE_ISO, USB_REQ_TYPE_CLASS_EP_OUT,
-    USB_REQ_TYPE_CLASS_IF_OUT,
+    db_to_uac_volume_i16, UsbDevFsCtrlTransfer, UsbDevFsIoctl, UsbDevFsIsoPacketDesc,
+    UsbDevFsSetInterface, UsbDevFsUrb, UAC1_EP_SAMPLING_FREQ_CONTROL, UAC1_SET_CUR, UAC2_CS_CUR,
+    UAC2_CS_SAM_FREQ_CONTROL, UAC_FU_MUTE_CONTROL, UAC_FU_VOLUME_CONTROL, USBDEVFS_CLAIMINTERFACE,
+    USBDEVFS_CONTROL, USBDEVFS_DISCARDURB, USBDEVFS_DISCONNECT, USBDEVFS_IOCTL,
+    USBDEVFS_REAPURBNDELAY, USBDEVFS_SETINTERFACE, USBDEVFS_SUBMITURB, USBDEVFS_URB_ISO_ASAP,
+    USBDEVFS_URB_TYPE_ISO, USB_REQ_TYPE_CLASS_EP_OUT, USB_REQ_TYPE_CLASS_IF_OUT,
 };
 use crate::usb_uac::{
     parse_usb_descriptors, AudioStreamingAltSetting, FeedbackTracker, UacVersion,
@@ -163,22 +163,46 @@ impl UsbExclusiveSink {
     }
 
     #[cfg(any(target_os = "linux", target_os = "android"))]
-    fn ioctl_raw(&self, req: u64, arg: *mut c_void) -> Result<i32, String> {
+    fn ioctl_raw_with_errno(&self, req: u64, arg: *mut c_void) -> Result<i32, (Option<i32>, String)> {
         if self.detached || self.fd < 0 {
-            return Err("USB device detached".to_string());
+            return Err((None, "USB device detached".to_string()));
         }
         let rc = unsafe { libc::ioctl(self.fd, req as _, arg) };
         if rc < 0 {
             let err = std::io::Error::last_os_error();
-            Err(format!("usbdevfs ioctl 0x{req:X} failed: {err}"))
+            Err((err.raw_os_error(), format!("usbdevfs ioctl 0x{req:X} failed: {err}")))
         } else {
             Ok(rc)
         }
     }
 
     #[cfg(not(any(target_os = "linux", target_os = "android")))]
-    fn ioctl_raw(&self, _req: u64, _arg: *mut c_void) -> Result<i32, String> {
-        Err("usbdevfs is only available on Linux/Android".to_string())
+    fn ioctl_raw_with_errno(&self, _req: u64, _arg: *mut c_void) -> Result<i32, (Option<i32>, String)> {
+        Err((None, "usbdevfs is only available on Linux/Android".to_string()))
+    }
+
+    fn ioctl_raw(&self, req: u64, arg: *mut c_void) -> Result<i32, String> {
+        self.ioctl_raw_with_errno(req, arg).map_err(|(_, msg)| msg)
+    }
+
+    fn ensure_interface_claimed(&self, interface: u8) {
+        let mut disconnect = UsbDevFsIoctl {
+            ifno: interface as i32,
+            ioctl_code: USBDEVFS_DISCONNECT as i32,
+            data: std::ptr::null_mut(),
+        };
+        // Ignore errors when no kernel driver is currently bound to this interface.
+        let _ = self.ioctl_raw_with_errno(
+            USBDEVFS_IOCTL,
+            &mut disconnect as *mut _ as *mut c_void,
+        );
+
+        let mut ifno: u32 = interface as u32;
+        // Ignore errors if this fd already holds the interface claim.
+        let _ = self.ioctl_raw_with_errno(
+            USBDEVFS_CLAIMINTERFACE,
+            &mut ifno as *mut _ as *mut c_void,
+        );
     }
 
     fn control_transfer(
@@ -202,12 +226,28 @@ impl UsbExclusiveSink {
     }
 
     fn set_interface(&self, interface: u8, alt_setting: u8) -> Result<(), String> {
+        const EBUSY_ERRNO: i32 = 16;
+        self.ensure_interface_claimed(interface);
         let mut si = UsbDevFsSetInterface {
             interface: interface as u32,
             altsetting: alt_setting as u32,
         };
-        self.ioctl_raw(USBDEVFS_SETINTERFACE, &mut si as *mut _ as *mut c_void)?;
-        Ok(())
+        let mut last_err = String::new();
+        for attempt in 0..=3 {
+            match self.ioctl_raw_with_errno(USBDEVFS_SETINTERFACE, &mut si as *mut _ as *mut c_void) {
+                Ok(_) => return Ok(()),
+                Err((errno, msg)) => {
+                    last_err = msg;
+                    if errno == Some(EBUSY_ERRNO) && attempt < 3 {
+                        self.ensure_interface_claimed(interface);
+                        std::thread::sleep(std::time::Duration::from_millis(60));
+                        continue;
+                    }
+                    return Err(last_err);
+                }
+            }
+        }
+        Err(last_err)
     }
 
     fn set_sample_rate(&self, alt: &AudioStreamingAltSetting, rate: u32) -> Result<(), String> {

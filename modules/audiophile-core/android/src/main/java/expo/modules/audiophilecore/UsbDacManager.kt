@@ -198,19 +198,46 @@ class UsbDacManager(
       return
     }
 
-    // Claim all USB Audio interfaces with force=true to detach kernel snd-usb-audio driver
+    // Claim each unique USB Audio interface with force=true to detach kernel snd-usb-audio driver.
+    // Deduplicate by iface.id since Android lists one UsbInterface entry per alt-setting.
+    val seenInterfaceIds = HashSet<Int>()
     var claimedAny = false
+    var hasStreaming = false
+    var claimedStreaming = false
     for (i in 0 until device.interfaceCount) {
       val iface = device.getInterface(i)
-      if (iface.interfaceClass == UsbConstants.USB_CLASS_AUDIO) {
-        if (conn.claimInterface(iface, true)) {
+      if (iface.interfaceClass == UsbConstants.USB_CLASS_AUDIO && seenInterfaceIds.add(iface.id)) {
+        val isStreaming = iface.interfaceSubclass == 2
+        if (isStreaming) {
+          hasStreaming = true
+        }
+        var claimed = conn.claimInterface(iface, true)
+        var attempt = 0
+        while (!claimed && attempt < 3) {
+          attempt++
+          try {
+            Thread.sleep(80)
+          } catch (_: InterruptedException) {
+            // ignore
+          }
+          claimed = conn.claimInterface(iface, true)
+        }
+        if (claimed) {
           claimedInterfaces.add(iface)
           claimedAny = true
+          if (isStreaming) {
+            claimedStreaming = true
+          }
         }
       }
     }
+    if (hasStreaming && !claimedStreaming) {
+      releaseClaimed(conn)
+      onComplete(null, "Could not claim USB AudioStreaming interface exclusively (in use by system audio)")
+      return
+    }
     if (!claimedAny) {
-      conn.close()
+      releaseClaimed(conn)
       onComplete(null, "Could not claim USB audio interface exclusively")
       return
     }
