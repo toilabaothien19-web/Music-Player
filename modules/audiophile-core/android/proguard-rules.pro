@@ -3,6 +3,7 @@
 -keep class expo.modules.audiophilecore.NativeAudioCore { *; }
 -keep class expo.modules.audiophilecore.AudiophileCoreModule { *; }
 -keep class expo.modules.audiophilecore.AudiophilePlaybackService { *; }
+-keep class expo.modules.audiophilecore.HardwareVolumeController { *; }
 
 -keepclasseswithmembernames class * {
     native <methods>;

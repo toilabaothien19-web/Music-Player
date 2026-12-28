@@ -33,6 +33,7 @@ class UsbDacManager(
 
   private var activeDevice: UsbDevice? = null
   private var activeConnection: UsbDeviceConnection? = null
+  private var activeHasVolCtrl: Boolean = false
   private val claimedInterfaces = mutableListOf<UsbInterface>()
   private var pendingPermissionCallback: ((Boolean, UsbDevice?) -> Unit)? = null
   private var receiverRegistered = false
@@ -116,6 +117,8 @@ class UsbDacManager(
   }
 
   fun activeVidPid(): String? = activeDevice?.let { formatVidPid(it) }
+
+  fun activeHasVolumeControl(): Boolean = activeDevice != null && activeHasVolCtrl
 
   fun listAudioDacs(): List<Map<String, Any?>> {
     val mgr = usbManager ?: return emptyList()
@@ -242,6 +245,7 @@ class UsbDacManager(
 
     activeDevice = device
     activeConnection = conn
+    activeHasVolCtrl = hasVolCtrl
 
     val info = deviceToMap(device, true).toMutableMap().apply {
       put("uacVersion", uacVersion ?: "UAC")
@@ -290,6 +294,7 @@ class UsbDacManager(
     val conn = activeConnection
     activeConnection = null
     activeDevice = null
+    activeHasVolCtrl = false
     if (conn != null) {
       releaseClaimed(conn)
     }

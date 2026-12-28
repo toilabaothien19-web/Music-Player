@@ -18,7 +18,9 @@ use crate::decoder::{
     create_chunk_ring, sanitize_url_for_log, spawn_decoder_thread, DecodedChunk, OpenTrack,
     PlaybackError, SourceKind, TrackFormat,
 };
-use crate::dsp::{parse_autoeq_preset, DopPacker, DspConfig, DspPipeline, PeqFilterSpec, SineTestTone};
+use crate::dsp::{
+    parse_autoeq_preset, Bs2bPreset, DopPacker, DspConfig, DspPipeline, PeqFilterSpec, SineTestTone,
+};
 use crate::resampler::HighQualityResampler;
 use crate::sink::audio_track::AudioTrackSink;
 use crate::sink::direct_bit_perfect::DirectBitPerfectSink;
@@ -106,6 +108,8 @@ struct EngineInner {
     is_playing: Arc<AtomicBool>,
     is_paused: Arc<AtomicBool>,
     test_tone_enabled: Arc<AtomicBool>,
+    crossfade_ms: Arc<AtomicU64>,
+    bit_perfect_flag: Arc<AtomicBool>,
     telemetry: SinkTelemetry,
     last_error: String,
     last_error_code: String,
@@ -150,6 +154,8 @@ impl AudioEngine {
                 is_playing: Arc::new(AtomicBool::new(false)),
                 is_paused: Arc::new(AtomicBool::new(false)),
                 test_tone_enabled: Arc::new(AtomicBool::new(false)),
+                crossfade_ms: Arc::new(AtomicU64::new(0)),
+                bit_perfect_flag: Arc::new(AtomicBool::new(true)),
                 telemetry: SinkTelemetry::default(),
                 last_error: String::new(),
                 last_error_code: String::new(),
@@ -167,6 +173,63 @@ impl AudioEngine {
     pub fn set_bit_perfect(&self, enabled: bool) {
         if let Ok(mut g) = self.inner.lock() {
             g.dsp_config.bit_perfect = enabled;
+            g.bit_perfect_flag.store(enabled, Ordering::Relaxed);
+        }
+    }
+
+    pub fn set_digital_volume_db(&self, db: f64) {
+        if let Ok(mut g) = self.inner.lock() {
+            g.dsp_config.digital_volume_db = db.clamp(-96.0, 0.0);
+        }
+    }
+
+    pub fn set_crossfeed(&self, enabled: bool, preset_code: &str, cutoff_hz: f64, feed_db: f64) {
+        if let Ok(mut g) = self.inner.lock() {
+            let preset = Bs2bPreset::from_code(preset_code);
+            let (def_fc, def_fd) = preset.defaults();
+            g.dsp_config.crossfeed_enabled = enabled && preset != Bs2bPreset::Off;
+            g.dsp_config.crossfeed_preset = preset;
+            g.dsp_config.crossfeed_cutoff_hz = if preset == Bs2bPreset::Custom {
+                cutoff_hz.clamp(300.0, 2000.0)
+            } else {
+                def_fc
+            };
+            g.dsp_config.crossfeed_feed_db = if preset == Bs2bPreset::Custom {
+                feed_db.clamp(1.0, 15.0)
+            } else {
+                def_fd
+            };
+        }
+    }
+
+    pub fn set_convolver(&self, enabled: bool, ir_path: &str, ir_name: &str) {
+        if let Ok(mut g) = self.inner.lock() {
+            g.dsp_config.convolver_enabled = enabled && !ir_path.trim().is_empty();
+            g.dsp_config.convolver_ir_path = ir_path.trim().to_string();
+            g.dsp_config.convolver_ir_name = ir_name.trim().to_string();
+        }
+    }
+
+    pub fn set_skip_silence(&self, enabled: bool, threshold_db: f64, min_ms: u32) {
+        if let Ok(mut g) = self.inner.lock() {
+            g.dsp_config.skip_silence_enabled = enabled;
+            g.dsp_config.skip_silence_threshold_db = threshold_db.clamp(-70.0, -20.0);
+            g.dsp_config.skip_silence_min_ms = min_ms.clamp(100, 3000);
+        }
+    }
+
+    pub fn set_crossfade_sec(&self, sec: f64) {
+        if let Ok(mut g) = self.inner.lock() {
+            let clamped = sec.clamp(0.0, 12.0);
+            g.dsp_config.crossfade_sec = clamped;
+            g.crossfade_ms
+                .store((clamped * 1000.0).round() as u64, Ordering::Relaxed);
+        }
+    }
+
+    pub fn set_playback_speed(&self, speed: f64) {
+        if let Ok(mut g) = self.inner.lock() {
+            g.dsp_config.playback_speed = speed.clamp(0.5, 2.0);
         }
     }
 
@@ -350,12 +413,25 @@ impl AudioEngine {
         let seek_req = Arc::new(Mutex::new(None));
         let next_slot = Arc::new(Mutex::new(None));
 
+        let (cf_ms, bp_flag) = {
+            let g = self.inner.lock().unwrap();
+            g.bit_perfect_flag
+                .store(g.dsp_config.bit_perfect, Ordering::Relaxed);
+            g.crossfade_ms.store(
+                (g.dsp_config.crossfade_sec.clamp(0.0, 12.0) * 1000.0).round() as u64,
+                Ordering::Relaxed,
+            );
+            (g.crossfade_ms.clone(), g.bit_perfect_flag.clone())
+        };
+
         let dec_handle = spawn_decoder_thread(
             track,
             producer,
             stop_flag.clone(),
             seek_req.clone(),
             next_slot.clone(),
+            cf_ms,
+            bp_flag,
         );
 
         let engine_ref = self.inner.clone();
@@ -489,6 +565,18 @@ impl AudioEngine {
                         Ok(DecodedChunk::PcmF64(mut samples)) => {
                             empty_wait_since = None;
                             dsp.process_interleaved_f64(&mut samples);
+                            let active_speed = {
+                                let g = engine_ref.lock().unwrap();
+                                if g.dsp_config.bit_perfect {
+                                    1.0
+                                } else {
+                                    g.dsp_config.playback_speed.clamp(0.5, 2.0)
+                                }
+                            };
+                            let samples = dsp.apply_time_dsp(samples);
+                            if samples.is_empty() {
+                                continue;
+                            }
 
                             let processed = if let Some(rs) = resampler.as_mut() {
                                 rs.process(&samples).unwrap_or(samples)
@@ -506,7 +594,8 @@ impl AudioEngine {
                             let ch = negotiated.channels.max(1) as usize;
                             match sink.write_pcm_i32(&i32_buf, negotiated.bit_depth) {
                                 Ok(written_frames) => {
-                                    frames_played += written_frames as u64;
+                                    let scaled = ((written_frames as f64) * active_speed).round() as u64;
+                                    frames_played += scaled.max(written_frames as u64 / 2);
                                     let pos = frames_played * 1000
                                         / (negotiated.sample_rate.max(1) as u64);
                                     pb_pos.store(pos, Ordering::Relaxed);
@@ -855,12 +944,46 @@ impl AudioEngine {
 
         let mut active_dsp_list = Vec::new();
         if !bp {
+            if g.dsp_config.digital_volume_db < -0.05 {
+                active_dsp_list.push(format!(
+                    "Digital Volume ({:.1} dB)",
+                    g.dsp_config.digital_volume_db
+                ));
+            }
             if active_peq > 0 {
                 active_dsp_list.push(format!("Parametric EQ ({active_peq} bands)"));
             }
             let rg_total = g.dsp_config.replay_gain_db + g.dsp_config.replay_gain_preamp_db;
             if rg_total.abs() > 0.05 {
                 active_dsp_list.push(format!("ReplayGain ({rg_total:+.1} dB)"));
+            }
+            if g.dsp_config.crossfeed_enabled && g.dsp_config.crossfeed_preset != Bs2bPreset::Off {
+                active_dsp_list.push(format!(
+                    "BS2B Crossfeed ({}, {:.0} Hz / {:.1} dB)",
+                    g.dsp_config.crossfeed_preset.label(),
+                    g.dsp_config.crossfeed_cutoff_hz,
+                    g.dsp_config.crossfeed_feed_db
+                ));
+            }
+            if g.dsp_config.convolver_enabled && !g.dsp_config.convolver_ir_path.is_empty() {
+                let ir_label = if g.dsp_config.convolver_ir_name.is_empty() {
+                    "IR"
+                } else {
+                    g.dsp_config.convolver_ir_name.as_str()
+                };
+                active_dsp_list.push(format!("FIR Convolver ({ir_label})"));
+            }
+            if g.dsp_config.skip_silence_enabled {
+                active_dsp_list.push(format!(
+                    "Skip Silence ({:.0} dB)",
+                    g.dsp_config.skip_silence_threshold_db
+                ));
+            }
+            if g.dsp_config.crossfade_sec >= 0.5 {
+                active_dsp_list.push(format!("Crossfade ({:.1}s)", g.dsp_config.crossfade_sec));
+            }
+            if (g.dsp_config.playback_speed - 1.0).abs() >= 0.01 {
+                active_dsp_list.push(format!("Playback Speed ({:.2}x)", g.dsp_config.playback_speed));
             }
             if g.dsp_config.channel_balance.abs() > 0.01 {
                 let side = if g.dsp_config.channel_balance < 0.0 { "L" } else { "R" };

@@ -37,7 +37,7 @@ class AudiophilePlaybackService : Service() {
         return START_NOT_STICKY
       }
       ACTION_START, ACTION_UPDATE -> {
-        val title = intent.getStringExtra(EXTRA_TITLE) ?: "Audiophile Engine"
+        val title = intent.getStringExtra(EXTRA_TITLE) ?: "Reresonus"
         val artist = intent.getStringExtra(EXTRA_ARTIST) ?: "Bit-Perfect USB Audio"
         val playing = intent.getBooleanExtra(EXTRA_PLAYING, true)
         val notification = buildNotification(title, artist, playing)
@@ -88,7 +88,7 @@ class AudiophilePlaybackService : Service() {
       val mgr = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return
       val ch = NotificationChannel(
         CHANNEL_ID,
-        "Audiophile Audio Engine",
+        "Reresonus Audiophile Engine",
         NotificationManager.IMPORTANCE_LOW,
       ).apply {
         description = "Keeps USB DAC playback active in the background"
@@ -114,7 +114,7 @@ class AudiophilePlaybackService : Service() {
   companion object {
     private const val CHANNEL_ID = "audiophile_engine_playback"
     private const val NOTIFICATION_ID = 4401
-    private const val WAKE_LOCK_TAG = "Resonus:AudiophileUsbPlayback"
+    private const val WAKE_LOCK_TAG = "Reresonus:AudiophileUsbPlayback"
 
     const val ACTION_START = "expo.modules.audiophilecore.ACTION_START"
     const val ACTION_UPDATE = "expo.modules.audiophilecore.ACTION_UPDATE"

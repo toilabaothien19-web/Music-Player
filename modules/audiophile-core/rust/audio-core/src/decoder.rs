@@ -221,7 +221,7 @@ impl HttpMediaSource {
             req = req.set("Accept-Encoding", "identity");
         }
         if !has_header_ci(&self.headers, "User-Agent") {
-            req = req.set("User-Agent", "Resonus-AudiophileCore/1.0");
+            req = req.set("User-Agent", "Reresonus-AudiophileCore/1.0");
         }
         if offset > 0 {
             req = req.set("Range", &format!("bytes={offset}-"));
@@ -686,39 +686,206 @@ pub fn create_chunk_ring(capacity: usize) -> (Producer<DecodedChunk>, Consumer<D
     RingBuffer::new(capacity)
 }
 
-/// Spawns a background decoding loop supporting gapless handoff to `next_slot`.
+/// Spawns a background decoding loop supporting gapless handoff to `next_slot`
+/// and equal-power crossfade overlap mixing when `!bit_perfect && crossfade_ms > 0`.
 pub fn spawn_decoder_thread(
     mut current: OpenTrack,
     mut producer: Producer<DecodedChunk>,
     stop_flag: Arc<AtomicBool>,
     seek_request_ms: Arc<std::sync::Mutex<Option<u64>>>,
     next_track: Arc<std::sync::Mutex<Option<OpenTrack>>>,
+    crossfade_ms: Arc<std::sync::atomic::AtomicU64>,
+    bit_perfect_flag: Arc<AtomicBool>,
 ) -> thread::JoinHandle<()> {
+    fn push_blocking(
+        producer: &mut Producer<DecodedChunk>,
+        stop_flag: &AtomicBool,
+        chunk: DecodedChunk,
+    ) -> bool {
+        let mut pending = chunk;
+        loop {
+            if stop_flag.load(Ordering::Relaxed) {
+                return false;
+            }
+            match producer.push(pending) {
+                Ok(()) => return true,
+                Err(rtrb::PushError::Full(val)) => {
+                    pending = val;
+                    thread::sleep(std::time::Duration::from_millis(2));
+                }
+            }
+        }
+    }
+
     thread::Builder::new()
         .name("audiophile-decoder".to_string())
         .spawn(move || {
+            let mut played_frames: u64 = 0;
+            let mut fading_next: Option<OpenTrack> = None;
+            let mut fade_done_frames: u64 = 0;
+            let mut fade_total_frames: u64 = 0;
+            let mut next_carry: Vec<f64> = Vec::new();
+
             while !stop_flag.load(Ordering::Relaxed) {
                 if let Some(target_ms) = seek_request_ms.lock().ok().and_then(|mut g| g.take()) {
-                    let _ = current.seek_ms(target_ms);
-                }
-
-                match current.next_chunk() {
-                    Ok(Some(chunk)) => {
-                        let mut pending = chunk;
-                        loop {
-                            if stop_flag.load(Ordering::Relaxed) {
-                                return;
-                            }
-                            match producer.push(pending) {
-                                Ok(()) => break,
-                                Err(rtrb::PushError::Full(val)) => {
-                                    pending = val;
-                                    thread::sleep(std::time::Duration::from_millis(2));
+                    if current.seek_ms(target_ms).is_ok() {
+                        played_frames = target_ms * (current.info.sample_rate.max(1) as u64) / 1000;
+                        if let Some(prev_next) = fading_next.take() {
+                            if let Ok(mut g) = next_track.lock() {
+                                if g.is_none() {
+                                    *g = Some(prev_next);
                                 }
                             }
                         }
+                        fade_done_frames = 0;
+                        fade_total_frames = 0;
+                        next_carry.clear();
+                    }
+                }
+
+                // Check whether to begin equal-power crossfade into preloaded next track.
+                let bp = bit_perfect_flag.load(Ordering::Relaxed);
+                let cf_ms = crossfade_ms.load(Ordering::Relaxed);
+                if bp && fading_next.is_some() {
+                    // Immediately abort crossfade if Bit-Perfect is re-enabled mid-track.
+                    fading_next = None;
+                    next_carry.clear();
+                    fade_done_frames = 0;
+                    fade_total_frames = 0;
+                } else if !bp
+                    && cf_ms > 0
+                    && fading_next.is_none()
+                    && current.info.kind == SourceKind::Pcm
+                    && current.info.duration_ms > cf_ms
+                {
+                    let sr = current.info.sample_rate.max(1) as u64;
+                    let played_ms = played_frames * 1000 / sr;
+                    let remaining_ms = current.info.duration_ms.saturating_sub(played_ms);
+                    if remaining_ms <= cf_ms {
+                        let candidate = next_track.lock().ok().and_then(|mut g| {
+                            let ok = g.as_ref().map(|n| {
+                                n.info.kind == SourceKind::Pcm
+                                    && n.info.sample_rate == current.info.sample_rate
+                                    && n.info.channels == current.info.channels
+                            });
+                            if ok == Some(true) {
+                                g.take()
+                            } else {
+                                None
+                            }
+                        });
+                        if let Some(next) = candidate {
+                            fade_total_frames = (cf_ms * sr / 1000).max(1);
+                            fade_done_frames = 0;
+                            next_carry.clear();
+                            fading_next = Some(next);
+                        }
+                    }
+                }
+
+                match current.next_chunk() {
+                    Ok(Some(DecodedChunk::PcmF64(mut samples))) => {
+                        let ch = current.info.channels.max(1) as usize;
+                        let frames = samples.len() / ch;
+                        played_frames = played_frames.saturating_add(frames as u64);
+
+                        if let Some(next) = fading_next.as_mut() {
+                            while next_carry.len() < samples.len() {
+                                match next.next_chunk() {
+                                    Ok(Some(DecodedChunk::PcmF64(nb))) => {
+                                        next_carry.extend_from_slice(&nb);
+                                    }
+                                    _ => break,
+                                }
+                            }
+                            let avail_frames = (next_carry.len() / ch).min(frames);
+                            for f in 0..avail_frames {
+                                let t = (fade_done_frames as f64 / fade_total_frames.max(1) as f64)
+                                    .clamp(0.0, 1.0);
+                                let gain_out = (1.0 - t).sqrt();
+                                let gain_in = t.sqrt();
+                                for c in 0..ch {
+                                    let idx = f * ch + c;
+                                    samples[idx] =
+                                        samples[idx] * gain_out + next_carry[idx] * gain_in;
+                                }
+                                fade_done_frames = fade_done_frames.saturating_add(1);
+                            }
+                            if avail_frames > 0 {
+                                next_carry.drain(0..avail_frames * ch);
+                            }
+
+                            if !push_blocking(
+                                &mut producer,
+                                &stop_flag,
+                                DecodedChunk::PcmF64(samples),
+                            ) {
+                                return;
+                            }
+
+                            if fade_done_frames >= fade_total_frames {
+                                let next_owned = fading_next.take().unwrap();
+                                let boundary = DecodedChunk::TrackBoundary {
+                                    new_format: next_owned.info.clone(),
+                                    requires_clock_reconfig: false,
+                                };
+                                if !push_blocking(&mut producer, &stop_flag, boundary) {
+                                    return;
+                                }
+                                if !next_carry.is_empty() {
+                                    let carry = std::mem::take(&mut next_carry);
+                                    if !push_blocking(
+                                        &mut producer,
+                                        &stop_flag,
+                                        DecodedChunk::PcmF64(carry),
+                                    ) {
+                                        return;
+                                    }
+                                }
+                                played_frames = fade_done_frames;
+                                fade_done_frames = 0;
+                                fade_total_frames = 0;
+                                current = next_owned;
+                            }
+                        } else if !push_blocking(
+                            &mut producer,
+                            &stop_flag,
+                            DecodedChunk::PcmF64(samples),
+                        ) {
+                            return;
+                        }
+                    }
+                    Ok(Some(chunk)) => {
+                        if !push_blocking(&mut producer, &stop_flag, chunk) {
+                            return;
+                        }
                     }
                     Ok(None) => {
+                        if let Some(next_owned) = fading_next.take() {
+                            let boundary = DecodedChunk::TrackBoundary {
+                                new_format: next_owned.info.clone(),
+                                requires_clock_reconfig: false,
+                            };
+                            if !push_blocking(&mut producer, &stop_flag, boundary) {
+                                return;
+                            }
+                            if !next_carry.is_empty() {
+                                let carry = std::mem::take(&mut next_carry);
+                                if !push_blocking(
+                                    &mut producer,
+                                    &stop_flag,
+                                    DecodedChunk::PcmF64(carry),
+                                ) {
+                                    return;
+                                }
+                            }
+                            played_frames = fade_done_frames;
+                            fade_done_frames = 0;
+                            fade_total_frames = 0;
+                            current = next_owned;
+                            continue;
+                        }
+
                         // Gapless transition: switch to preloaded next track if ready
                         let preloaded = next_track.lock().ok().and_then(|mut g| g.take());
                         if let Some(next) = preloaded {
@@ -727,19 +894,10 @@ pub fn spawn_decoder_thread(
                                 new_format: next.info.clone(),
                                 requires_clock_reconfig: reconfig,
                             };
-                            let mut b = boundary;
-                            loop {
-                                if stop_flag.load(Ordering::Relaxed) {
-                                    return;
-                                }
-                                match producer.push(b) {
-                                    Ok(()) => break,
-                                    Err(rtrb::PushError::Full(val)) => {
-                                        b = val;
-                                        thread::sleep(std::time::Duration::from_millis(2));
-                                    }
-                                }
+                            if !push_blocking(&mut producer, &stop_flag, boundary) {
+                                return;
                             }
+                            played_frames = 0;
                             current = next;
                         } else {
                             let _ = producer.push(DecodedChunk::EndOfStream);

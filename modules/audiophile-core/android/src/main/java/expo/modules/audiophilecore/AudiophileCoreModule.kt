@@ -13,8 +13,9 @@ import java.util.concurrent.Executors
 class AudiophileCoreModule : Module() {
   private var volumeStore: DacVolumeStore? = null
   private var usbManager: UsbDacManager? = null
+  private var volumeController: HardwareVolumeController? = null
   private var ioExecutor = Executors.newSingleThreadExecutor()
-  private var lastTitle: String = "Resonus"
+  private var lastTitle: String = "Reresonus"
   private var lastArtist: String = "Audiophile Engine"
 
   private fun safeSendEvent(name: String, body: Map<String, Any?>) {
@@ -42,6 +43,7 @@ class AudiophileCoreModule : Module() {
       "onTrackTransition",
       "onPlaybackError",
       "onDacStateChange",
+      "onHardwareVolumeChange",
       "onError",
     )
 
@@ -52,7 +54,23 @@ class AudiophileCoreModule : Module() {
         val store = DacVolumeStore(ctx)
         volumeStore = store
 
+        volumeController = HardwareVolumeController(
+          context = ctx,
+          volumeStore = store,
+          usbManager = { usbManager },
+          onVolumeChanged = { db, isHardware ->
+            safeSendEvent(
+              "onHardwareVolumeChange",
+              mapOf("volumeDb" to db.toDouble(), "isHardware" to isHardware),
+            )
+          },
+        )
+
         usbManager = UsbDacManager(ctx, store) { attached, connected, dacInfo, reason ->
+          if (connected && dacInfo != null) {
+            val initDb = (dacInfo["initialVolumeDb"] as? Number)?.toFloat()
+            if (initDb != null) volumeController?.syncCurrentDb(initDb)
+          }
           safeSendEvent(
             "onDacStateChange",
             mapOf(
@@ -65,6 +83,7 @@ class AudiophileCoreModule : Module() {
         }.also { it.register() }
 
         NativeAudioCore.playbackStateListener = { playing, posMs, durMs, ended ->
+          volumeController?.onPlaybackChanged(playing)
           safeSendEvent(
             "onPlaybackStateChange",
             mapOf(
@@ -84,6 +103,7 @@ class AudiophileCoreModule : Module() {
         }
 
         NativeAudioCore.playbackErrorListener = { code, message ->
+          volumeController?.onPlaybackChanged(false)
           safeSendEvent(
             "onPlaybackError",
             mapOf("code" to code, "message" to message),
@@ -99,6 +119,12 @@ class AudiophileCoreModule : Module() {
     }
 
     OnDestroy {
+      try {
+        volumeController?.release()
+      } catch (_: Throwable) {
+        // ignore
+      }
+      volumeController = null
       try {
         usbManager?.disconnect()
         usbManager?.unregister()
@@ -217,6 +243,7 @@ class AudiophileCoreModule : Module() {
     }
 
     Function("stop") {
+      volumeController?.onPlaybackChanged(false)
       if (NativeAudioCore.isLoaded) {
         try {
           NativeAudioCore.nativeStop()
@@ -230,6 +257,7 @@ class AudiophileCoreModule : Module() {
     }
 
     Function("pause") {
+      volumeController?.onPlaybackChanged(false)
       if (NativeAudioCore.isLoaded) {
         NativeAudioCore.nativePause()
       }
@@ -239,6 +267,7 @@ class AudiophileCoreModule : Module() {
     }
 
     Function("resume") {
+      volumeController?.onPlaybackChanged(true)
       if (NativeAudioCore.isLoaded) {
         NativeAudioCore.nativeResume()
       }
@@ -255,12 +284,25 @@ class AudiophileCoreModule : Module() {
 
     Function("setHardwareVolume") { db: Double ->
       val clamped = db.toFloat().coerceIn(-127f, 0f)
+      volumeController?.syncCurrentDb(clamped)
       usbManager?.activeVidPid()?.let { vidPid ->
         volumeStore?.saveVolume(vidPid, clamped)
       }
       if (NativeAudioCore.isLoaded) {
         NativeAudioCore.nativeSetHardwareVolumeDb(clamped)
       }
+    }
+
+    Function("setDigitalVolume") { db: Double ->
+      val clamped = db.coerceIn(-96.0, 0.0)
+      volumeController?.syncCurrentDb(clamped.toFloat())
+      if (NativeAudioCore.isLoaded) {
+        NativeAudioCore.nativeSetDigitalVolumeDb(clamped)
+      }
+    }
+
+    Function("setVolumeButtonControl") { enabled: Boolean, stepDb: Double ->
+      volumeController?.configure(enabled, stepDb.toFloat())
     }
 
     Function("setBitPerfect") { enabled: Boolean ->
@@ -326,6 +368,37 @@ class AudiophileCoreModule : Module() {
     Function("setTargetSampleRate") { sampleRate: Int ->
       if (NativeAudioCore.isLoaded) {
         NativeAudioCore.nativeSetTargetSampleRate(sampleRate.coerceAtLeast(0))
+      }
+    }
+
+    Function("setCrossfeed") { enabled: Boolean, preset: String, cutoffHz: Double, feedDb: Double ->
+      if (NativeAudioCore.isLoaded) {
+        NativeAudioCore.nativeSetCrossfeed(enabled, preset, cutoffHz, feedDb)
+      }
+    }
+
+    Function("setConvolver") { enabled: Boolean, irPath: String, irName: String ->
+      if (NativeAudioCore.isLoaded) {
+        val cleanPath = irPath.removePrefix("file://")
+        NativeAudioCore.nativeSetConvolver(enabled, cleanPath, irName)
+      }
+    }
+
+    Function("setSkipSilence") { enabled: Boolean, thresholdDb: Double, minMs: Int ->
+      if (NativeAudioCore.isLoaded) {
+        NativeAudioCore.nativeSetSkipSilence(enabled, thresholdDb, minMs)
+      }
+    }
+
+    Function("setCrossfadeSec") { sec: Double ->
+      if (NativeAudioCore.isLoaded) {
+        NativeAudioCore.nativeSetCrossfadeSec(sec.coerceIn(0.0, 12.0))
+      }
+    }
+
+    Function("setPlaybackSpeed") { speed: Double ->
+      if (NativeAudioCore.isLoaded) {
+        NativeAudioCore.nativeSetPlaybackSpeed(speed.coerceIn(0.5, 2.0))
       }
     }
 

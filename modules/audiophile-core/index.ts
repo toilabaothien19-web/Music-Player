@@ -109,6 +109,11 @@ export interface DacStateEvent {
   reason?: string;
 }
 
+export interface HardwareVolumeChangeEvent {
+  volumeDb: number;
+  isHardware: boolean;
+}
+
 export interface EngineErrorEvent {
   code?: string;
   message: string;
@@ -119,6 +124,7 @@ type AudiophileEvents = {
   onTrackTransition: (event: TrackTransitionEvent) => void;
   onPlaybackError: (event: PlaybackErrorEvent) => void;
   onDacStateChange: (event: DacStateEvent) => void;
+  onHardwareVolumeChange: (event: HardwareVolumeChangeEvent) => void;
   onError: (event: EngineErrorEvent) => void;
 };
 
@@ -135,12 +141,19 @@ interface NativeAudiophileCore {
   resume: () => void;
   seekTo: (ms: number) => void;
   setHardwareVolume: (db: number) => void;
+  setDigitalVolume: (db: number) => void;
+  setVolumeButtonControl: (enabled: boolean, stepDb: number) => void;
   setBitPerfect: (enabled: boolean) => void;
   setPeqFilters: (enabled: boolean, preampDb: number, filters: PeqFilterBand[]) => void;
   importAutoEqPreset: (presetText: string) => Promise<AutoEqImportResult>;
   setReplayGain: (trackGainDb: number, preampDb: number) => void;
   setChannelBalance: (balance: number) => void;
   setTargetSampleRate: (sampleRate: number) => void;
+  setCrossfeed: (enabled: boolean, preset: string, cutoffHz: number, feedDb: number) => void;
+  setConvolver: (enabled: boolean, irPath: string, irName: string) => void;
+  setSkipSilence: (enabled: boolean, thresholdDb: number, minMs: number) => void;
+  setCrossfadeSec: (sec: number) => void;
+  setPlaybackSpeed: (speed: number) => void;
   setSafeVolumeOnNewDac: (enabled: boolean, safeDb: number) => void;
   playTestTone: (enabled: boolean) => void;
   getSignalPath: () => SignalPathInfo;

@@ -4520,6 +4520,7 @@ export function initRemoteIntegration() {
     if (s.crossfadeSec !== lastCrossfadeSec) {
       lastCrossfadeSec = s.crossfadeSec;
       if (isUpnpConnected()) void upnpSetCrossfade(s.crossfadeSec > 0);
+      useAudiophile.getState().setCrossfadeSec(s.crossfadeSec);
     }
   });
   // Controls pressed in the notification/lock screen or volume buttons during

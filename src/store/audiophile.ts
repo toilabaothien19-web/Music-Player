@@ -131,6 +131,8 @@ export interface NativeAudiophileCore {
   resume: () => void;
   seekTo: (ms: number) => void;
   setHardwareVolume: (db: number) => void;
+  setDigitalVolume: (db: number) => void;
+  setVolumeButtonControl: (enabled: boolean, stepDb: number) => void;
   setBitPerfect: (enabled: boolean) => void;
   setPeqFilters: (enabled: boolean, preampDb: number, filters: PeqFilterBand[]) => void;
   importAutoEqPreset: (
@@ -139,6 +141,11 @@ export interface NativeAudiophileCore {
   setReplayGain: (trackGainDb: number, preampDb: number) => void;
   setChannelBalance: (balance: number) => void;
   setTargetSampleRate: (sampleRate: number) => void;
+  setCrossfeed: (enabled: boolean, preset: string, cutoffHz: number, feedDb: number) => void;
+  setConvolver: (enabled: boolean, irPath: string, irName: string) => void;
+  setSkipSilence: (enabled: boolean, thresholdDb: number, minMs: number) => void;
+  setCrossfadeSec: (sec: number) => void;
+  setPlaybackSpeed: (speed: number) => void;
   setSafeVolumeOnNewDac: (enabled: boolean, safeDb: number) => void;
   playTestTone: (enabled: boolean) => void;
   getSignalPath: () => SignalPathInfo;
@@ -281,6 +288,22 @@ interface StoredPrefs {
   targetSampleRate: number;
   safeVolumeOnNewDac: boolean;
   safeVolumeDb: number;
+  autoDeviceEqEnabled: boolean;
+  devicePresets: DeviceEqPreset[];
+  volumeButtonControlEnabled: boolean;
+  volumeStepDb: number;
+  crossfeedEnabled: boolean;
+  crossfeedPreset: CrossfeedPreset;
+  crossfeedCutoffHz: number;
+  crossfeedFeedDb: number;
+  convolverEnabled: boolean;
+  convolverIrPath: string;
+  convolverIrName: string;
+  skipSilenceEnabled: boolean;
+  skipSilenceThresholdDb: number;
+  skipSilenceMinMs: number;
+  crossfadeSec: number;
+  playbackSpeed: number;
 }
 
 interface AudiophileState extends StoredPrefs {
@@ -288,6 +311,8 @@ interface AudiophileState extends StoredPrefs {
   nativeAvailable: boolean;
   detectedDacs: UsbDacInfo[];
   connectedDac: UsbDacInfo | null;
+  activeDeviceKey: string;
+  activeDeviceLabel: string;
   hardwareVolumeDb: number;
   testToneEnabled: boolean;
   signalPath: SignalPathInfo;
@@ -309,6 +334,16 @@ interface AudiophileState extends StoredPrefs {
   setTargetSampleRate: (rate: number) => void;
   setSafeVolumeOnNewDac: (on: boolean, safeDb?: number) => void;
   setHardwareVolumeDb: (db: number) => void;
+  setAutoDeviceEqEnabled: (on: boolean) => void;
+  saveCurrentPresetForDevice: () => void;
+  deleteDevicePreset: (deviceKey: string) => void;
+  syncActiveOutputDevice: (notify?: boolean) => void;
+  setVolumeButtonControl: (enabled: boolean, stepDb?: number) => void;
+  setCrossfeed: (preset: CrossfeedPreset, cutoffHz?: number, feedDb?: number) => void;
+  setConvolver: (enabled: boolean, irPath?: string, irName?: string) => void;
+  setSkipSilence: (enabled: boolean, thresholdDb?: number, minMs?: number) => void;
+  setCrossfadeSec: (sec: number) => void;
+  setPlaybackSpeed: (speed: number) => void;
   detectDacs: () => UsbDacInfo[];
   connectDac: (vidPid?: string | null) => Promise<UsbDacInfo | null>;
   disconnectDac: () => Promise<void>;
@@ -318,6 +353,7 @@ interface AudiophileState extends StoredPrefs {
 }
 
 let eventsWired = false;
+let routeUnsub: (() => void) | null = null;
 let playbackBridgeHandlers: {
   onState?: (e: PlaybackStateEvent) => void;
   onTransition?: (e: TrackTransitionEvent) => void;
@@ -327,6 +363,17 @@ let playbackBridgeHandlers: {
 
 export function registerAudiophilePlayerHandlers(handlers: typeof playbackBridgeHandlers) {
   playbackBridgeHandlers = handlers;
+}
+
+function crossfeedDefaults(preset: CrossfeedPreset): [number, number] {
+  switch (preset) {
+    case 'chu_moy':
+      return [700, 6.0];
+    case 'jan_meier':
+      return [650, 9.5];
+    default:
+      return [700, 4.5];
+  }
 }
 
 function persistPrefs(s: StoredPrefs) {
@@ -341,6 +388,22 @@ function persistPrefs(s: StoredPrefs) {
     targetSampleRate: s.targetSampleRate,
     safeVolumeOnNewDac: s.safeVolumeOnNewDac,
     safeVolumeDb: s.safeVolumeDb,
+    autoDeviceEqEnabled: s.autoDeviceEqEnabled,
+    devicePresets: s.devicePresets,
+    volumeButtonControlEnabled: s.volumeButtonControlEnabled,
+    volumeStepDb: s.volumeStepDb,
+    crossfeedEnabled: s.crossfeedEnabled,
+    crossfeedPreset: s.crossfeedPreset,
+    crossfeedCutoffHz: s.crossfeedCutoffHz,
+    crossfeedFeedDb: s.crossfeedFeedDb,
+    convolverEnabled: s.convolverEnabled,
+    convolverIrPath: s.convolverIrPath,
+    convolverIrName: s.convolverIrName,
+    skipSilenceEnabled: s.skipSilenceEnabled,
+    skipSilenceThresholdDb: s.skipSilenceThresholdDb,
+    skipSilenceMinMs: s.skipSilenceMinMs,
+    crossfadeSec: s.crossfadeSec,
+    playbackSpeed: s.playbackSpeed,
   };
   void setItem(STORAGE_KEY, JSON.stringify(data));
 }
@@ -354,6 +417,21 @@ function syncAllToNative(s: StoredPrefs) {
     audiophileNative.setChannelBalance(s.channelBalance);
     audiophileNative.setTargetSampleRate(s.targetSampleRate);
     audiophileNative.setSafeVolumeOnNewDac(s.safeVolumeOnNewDac, s.safeVolumeDb);
+    audiophileNative.setVolumeButtonControl(s.volumeButtonControlEnabled, s.volumeStepDb);
+    audiophileNative.setCrossfeed(
+      s.crossfeedEnabled && s.crossfeedPreset !== 'off',
+      s.crossfeedPreset,
+      s.crossfeedCutoffHz,
+      s.crossfeedFeedDb,
+    );
+    audiophileNative.setConvolver(s.convolverEnabled, s.convolverIrPath, s.convolverIrName);
+    audiophileNative.setSkipSilence(
+      s.skipSilenceEnabled,
+      s.skipSilenceThresholdDb,
+      s.skipSilenceMinMs,
+    );
+    audiophileNative.setCrossfadeSec(s.crossfadeSec);
+    audiophileNative.setPlaybackSpeed(s.playbackSpeed);
   } catch {
     // ignore if native library not loaded
   }
@@ -372,8 +450,26 @@ export const useAudiophile = create<AudiophileState>((set, get) => ({
   targetSampleRate: 0,
   safeVolumeOnNewDac: true,
   safeVolumeDb: -20,
+  autoDeviceEqEnabled: true,
+  devicePresets: [],
+  volumeButtonControlEnabled: true,
+  volumeStepDb: 1.0,
+  crossfeedEnabled: false,
+  crossfeedPreset: 'off',
+  crossfeedCutoffHz: 700,
+  crossfeedFeedDb: 4.5,
+  convolverEnabled: false,
+  convolverIrPath: '',
+  convolverIrName: '',
+  skipSilenceEnabled: false,
+  skipSilenceThresholdDb: -45,
+  skipSilenceMinMs: 300,
+  crossfadeSec: 0,
+  playbackSpeed: 1.0,
   detectedDacs: [],
   connectedDac: null,
+  activeDeviceKey: 'speaker',
+  activeDeviceLabel: 'Phone Speaker',
   hardwareVolumeDb: -20,
   testToneEnabled: false,
   signalPath: EMPTY_SIGNAL_PATH,
@@ -412,6 +508,23 @@ export const useAudiophile = create<AudiophileState>((set, get) => ({
       targetSampleRate: typeof stored?.targetSampleRate === 'number' ? stored.targetSampleRate : 0,
       safeVolumeOnNewDac: stored?.safeVolumeOnNewDac ?? true,
       safeVolumeDb: typeof stored?.safeVolumeDb === 'number' ? stored.safeVolumeDb : -20,
+      autoDeviceEqEnabled: stored?.autoDeviceEqEnabled ?? true,
+      devicePresets: Array.isArray(stored?.devicePresets) ? stored.devicePresets : [],
+      volumeButtonControlEnabled: stored?.volumeButtonControlEnabled ?? true,
+      volumeStepDb: typeof stored?.volumeStepDb === 'number' ? stored.volumeStepDb : 1.0,
+      crossfeedEnabled: stored?.crossfeedEnabled ?? false,
+      crossfeedPreset: stored?.crossfeedPreset ?? 'off',
+      crossfeedCutoffHz: typeof stored?.crossfeedCutoffHz === 'number' ? stored.crossfeedCutoffHz : 700,
+      crossfeedFeedDb: typeof stored?.crossfeedFeedDb === 'number' ? stored.crossfeedFeedDb : 4.5,
+      convolverEnabled: stored?.convolverEnabled ?? false,
+      convolverIrPath: typeof stored?.convolverIrPath === 'string' ? stored.convolverIrPath : '',
+      convolverIrName: typeof stored?.convolverIrName === 'string' ? stored.convolverIrName : '',
+      skipSilenceEnabled: stored?.skipSilenceEnabled ?? false,
+      skipSilenceThresholdDb:
+        typeof stored?.skipSilenceThresholdDb === 'number' ? stored.skipSilenceThresholdDb : -45,
+      skipSilenceMinMs: typeof stored?.skipSilenceMinMs === 'number' ? stored.skipSilenceMinMs : 300,
+      crossfadeSec: typeof stored?.crossfadeSec === 'number' ? stored.crossfadeSec : 0,
+      playbackSpeed: typeof stored?.playbackSpeed === 'number' ? stored.playbackSpeed : 1.0,
     };
 
     set({ ...next, hydrated: true, nativeAvailable: nativeOk });
@@ -425,6 +538,17 @@ export const useAudiophile = create<AudiophileState>((set, get) => ({
       }
     }
 
+    get().syncActiveOutputDevice(false);
+    if (!routeUnsub) {
+      try {
+        routeUnsub = subscribeAudioRoute(() => {
+          get().syncActiveOutputDevice(true);
+        });
+      } catch {
+        // ignore if AudioRoute module unavailable
+      }
+    }
+
     if (audiophileNative && !eventsWired) {
       try {
         eventsWired = true;
@@ -434,6 +558,14 @@ export const useAudiophile = create<AudiophileState>((set, get) => ({
         audiophileNative.addListener<TrackTransitionEvent>('onTrackTransition', (e) => {
           playbackBridgeHandlers.onTransition?.(e);
         });
+        audiophileNative.addListener<{ volumeDb: number; isHardware: boolean }>(
+          'onHardwareVolumeChange',
+          (e) => {
+            if (typeof e.volumeDb === 'number') {
+              set({ hardwareVolumeDb: e.volumeDb });
+            }
+          },
+        );
         audiophileNative.addListener<DacStateEvent>('onDacStateChange', (e) => {
           if (e.connected && e.dac) {
             const vol =
@@ -442,10 +574,12 @@ export const useAudiophile = create<AudiophileState>((set, get) => ({
                 : get().hardwareVolumeDb;
             set({ connectedDac: e.dac, hardwareVolumeDb: vol, lastError: '' });
             get().detectDacs();
+            get().syncActiveOutputDevice(true);
             get().refreshTelemetry();
           } else if (e.reason === 'detached') {
             set({ connectedDac: null });
             get().detectDacs();
+            get().syncActiveOutputDevice(true);
             get().refreshTelemetry();
             playbackBridgeHandlers.onDacDetached?.();
           } else if (e.attached && !e.connected && get().autoSwitchUsbDac && e.dac) {
@@ -453,6 +587,7 @@ export const useAudiophile = create<AudiophileState>((set, get) => ({
           } else {
             set({ connectedDac: null });
             get().detectDacs();
+            get().syncActiveOutputDevice(false);
             get().refreshTelemetry();
           }
         });
@@ -594,6 +729,137 @@ export const useAudiophile = create<AudiophileState>((set, get) => ({
     const clamped = Math.max(-96, Math.min(0, Math.round(db * 2) / 2));
     set({ hardwareVolumeDb: clamped });
     audiophileNative?.setHardwareVolume(clamped);
+  },
+
+  setAutoDeviceEqEnabled: (on) => {
+    set({ autoDeviceEqEnabled: on });
+    persistPrefs(get());
+    if (on) get().syncActiveOutputDevice(false);
+  },
+
+  saveCurrentPresetForDevice: () => {
+    const s = get();
+    const resolved = resolveOutputDevice(s.connectedDac, getAudioRoute());
+    const preset: DeviceEqPreset = {
+      deviceKey: resolved.key,
+      label: resolved.label,
+      preampDb: s.peqPreampDb,
+      filters: s.peqFilters.map((f) => ({ ...f })),
+      updatedAt: Date.now(),
+    };
+    const next = upsertDevicePreset(s.devicePresets, preset);
+    set({
+      devicePresets: next,
+      activeDeviceKey: resolved.key,
+      activeDeviceLabel: resolved.label,
+    });
+    persistPrefs(get());
+  },
+
+  deleteDevicePreset: (deviceKey) => {
+    const next = removeDevicePreset(get().devicePresets, deviceKey);
+    set({ devicePresets: next });
+    persistPrefs(get());
+  },
+
+  syncActiveOutputDevice: (notify = false) => {
+    const s = get();
+    const resolved = resolveOutputDevice(s.connectedDac, getAudioRoute());
+    const changed = resolved.key !== s.activeDeviceKey;
+    set({ activeDeviceKey: resolved.key, activeDeviceLabel: resolved.label });
+    if (!s.autoDeviceEqEnabled || !changed) return;
+
+    const match = findDevicePreset(s.devicePresets, resolved.key);
+    if (match && match.filters.length > 0) {
+      const filters = match.filters.map((f) => ({
+        enabled: f.enabled,
+        type: f.type as PeqFilterType,
+        freq: f.freq,
+        gain: f.gain,
+        q: f.q,
+      }));
+      set({
+        peqEnabled: true,
+        peqPreampDb: match.preampDb,
+        peqFilters: filters,
+      });
+      audiophileNative?.setPeqFilters(true, match.preampDb, filters);
+      persistPrefs(get());
+      if (notify) {
+        try {
+          useToast.getState().show(`AutoEQ: ${match.label}`);
+        } catch {
+          // ignore if toast store not ready
+        }
+      }
+      get().refreshTelemetry();
+    }
+  },
+
+  setVolumeButtonControl: (enabled, stepDb) => {
+    const step = stepDb ?? get().volumeStepDb;
+    set({ volumeButtonControlEnabled: enabled, volumeStepDb: step });
+    audiophileNative?.setVolumeButtonControl(enabled, step);
+    persistPrefs(get());
+  },
+
+  setCrossfeed: (preset, cutoffHz, feedDb) => {
+    const [defFc, defFd] = crossfeedDefaults(preset);
+    const enabled = preset !== 'off';
+    const fc = preset === 'custom' ? (cutoffHz ?? get().crossfeedCutoffHz) : defFc;
+    const fd = preset === 'custom' ? (feedDb ?? get().crossfeedFeedDb) : defFd;
+    set({
+      crossfeedEnabled: enabled,
+      crossfeedPreset: preset,
+      crossfeedCutoffHz: Math.max(300, Math.min(2000, fc)),
+      crossfeedFeedDb: Math.max(1, Math.min(15, fd)),
+    });
+    audiophileNative?.setCrossfeed(enabled, preset, get().crossfeedCutoffHz, get().crossfeedFeedDb);
+    persistPrefs(get());
+    get().refreshTelemetry();
+  },
+
+  setConvolver: (enabled, irPath, irName) => {
+    const nextPath = irPath !== undefined ? irPath : get().convolverIrPath;
+    const nextName = irName !== undefined ? irName : get().convolverIrName;
+    const active = enabled && !!nextPath;
+    set({
+      convolverEnabled: active,
+      convolverIrPath: nextPath,
+      convolverIrName: nextName,
+    });
+    audiophileNative?.setConvolver(active, nextPath, nextName);
+    persistPrefs(get());
+    get().refreshTelemetry();
+  },
+
+  setSkipSilence: (enabled, thresholdDb, minMs) => {
+    const th = thresholdDb ?? get().skipSilenceThresholdDb;
+    const ms = minMs ?? get().skipSilenceMinMs;
+    set({
+      skipSilenceEnabled: enabled,
+      skipSilenceThresholdDb: Math.max(-70, Math.min(-20, th)),
+      skipSilenceMinMs: Math.max(100, Math.min(3000, ms)),
+    });
+    audiophileNative?.setSkipSilence(enabled, get().skipSilenceThresholdDb, get().skipSilenceMinMs);
+    persistPrefs(get());
+    get().refreshTelemetry();
+  },
+
+  setCrossfadeSec: (sec) => {
+    const clamped = Math.max(0, Math.min(12, Math.round(sec * 2) / 2));
+    set({ crossfadeSec: clamped });
+    audiophileNative?.setCrossfadeSec(clamped);
+    persistPrefs(get());
+    get().refreshTelemetry();
+  },
+
+  setPlaybackSpeed: (speed) => {
+    const clamped = Math.max(0.5, Math.min(2.0, Math.round(speed * 20) / 20));
+    set({ playbackSpeed: clamped });
+    audiophileNative?.setPlaybackSpeed(clamped);
+    persistPrefs(get());
+    get().refreshTelemetry();
   },
 
   detectDacs: () => {

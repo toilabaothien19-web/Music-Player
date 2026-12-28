@@ -443,6 +443,70 @@ mod android {
     }
 
     #[no_mangle]
+    pub extern "system" fn Java_expo_modules_audiophilecore_NativeAudioCore_nativeSetDigitalVolumeDb(
+        _env: JNIEnv,
+        _class: JClass,
+        db: jdouble,
+    ) {
+        engine().set_digital_volume_db(db);
+    }
+
+    #[no_mangle]
+    pub extern "system" fn Java_expo_modules_audiophilecore_NativeAudioCore_nativeSetCrossfeed(
+        mut env: JNIEnv,
+        _class: JClass,
+        enabled: jboolean,
+        preset: JString,
+        cutoff_hz: jdouble,
+        feed_db: jdouble,
+    ) {
+        let code = get_string(&mut env, preset);
+        engine().set_crossfeed(enabled == JNI_TRUE, &code, cutoff_hz, feed_db);
+    }
+
+    #[no_mangle]
+    pub extern "system" fn Java_expo_modules_audiophilecore_NativeAudioCore_nativeSetConvolver(
+        mut env: JNIEnv,
+        _class: JClass,
+        enabled: jboolean,
+        ir_path: JString,
+        ir_name: JString,
+    ) {
+        let path = get_string(&mut env, ir_path);
+        let name = get_string(&mut env, ir_name);
+        engine().set_convolver(enabled == JNI_TRUE, &path, &name);
+    }
+
+    #[no_mangle]
+    pub extern "system" fn Java_expo_modules_audiophilecore_NativeAudioCore_nativeSetSkipSilence(
+        _env: JNIEnv,
+        _class: JClass,
+        enabled: jboolean,
+        threshold_db: jdouble,
+        min_ms: jint,
+    ) {
+        engine().set_skip_silence(enabled == JNI_TRUE, threshold_db, min_ms.max(0) as u32);
+    }
+
+    #[no_mangle]
+    pub extern "system" fn Java_expo_modules_audiophilecore_NativeAudioCore_nativeSetCrossfadeSec(
+        _env: JNIEnv,
+        _class: JClass,
+        sec: jdouble,
+    ) {
+        engine().set_crossfade_sec(sec);
+    }
+
+    #[no_mangle]
+    pub extern "system" fn Java_expo_modules_audiophilecore_NativeAudioCore_nativeSetPlaybackSpeed(
+        _env: JNIEnv,
+        _class: JClass,
+        speed: jdouble,
+    ) {
+        engine().set_playback_speed(speed);
+    }
+
+    #[no_mangle]
     pub extern "system" fn Java_expo_modules_audiophilecore_NativeAudioCore_nativePlayTestTone(
         _env: JNIEnv,
         _class: JClass,

@@ -322,6 +322,646 @@ pub fn db_to_linear(db: f64) -> f64 {
     10.0_f64.powf(db / 20.0)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Bs2bPreset {
+    Off,
+    Default,
+    ChuMoy,
+    JanMeier,
+    Custom,
+}
+
+impl Bs2bPreset {
+    pub fn from_code(code: &str) -> Self {
+        match code.to_ascii_lowercase().as_str() {
+            "default" => Bs2bPreset::Default,
+            "chu_moy" | "chumoy" => Bs2bPreset::ChuMoy,
+            "jan_meier" | "janmeier" => Bs2bPreset::JanMeier,
+            "custom" => Bs2bPreset::Custom,
+            _ => Bs2bPreset::Off,
+        }
+    }
+
+    pub fn label(&self) -> &'static str {
+        match self {
+            Bs2bPreset::Off => "Off",
+            Bs2bPreset::Default => "Default",
+            Bs2bPreset::ChuMoy => "Chu Moy",
+            Bs2bPreset::JanMeier => "Jan Meier",
+            Bs2bPreset::Custom => "Custom",
+        }
+    }
+
+    pub fn defaults(&self) -> (f64, f64) {
+        match self {
+            Bs2bPreset::ChuMoy => (700.0, 6.0),
+            Bs2bPreset::JanMeier => (650.0, 9.5),
+            Bs2bPreset::Default | Bs2bPreset::Off | Bs2bPreset::Custom => (700.0, 4.5),
+        }
+    }
+}
+
+/// 64-bit float Bauer Stereophonic-to-Binaural (BS2B) crossfeed network.
+///
+/// Splits L/R into low- and high-frequency bands with a 1-pole filter at `cutoff_hz`,
+/// then blends opposite-channel lows attenuated by `feed_db` while keeping highs untouched
+/// so imaging stays natural on headphones and mono DC gain remains strictly 1.0.
+#[derive(Debug, Clone)]
+pub struct Bs2bCrossfeed {
+    enabled: bool,
+    alpha: f64,
+    feed_mix: f64,
+    lo_l: f64,
+    lo_r: f64,
+}
+
+impl Bs2bCrossfeed {
+    pub fn new(enabled: bool, cutoff_hz: f64, feed_db: f64, sample_rate: f64) -> Self {
+        let fc = cutoff_hz.clamp(300.0, 2000.0);
+        let fd = feed_db.clamp(1.0, 15.0);
+        let sr = sample_rate.max(1000.0);
+        let alpha = (-2.0 * PI * fc / sr).exp();
+        let feed_lin = db_to_linear(-fd);
+        let feed_mix = feed_lin / (1.0 + feed_lin);
+        Self {
+            enabled,
+            alpha,
+            feed_mix,
+            lo_l: 0.0,
+            lo_r: 0.0,
+        }
+    }
+
+    pub fn configure(&mut self, enabled: bool, cutoff_hz: f64, feed_db: f64, sample_rate: f64) {
+        let fc = cutoff_hz.clamp(300.0, 2000.0);
+        let fd = feed_db.clamp(1.0, 15.0);
+        let sr = sample_rate.max(1000.0);
+        self.enabled = enabled;
+        self.alpha = (-2.0 * PI * fc / sr).exp();
+        let feed_lin = db_to_linear(-fd);
+        self.feed_mix = feed_lin / (1.0 + feed_lin);
+    }
+
+    pub fn reset(&mut self) {
+        self.lo_l = 0.0;
+        self.lo_r = 0.0;
+    }
+
+    #[inline]
+    pub fn process_stereo(&mut self, l: f64, r: f64) -> (f64, f64) {
+        if !self.enabled {
+            return (l, r);
+        }
+        let a = self.alpha;
+        let one_minus_a = 1.0 - a;
+        self.lo_l = one_minus_a * l + a * self.lo_l;
+        self.lo_r = one_minus_a * r + a * self.lo_r;
+        let hi_l = l - self.lo_l;
+        let hi_r = r - self.lo_r;
+        let g = self.feed_mix;
+        let out_l = (1.0 - g) * self.lo_l + g * self.lo_r + hi_l;
+        let out_r = (1.0 - g) * self.lo_r + g * self.lo_l + hi_r;
+        (out_l, out_r)
+    }
+}
+
+/// Pure-Rust iterative radix-2 Cooley-Tukey FFT (zero external C dependencies).
+pub fn fft_in_place(buf: &mut [(f64, f64)], inverse: bool) {
+    let n = buf.len();
+    if n <= 1 || !n.is_power_of_two() {
+        return;
+    }
+    // Bit-reversal permutation
+    let mut j = 0usize;
+    for i in 1..n {
+        let mut bit = n >> 1;
+        while j & bit != 0 {
+            j ^= bit;
+            bit >>= 1;
+        }
+        j ^= bit;
+        if i < j {
+            buf.swap(i, j);
+        }
+    }
+    let sign = if inverse { 1.0 } else { -1.0 };
+    let mut len = 2usize;
+    while len <= n {
+        let ang = sign * 2.0 * PI / (len as f64);
+        let wlen = (ang.cos(), ang.sin());
+        let half = len / 2;
+        for i in (0..n).step_by(len) {
+            let mut w = (1.0, 0.0);
+            for k in 0..half {
+                let u = buf[i + k];
+                let t = buf[i + k + half];
+                let v = (w.0 * t.0 - w.1 * t.1, w.0 * t.1 + w.1 * t.0);
+                buf[i + k] = (u.0 + v.0, u.1 + v.1);
+                buf[i + k + half] = (u.0 - v.0, u.1 - v.1);
+                let nw = (w.0 * wlen.0 - w.1 * wlen.1, w.0 * wlen.1 + w.1 * wlen.0);
+                w = nw;
+            }
+        }
+        len <<= 1;
+    }
+    if inverse {
+        let inv_n = 1.0 / (n as f64);
+        for x in buf.iter_mut() {
+            x.0 *= inv_n;
+            x.1 *= inv_n;
+        }
+    }
+}
+
+const MAX_IR_SAMPLES: usize = 65_536;
+const CONV_BLOCK: usize = 512;
+const CONV_FFT: usize = CONV_BLOCK * 2;
+
+#[derive(Debug, Clone)]
+pub struct ImpulseResponse {
+    pub sample_rate: u32,
+    pub left: Vec<f64>,
+    pub right: Vec<f64>,
+}
+
+/// Parses a RIFF/WAVE impulse response file (mono or stereo; PCM 16/24/32-bit or IEEE float32).
+pub fn load_wav_ir(bytes: &[u8]) -> Result<ImpulseResponse, String> {
+    if bytes.len() < 44 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WAVE" {
+        return Err("Invalid WAV header".to_string());
+    }
+    let mut pos = 12usize;
+    let mut format_code: u16 = 0;
+    let mut channels: u16 = 0;
+    let mut sample_rate: u32 = 0;
+    let mut bits_per_sample: u16 = 0;
+    let mut data_slice: Option<&[u8]> = None;
+
+    while pos + 8 <= bytes.len() {
+        let id = &bytes[pos..pos + 4];
+        let size = u32::from_le_bytes([
+            bytes[pos + 4],
+            bytes[pos + 5],
+            bytes[pos + 6],
+            bytes[pos + 7],
+        ]) as usize;
+        pos += 8;
+        if pos + size > bytes.len() {
+            break;
+        }
+        let chunk = &bytes[pos..pos + size];
+        if id == b"fmt " && chunk.len() >= 16 {
+            let tag = u16::from_le_bytes([chunk[0], chunk[1]]);
+            channels = u16::from_le_bytes([chunk[2], chunk[3]]);
+            sample_rate = u32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]);
+            bits_per_sample = u16::from_le_bytes([chunk[14], chunk[15]]);
+            format_code = if tag == 0xFFFE && chunk.len() >= 26 {
+                u16::from_le_bytes([chunk[24], chunk[25]])
+            } else {
+                tag
+            };
+        } else if id == b"data" {
+            data_slice = Some(chunk);
+        }
+        pos += size + (size & 1);
+    }
+
+    let data = data_slice.ok_or_else(|| "WAV file missing data chunk".to_string())?;
+    if channels == 0 || sample_rate == 0 {
+        return Err("WAV file missing valid fmt chunk".to_string());
+    }
+    let bytes_per_sample = (bits_per_sample / 8) as usize;
+    if bytes_per_sample == 0 {
+        return Err("Unsupported WAV bit depth".to_string());
+    }
+    let frame_bytes = bytes_per_sample * (channels as usize);
+    let total_frames = (data.len() / frame_bytes).min(MAX_IR_SAMPLES);
+    if total_frames == 0 {
+        return Err("WAV impulse response is empty".to_string());
+    }
+
+    let read_sample = |slice: &[u8]| -> Result<f64, String> {
+        match (format_code, bits_per_sample) {
+            (1, 16) => Ok(i16::from_le_bytes([slice[0], slice[1]]) as f64 / 32_768.0),
+            (1, 24) => {
+                let raw = ((slice[0] as i32) | ((slice[1] as i32) << 8) | ((slice[2] as i32) << 16))
+                    << 8;
+                Ok((raw >> 8) as f64 / 8_388_608.0)
+            }
+            (1, 32) => {
+                Ok(i32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]) as f64
+                    / 2_147_483_648.0)
+            }
+            (3, 32) => {
+                let v = f32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]) as f64;
+                if v.is_finite() { Ok(v) } else { Ok(0.0) }
+            }
+            _ => Err(format!(
+                "Unsupported WAV format (code={format_code}, bits={bits_per_sample})"
+            )),
+        }
+    };
+
+    let mut left = Vec::with_capacity(total_frames);
+    let mut right = Vec::with_capacity(total_frames);
+    let mut peak = 0.0f64;
+
+    for f in 0..total_frames {
+        let base = f * frame_bytes;
+        let l = read_sample(&data[base..base + bytes_per_sample])?;
+        let r = if channels >= 2 {
+            read_sample(&data[base + bytes_per_sample..base + 2 * bytes_per_sample])?
+        } else {
+            l
+        };
+        peak = peak.max(l.abs()).max(r.abs());
+        left.push(l);
+        right.push(r);
+    }
+
+    if peak > 1.0 {
+        let inv = 1.0 / peak;
+        for s in left.iter_mut() {
+            *s *= inv;
+        }
+        for s in right.iter_mut() {
+            *s *= inv;
+        }
+    }
+
+    Ok(ImpulseResponse {
+        sample_rate,
+        left,
+        right,
+    })
+}
+
+/// Uniform partitioned overlap-add FFT FIR convolver (`f64`, stereo).
+#[derive(Debug, Clone)]
+pub struct FirConvolver {
+    ir_fft_l: Vec<Vec<(f64, f64)>>,
+    ir_fft_r: Vec<Vec<(f64, f64)>>,
+    fdl_l: Vec<Vec<(f64, f64)>>,
+    fdl_r: Vec<Vec<(f64, f64)>>,
+    fdl_idx: usize,
+    in_l: Vec<f64>,
+    in_r: Vec<f64>,
+    in_pos: usize,
+    out_l: Vec<f64>,
+    out_r: Vec<f64>,
+    overlap_l: Vec<f64>,
+    overlap_r: Vec<f64>,
+    scratch: Vec<(f64, f64)>,
+    accum: Vec<(f64, f64)>,
+}
+
+impl FirConvolver {
+    pub fn from_ir(ir: &ImpulseResponse) -> Self {
+        let max_len = ir.left.len().max(ir.right.len()).max(1);
+        let num_parts = (max_len + CONV_BLOCK - 1) / CONV_BLOCK;
+        let mut ir_fft_l = Vec::with_capacity(num_parts);
+        let mut ir_fft_r = Vec::with_capacity(num_parts);
+
+        for p in 0..num_parts {
+            let start = p * CONV_BLOCK;
+            let mut bl = vec![(0.0, 0.0); CONV_FFT];
+            let mut br = vec![(0.0, 0.0); CONV_FFT];
+            for i in 0..CONV_BLOCK {
+                if let Some(&v) = ir.left.get(start + i) {
+                    bl[i].0 = v;
+                }
+                if let Some(&v) = ir.right.get(start + i) {
+                    br[i].0 = v;
+                }
+            }
+            fft_in_place(&mut bl, false);
+            fft_in_place(&mut br, false);
+            ir_fft_l.push(bl);
+            ir_fft_r.push(br);
+        }
+
+        let fdl_l = (0..num_parts).map(|_| vec![(0.0, 0.0); CONV_FFT]).collect();
+        let fdl_r = (0..num_parts).map(|_| vec![(0.0, 0.0); CONV_FFT]).collect();
+
+        Self {
+            ir_fft_l,
+            ir_fft_r,
+            fdl_l,
+            fdl_r,
+            fdl_idx: 0,
+            in_l: vec![0.0; CONV_BLOCK],
+            in_r: vec![0.0; CONV_BLOCK],
+            in_pos: 0,
+            out_l: vec![0.0; CONV_BLOCK],
+            out_r: vec![0.0; CONV_BLOCK],
+            overlap_l: vec![0.0; CONV_BLOCK],
+            overlap_r: vec![0.0; CONV_BLOCK],
+            scratch: vec![(0.0, 0.0); CONV_FFT],
+            accum: vec![(0.0, 0.0); CONV_FFT],
+        }
+    }
+
+    pub fn load_path(path: &str) -> Result<Self, String> {
+        let bytes = std::fs::read(path).map_err(|e| format!("Failed to read IR file: {e}"))?;
+        let ir = load_wav_ir(&bytes)?;
+        Ok(Self::from_ir(&ir))
+    }
+
+    pub fn reset(&mut self) {
+        for slot in &mut self.fdl_l {
+            slot.fill((0.0, 0.0));
+        }
+        for slot in &mut self.fdl_r {
+            slot.fill((0.0, 0.0));
+        }
+        self.fdl_idx = 0;
+        self.in_l.fill(0.0);
+        self.in_r.fill(0.0);
+        self.in_pos = 0;
+        self.out_l.fill(0.0);
+        self.out_r.fill(0.0);
+        self.overlap_l.fill(0.0);
+        self.overlap_r.fill(0.0);
+    }
+
+    fn process_block(&mut self) {
+        let parts = self.ir_fft_l.len();
+        if parts == 0 {
+            return;
+        }
+        // Left channel
+        for i in 0..CONV_BLOCK {
+            self.scratch[i] = (self.in_l[i], 0.0);
+            self.scratch[CONV_BLOCK + i] = (0.0, 0.0);
+        }
+        fft_in_place(&mut self.scratch, false);
+        self.fdl_l[self.fdl_idx].copy_from_slice(&self.scratch);
+        self.accum.fill((0.0, 0.0));
+        for p in 0..parts {
+            let slot = (self.fdl_idx + parts - p) % parts;
+            let x = &self.fdl_l[slot];
+            let h = &self.ir_fft_l[p];
+            for k in 0..CONV_FFT {
+                self.accum[k].0 += x[k].0 * h[k].0 - x[k].1 * h[k].1;
+                self.accum[k].1 += x[k].0 * h[k].1 + x[k].1 * h[k].0;
+            }
+        }
+        fft_in_place(&mut self.accum, true);
+        for i in 0..CONV_BLOCK {
+            self.out_l[i] = self.accum[i].0 + self.overlap_l[i];
+            self.overlap_l[i] = self.accum[CONV_BLOCK + i].0;
+        }
+
+        // Right channel
+        for i in 0..CONV_BLOCK {
+            self.scratch[i] = (self.in_r[i], 0.0);
+            self.scratch[CONV_BLOCK + i] = (0.0, 0.0);
+        }
+        fft_in_place(&mut self.scratch, false);
+        self.fdl_r[self.fdl_idx].copy_from_slice(&self.scratch);
+        self.accum.fill((0.0, 0.0));
+        for p in 0..parts {
+            let slot = (self.fdl_idx + parts - p) % parts;
+            let x = &self.fdl_r[slot];
+            let h = &self.ir_fft_r[p];
+            for k in 0..CONV_FFT {
+                self.accum[k].0 += x[k].0 * h[k].0 - x[k].1 * h[k].1;
+                self.accum[k].1 += x[k].0 * h[k].1 + x[k].1 * h[k].0;
+            }
+        }
+        fft_in_place(&mut self.accum, true);
+        for i in 0..CONV_BLOCK {
+            self.out_r[i] = self.accum[i].0 + self.overlap_r[i];
+            self.overlap_r[i] = self.accum[CONV_BLOCK + i].0;
+        }
+
+        self.fdl_idx = (self.fdl_idx + 1) % parts;
+    }
+
+    #[inline]
+    pub fn process_stereo(&mut self, l: f64, r: f64) -> (f64, f64) {
+        let out = (self.out_l[self.in_pos], self.out_r[self.in_pos]);
+        self.in_l[self.in_pos] = l;
+        self.in_r[self.in_pos] = r;
+        self.in_pos += 1;
+        if self.in_pos == CONV_BLOCK {
+            self.process_block();
+            self.in_pos = 0;
+        }
+        out
+    }
+}
+
+/// RMS-based Skip Silence processor with 20 ms windows and click-free fades.
+#[derive(Debug, Clone)]
+pub struct SkipSilenceProcessor {
+    enabled: bool,
+    threshold_lin: f64,
+    min_frames: usize,
+    sample_rate: u32,
+    channels: usize,
+    window_frames: usize,
+    buf: Vec<f64>,
+    silent_frames: usize,
+    skipping: bool,
+    fade_in_remaining: usize,
+    fade_len: usize,
+}
+
+impl SkipSilenceProcessor {
+    pub fn new(enabled: bool, threshold_db: f64, min_ms: u32, sample_rate: u32, channels: usize) -> Self {
+        let sr = sample_rate.max(1);
+        let ch = channels.max(1);
+        let threshold_lin = db_to_linear(threshold_db.clamp(-70.0, -20.0));
+        let min_frames = ((sr as u64) * (min_ms.clamp(100, 3000) as u64) / 1000) as usize;
+        let window_frames = ((sr as usize) * 20 / 1000).max(16);
+        let fade_len = ((sr as usize) * 5 / 1000).max(8);
+        Self {
+            enabled,
+            threshold_lin,
+            min_frames,
+            sample_rate: sr,
+            channels: ch,
+            window_frames,
+            buf: Vec::new(),
+            silent_frames: 0,
+            skipping: false,
+            fade_in_remaining: 0,
+            fade_len,
+        }
+    }
+
+    pub fn configure(&mut self, enabled: bool, threshold_db: f64, min_ms: u32, sample_rate: u32, channels: usize) {
+        let sr = sample_rate.max(1);
+        let ch = channels.max(1);
+        self.enabled = enabled;
+        self.threshold_lin = db_to_linear(threshold_db.clamp(-70.0, -20.0));
+        self.min_frames = ((sr as u64) * (min_ms.clamp(100, 3000) as u64) / 1000) as usize;
+        if self.sample_rate != sr || self.channels != ch {
+            self.sample_rate = sr;
+            self.channels = ch;
+            self.window_frames = ((sr as usize) * 20 / 1000).max(16);
+            self.fade_len = ((sr as usize) * 5 / 1000).max(8);
+            self.reset();
+        }
+    }
+
+    pub fn reset(&mut self) {
+        self.buf.clear();
+        self.silent_frames = 0;
+        self.skipping = false;
+        self.fade_in_remaining = 0;
+    }
+
+    pub fn process_chunk(&mut self, samples: Vec<f64>) -> Vec<f64> {
+        if !self.enabled {
+            return samples;
+        }
+        let ch = self.channels;
+        self.buf.extend_from_slice(&samples);
+        let win_samples = self.window_frames * ch;
+        let mut out = Vec::with_capacity(self.buf.len());
+        let mut offset = 0usize;
+
+        while offset + win_samples <= self.buf.len() {
+            let win = &self.buf[offset..offset + win_samples];
+            let sum_sq: f64 = win.iter().map(|&s| s * s).sum();
+            let rms = (sum_sq / (win.len() as f64)).sqrt();
+            let is_silent = rms < self.threshold_lin;
+
+            if is_silent {
+                self.silent_frames = self.silent_frames.saturating_add(self.window_frames);
+                if self.silent_frames >= self.min_frames {
+                    if !self.skipping {
+                        // Gentle fade-out on the window entering skip mode.
+                        let frames = self.window_frames;
+                        let flen = self.fade_len.min(frames);
+                        for f in 0..frames {
+                            let gain = if f < frames - flen {
+                                1.0
+                            } else {
+                                (frames - 1 - f) as f64 / (flen.max(1) as f64)
+                            };
+                            for c in 0..ch {
+                                out.push(win[f * ch + c] * gain);
+                            }
+                        }
+                        self.skipping = true;
+                    }
+                    // Drop silent window while skipping.
+                } else {
+                    out.extend_from_slice(win);
+                }
+            } else {
+                if self.skipping {
+                    self.fade_in_remaining = self.fade_len;
+                    self.skipping = false;
+                }
+                self.silent_frames = 0;
+                if self.fade_in_remaining > 0 {
+                    for f in 0..self.window_frames {
+                        let gain = if self.fade_in_remaining > 0 {
+                            let done = self.fade_len - self.fade_in_remaining;
+                            self.fade_in_remaining -= 1;
+                            done as f64 / (self.fade_len.max(1) as f64)
+                        } else {
+                            1.0
+                        };
+                        for c in 0..ch {
+                            out.push(win[f * ch + c] * gain);
+                        }
+                    }
+                } else {
+                    out.extend_from_slice(win);
+                }
+            }
+            offset += win_samples;
+        }
+
+        if offset > 0 {
+            self.buf.drain(0..offset);
+        }
+        out
+    }
+}
+
+/// Click-free `f64` cubic Hermite playback speed scaler (`0.5x..=2.0x`).
+#[derive(Debug, Clone)]
+pub struct PlaybackSpeedProcessor {
+    speed: f64,
+    channels: usize,
+    hist: Vec<[f64; 4]>,
+    phase: f64,
+}
+
+impl PlaybackSpeedProcessor {
+    pub fn new(speed: f64, channels: usize) -> Self {
+        let ch = channels.max(1);
+        Self {
+            speed: speed.clamp(0.5, 2.0),
+            channels: ch,
+            hist: vec![[0.0; 4]; ch],
+            phase: 0.0,
+        }
+    }
+
+    pub fn configure(&mut self, speed: f64, channels: usize) {
+        self.speed = speed.clamp(0.5, 2.0);
+        let ch = channels.max(1);
+        if self.channels != ch {
+            self.channels = ch;
+            self.reset();
+        }
+    }
+
+    pub fn reset(&mut self) {
+        self.hist = vec![[0.0; 4]; self.channels.max(1)];
+        self.phase = 0.0;
+    }
+
+    pub fn is_unity(&self) -> bool {
+        (self.speed - 1.0).abs() < 0.005
+    }
+
+    #[inline]
+    fn hermite(y0: f64, y1: f64, y2: f64, y3: f64, t: f64) -> f64 {
+        let c0 = y1;
+        let c1 = 0.5 * (y2 - y0);
+        let c2 = y0 - 2.5 * y1 + 2.0 * y2 - 0.5 * y3;
+        let c3 = 0.5 * (y3 - y0) + 1.5 * (y1 - y2);
+        ((c3 * t + c2) * t + c1) * t + c0
+    }
+
+    pub fn process_chunk(&mut self, samples: Vec<f64>) -> Vec<f64> {
+        if self.is_unity() || samples.is_empty() {
+            return samples;
+        }
+        let ch = self.channels.max(1);
+        let in_frames = samples.len() / ch;
+        let est = ((in_frames as f64) / self.speed).ceil() as usize + 4;
+        let mut out = Vec::with_capacity(est * ch);
+
+        for frame in samples.chunks_exact(ch) {
+            for c in 0..ch {
+                let h = &mut self.hist[c];
+                h[0] = h[1];
+                h[1] = h[2];
+                h[2] = h[3];
+                h[3] = frame[c];
+            }
+            while self.phase < 1.0 {
+                let t = self.phase;
+                for c in 0..ch {
+                    let h = &self.hist[c];
+                    out.push(Self::hermite(h[0], h[1], h[2], h[3], t).clamp(-1.0, 1.0));
+                }
+                self.phase += self.speed;
+            }
+            self.phase -= 1.0;
+        }
+        out
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct DspConfig {
     pub bit_perfect: bool,
@@ -330,8 +970,21 @@ pub struct DspConfig {
     pub peq_filters: Vec<PeqFilterSpec>,
     pub replay_gain_db: f64,
     pub replay_gain_preamp_db: f64,
+    pub digital_volume_db: f64,
     /// -1.0 = full left, 0.0 = center, +1.0 = full right
     pub channel_balance: f64,
+    pub crossfeed_enabled: bool,
+    pub crossfeed_preset: Bs2bPreset,
+    pub crossfeed_cutoff_hz: f64,
+    pub crossfeed_feed_db: f64,
+    pub convolver_enabled: bool,
+    pub convolver_ir_path: String,
+    pub convolver_ir_name: String,
+    pub skip_silence_enabled: bool,
+    pub skip_silence_threshold_db: f64,
+    pub skip_silence_min_ms: u32,
+    pub crossfade_sec: f64,
+    pub playback_speed: f64,
 }
 
 impl Default for DspConfig {
@@ -343,7 +996,20 @@ impl Default for DspConfig {
             peq_filters: Vec::new(),
             replay_gain_db: 0.0,
             replay_gain_preamp_db: 0.0,
+            digital_volume_db: 0.0,
             channel_balance: 0.0,
+            crossfeed_enabled: false,
+            crossfeed_preset: Bs2bPreset::Off,
+            crossfeed_cutoff_hz: 700.0,
+            crossfeed_feed_db: 4.5,
+            convolver_enabled: false,
+            convolver_ir_path: String::new(),
+            convolver_ir_name: String::new(),
+            skip_silence_enabled: false,
+            skip_silence_threshold_db: -45.0,
+            skip_silence_min_ms: 300,
+            crossfade_sec: 0.0,
+            playback_speed: 1.0,
         }
     }
 }
@@ -355,19 +1021,44 @@ pub struct DspPipeline {
     biquads: Vec<BiquadFilter>,
     preamp_linear: f64,
     rg_linear: f64,
+    digital_vol_linear: f64,
     gain_left: f64,
     gain_right: f64,
+    crossfeed: Bs2bCrossfeed,
+    convolver: Option<FirConvolver>,
+    loaded_ir_path: String,
+    skip_silence: SkipSilenceProcessor,
+    speed_proc: PlaybackSpeedProcessor,
 }
 
 impl DspPipeline {
     pub fn new(config: DspConfig, sample_rate: u32, channels: usize) -> Self {
+        let sr = sample_rate.max(1);
+        let ch = channels.max(1);
         let mut p = Self {
+            crossfeed: Bs2bCrossfeed::new(
+                config.crossfeed_enabled,
+                config.crossfeed_cutoff_hz,
+                config.crossfeed_feed_db,
+                sr as f64,
+            ),
+            convolver: None,
+            loaded_ir_path: String::new(),
+            skip_silence: SkipSilenceProcessor::new(
+                config.skip_silence_enabled,
+                config.skip_silence_threshold_db,
+                config.skip_silence_min_ms,
+                sr,
+                ch,
+            ),
+            speed_proc: PlaybackSpeedProcessor::new(config.playback_speed, ch),
             config,
-            sample_rate: sample_rate.max(1) as f64,
-            channels: channels.max(1),
+            sample_rate: sr as f64,
+            channels: ch,
             biquads: Vec::new(),
             preamp_linear: 1.0,
             rg_linear: 1.0,
+            digital_vol_linear: 1.0,
             gain_left: 1.0,
             gain_right: 1.0,
         };
@@ -416,15 +1107,64 @@ impl DspPipeline {
             self.preamp_linear = 1.0;
         }
         self.rg_linear = db_to_linear(self.config.replay_gain_db + self.config.replay_gain_preamp_db);
+        self.digital_vol_linear = if self.config.digital_volume_db <= -95.5 {
+            0.0
+        } else if self.config.digital_volume_db < -0.01 {
+            db_to_linear(self.config.digital_volume_db)
+        } else {
+            1.0
+        };
         let bal = self.config.channel_balance.clamp(-1.0, 1.0);
         self.gain_left = if bal > 0.0 { 1.0 - bal } else { 1.0 };
         self.gain_right = if bal < 0.0 { 1.0 + bal } else { 1.0 };
+
+        let cf_on = self.config.crossfeed_enabled && self.config.crossfeed_preset != Bs2bPreset::Off;
+        self.crossfeed.configure(
+            cf_on,
+            self.config.crossfeed_cutoff_hz,
+            self.config.crossfeed_feed_db,
+            self.sample_rate,
+        );
+
+        if self.config.convolver_enabled && !self.config.convolver_ir_path.is_empty() {
+            if self.loaded_ir_path != self.config.convolver_ir_path {
+                match FirConvolver::load_path(&self.config.convolver_ir_path) {
+                    Ok(c) => {
+                        self.convolver = Some(c);
+                        self.loaded_ir_path = self.config.convolver_ir_path.clone();
+                    }
+                    Err(_) => {
+                        self.convolver = None;
+                        self.loaded_ir_path.clear();
+                    }
+                }
+            }
+        } else {
+            self.convolver = None;
+            self.loaded_ir_path.clear();
+        }
+
+        self.skip_silence.configure(
+            self.config.skip_silence_enabled,
+            self.config.skip_silence_threshold_db,
+            self.config.skip_silence_min_ms,
+            self.sample_rate as u32,
+            self.channels,
+        );
+        self.speed_proc
+            .configure(self.config.playback_speed, self.channels);
     }
 
     pub fn reset(&mut self) {
         for bq in &mut self.biquads {
             bq.reset();
         }
+        self.crossfeed.reset();
+        if let Some(conv) = &mut self.convolver {
+            conv.reset();
+        }
+        self.skip_silence.reset();
+        self.speed_proc.reset();
     }
 
     /// Processes interleaved `f64` samples in place.
@@ -434,7 +1174,7 @@ impl DspPipeline {
             return;
         }
         let ch_count = self.channels;
-        let combined_gain = self.preamp_linear * self.rg_linear;
+        let combined_gain = self.preamp_linear * self.rg_linear * self.digital_vol_linear;
 
         for frame in samples.chunks_exact_mut(ch_count) {
             for (ch, s) in frame.iter_mut().enumerate() {
@@ -444,17 +1184,34 @@ impl DspPipeline {
                         v = bq.process_sample(ch, v);
                     }
                 }
-                if ch_count >= 2 {
-                    if ch == 0 {
-                        v *= self.gain_left;
-                    } else if ch == 1 {
-                        v *= self.gain_right;
-                    }
+                *s = v;
+            }
+            if ch_count >= 2 {
+                let (mut l, mut r) = self.crossfeed.process_stereo(frame[0], frame[1]);
+                if let Some(conv) = &mut self.convolver {
+                    let (cl, cr) = conv.process_stereo(l, r);
+                    l = cl;
+                    r = cr;
                 }
-                // Soft clip prevention clamp to [-1.0, 1.0]
-                *s = v.clamp(-1.0, 1.0);
+                frame[0] = (l * self.gain_left).clamp(-1.0, 1.0);
+                frame[1] = (r * self.gain_right).clamp(-1.0, 1.0);
+                for s in frame.iter_mut().skip(2) {
+                    *s = s.clamp(-1.0, 1.0);
+                }
+            } else {
+                frame[0] = frame[0].clamp(-1.0, 1.0);
             }
         }
+    }
+
+    /// Applies time-domain DSP (Skip Silence and Playback Speed).
+    /// When `bit_perfect == true`, returns the original buffer untouched.
+    pub fn apply_time_dsp(&mut self, samples: Vec<f64>) -> Vec<f64> {
+        if self.config.bit_perfect {
+            return samples;
+        }
+        let after_silence = self.skip_silence.process_chunk(samples);
+        self.speed_proc.process_chunk(after_silence)
     }
 
     /// Byte-level Bit-Perfect check: returns `true` if raw bytes must pass completely unmodified.
@@ -509,7 +1266,6 @@ impl DopPacker {
                 let sample = if left_align_32 {
                     (dop24 << 8) as i32
                 } else {
-                    // Sign-extend 24-bit value if needed (note: 0x05/0xFA MSB are positive/negative)
                     let shifted = (dop24 << 8) as i32;
                     shifted >> 8
                 };
@@ -560,6 +1316,31 @@ impl SineTestTone {
 mod tests {
     use super::*;
 
+    fn build_pcm16_wav(sample_rate: u32, channels: u16, samples: &[i16]) -> Vec<u8> {
+        let data_len = (samples.len() * 2) as u32;
+        let riff_len = 36 + data_len;
+        let byte_rate = sample_rate * channels as u32 * 2;
+        let block_align = channels * 2;
+        let mut out = Vec::with_capacity(44 + data_len as usize);
+        out.extend_from_slice(b"RIFF");
+        out.extend_from_slice(&riff_len.to_le_bytes());
+        out.extend_from_slice(b"WAVE");
+        out.extend_from_slice(b"fmt ");
+        out.extend_from_slice(&16u32.to_le_bytes());
+        out.extend_from_slice(&1u16.to_le_bytes());
+        out.extend_from_slice(&channels.to_le_bytes());
+        out.extend_from_slice(&sample_rate.to_le_bytes());
+        out.extend_from_slice(&byte_rate.to_le_bytes());
+        out.extend_from_slice(&block_align.to_le_bytes());
+        out.extend_from_slice(&16u16.to_le_bytes());
+        out.extend_from_slice(b"data");
+        out.extend_from_slice(&data_len.to_le_bytes());
+        for &s in samples {
+            out.extend_from_slice(&s.to_le_bytes());
+        }
+        out
+    }
+
     #[test]
     fn parses_autoeq_equalizerapo_preset() {
         let text = r#"
@@ -602,7 +1383,13 @@ mod tests {
             }],
             replay_gain_db: -6.0,
             replay_gain_preamp_db: -3.0,
+            digital_volume_db: -10.0,
             channel_balance: 0.75,
+            crossfeed_enabled: true,
+            crossfeed_preset: Bs2bPreset::ChuMoy,
+            skip_silence_enabled: true,
+            playback_speed: 1.5,
+            ..DspConfig::default()
         };
         let mut dsp = DspPipeline::new(cfg, 48_000, 2);
         let original = vec![0.123456789, -0.987654321, 0.5, -0.25, 0.0, 0.75];
@@ -611,6 +1398,8 @@ mod tests {
         for (a, b) in original.iter().zip(buf.iter()) {
             assert_eq!(a.to_bits(), b.to_bits());
         }
+        let time_out = dsp.apply_time_dsp(original.clone());
+        assert_eq!(time_out.len(), original.len());
         assert_eq!(dsp.active_filter_count(), 0);
     }
 
@@ -627,26 +1416,110 @@ mod tests {
                 gain_db: 6.0,
                 q: 1.0,
             }],
-            replay_gain_db: 0.0,
-            replay_gain_preamp_db: 0.0,
-            channel_balance: 0.5, // Left attenuated to 0.5x, Right 1.0x
+            channel_balance: 0.5,
+            ..DspConfig::default()
         };
         let mut dsp = DspPipeline::new(cfg, 48_000, 2);
         let mut buf = vec![0.5, 0.5, -0.5, -0.5, 0.25, 0.25];
         dsp.process_interleaved_f64(&mut buf);
         assert_eq!(dsp.active_filter_count(), 1);
-        // Right channel amplitude should exceed left channel due to balance=+0.5
         assert!(buf[1].abs() > buf[0].abs());
+    }
+
+    #[test]
+    fn bs2b_crossfeed_blends_channels_and_bypasses_in_bit_perfect() {
+        let mut cf = Bs2bCrossfeed::new(true, 700.0, 4.5, 48_000.0);
+        let mut last = (0.0, 0.0);
+        for _ in 0..4000 {
+            last = cf.process_stereo(1.0, 0.0);
+        }
+        assert!(last.1 > 0.25, "expected right bleed from left DC, got {}", last.1);
+        assert!((last.0 + last.1 - 1.0).abs() < 1e-4, "expected unity sum, got {}", last.0 + last.1);
+
+        let cfg = DspConfig {
+            bit_perfect: true,
+            crossfeed_enabled: true,
+            crossfeed_preset: Bs2bPreset::JanMeier,
+            ..DspConfig::default()
+        };
+        let mut dsp = DspPipeline::new(cfg, 48_000, 2);
+        let mut buf = vec![1.0, 0.0, 1.0, 0.0];
+        dsp.process_interleaved_f64(&mut buf);
+        assert_eq!(buf[1], 0.0);
+    }
+
+    #[test]
+    fn convolver_loads_wav_ir_and_convolves_impulse() {
+        // Dirac delta at sample 0 with gain 0.5
+        let mut ir_samples = vec![0i16; 64];
+        ir_samples[0] = 16_384; // ~0.5
+        let wav = build_pcm16_wav(48_000, 1, &ir_samples);
+        let ir = load_wav_ir(&wav).expect("load wav ir");
+        assert_eq!(ir.sample_rate, 48_000);
+        assert_eq!(ir.left.len(), 64);
+        assert!((ir.left[0] - 0.5).abs() < 1e-3);
+
+        let mut conv = FirConvolver::from_ir(&ir);
+        let mut out_l = Vec::new();
+        for i in 0..(CONV_BLOCK * 3) {
+            let x = if i == 10 { 0.8 } else { 0.0 };
+            let (yl, _) = conv.process_stereo(x, x);
+            out_l.push(yl);
+        }
+        // Output appears delayed by one block due to block overlap-add
+        let expected_idx = CONV_BLOCK + 10;
+        assert!(
+            (out_l[expected_idx] - 0.4).abs() < 1e-2,
+            "expected ~0.4 at {expected_idx}, got {}",
+            out_l[expected_idx]
+        );
+    }
+
+    #[test]
+    fn skip_silence_drops_long_silence_and_keeps_audio() {
+        let mut proc = SkipSilenceProcessor::new(true, -40.0, 200, 48_000, 2);
+        // 0.8s of silence followed by 0.1s of tone
+        let mut input = vec![0.0f64; 38_400 * 2];
+        for i in 0..4_800 {
+            let s = (2.0 * PI * 440.0 * (i as f64) / 48_000.0).sin() * 0.5;
+            input.push(s);
+            input.push(s);
+        }
+        let out = proc.process_chunk(input.clone());
+        // Expect 200ms allowed silence (19200 samples) + 100ms tone (9600 samples) = 28800 samples.
+        assert!(out.len() < input.len() / 2, "expected silence trimmed: {} vs {}", out.len(), input.len());
+        let peak = out.iter().fold(0.0f64, |m, v| m.max(v.abs()));
+        assert!(peak > 0.3, "expected tone preserved, peak={peak}");
+    }
+
+    #[test]
+    fn playback_speed_scales_length_and_bypasses_in_bit_perfect() {
+        let mut sp = PlaybackSpeedProcessor::new(2.0, 2);
+        let input: Vec<f64> = (0..1000).flat_map(|i| {
+            let v = (i as f64 * 0.05).sin() * 0.5;
+            [v, v]
+        }).collect();
+        let out = sp.process_chunk(input.clone());
+        let out_frames = out.len() / 2;
+        assert!((490..=510).contains(&out_frames), "expected ~500 frames at 2x, got {out_frames}");
+
+        let cfg = DspConfig {
+            bit_perfect: true,
+            playback_speed: 2.0,
+            ..DspConfig::default()
+        };
+        let mut dsp = DspPipeline::new(cfg, 48_000, 2);
+        let bp_out = dsp.apply_time_dsp(input.clone());
+        assert_eq!(bp_out.len(), input.len());
     }
 
     #[test]
     fn dop_packer_alternates_0x05_and_0xfa_markers() {
         let mut packer = DopPacker::new(2);
-        // 3 DoP stereo frames = 3 * 4 bytes
         let dsd = [
-            0x11, 0x22, 0x33, 0x44, // frame 0: L=(11,33) R=(22,44)
-            0x55, 0x66, 0x77, 0x88, // frame 1
-            0x99, 0xAA, 0xBB, 0xCC, // frame 2
+            0x11, 0x22, 0x33, 0x44,
+            0x55, 0x66, 0x77, 0x88,
+            0x99, 0xAA, 0xBB, 0xCC,
         ];
         let mut out = Vec::new();
         let n = packer.pack_frames(&dsd, &mut out, false);
@@ -667,7 +1540,6 @@ mod tests {
         let peak = buf.iter().fold(0.0f64, |m, v| m.max(v.abs()));
         let expected_amp = db_to_linear(-12.0);
         assert!((peak - expected_amp).abs() < 0.01);
-        // Count positive-going zero crossings on left channel over 1 second == 440
         let crossings = (1..48_000)
             .filter(|&i| buf[(i - 1) * 2] <= 0.0 && buf[i * 2] > 0.0)
             .count();

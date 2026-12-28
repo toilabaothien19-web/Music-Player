@@ -5,7 +5,7 @@
      `src/i18n/context.jsonc`, and where a string shows up is read off the
      code, so both are fixed at the source and this page follows. -->
 
-Every string the app can show, under the screen it shows up on. 1292 of them.
+Every string the app can show, under the screen it shows up on. 1319 of them.
 The second column is only filled in where the English is ambiguous on its own.
 If one tripped you up and the column is empty, that is worth telling us, and
 the answer goes into `src/i18n/context.jsonc` where the next translator of the
@@ -938,30 +938,48 @@ you are actually typing into, which is easier than reading it here.
 | String | What it is |
 | --- | --- |
 | `{n} audio devices detected` |  |
+| `{n} saved device profiles` | The line under “Save current EQ for {device}”, explaining it |
 | `64-bit DSP & Parametric EQ` |  |
 | `Add PEQ band` |  |
 | `Audio Engine & USB DAC` |  |
 | `Audio output` |  |
+| `Auto-switch EQ by output device` |  |
 | `Auto-switch to USB DAC` |  |
 | `Bit-Perfect mode` |  |
 | `Bit-Perfect mode bypasses 100% of DSP, EQ, ReplayGain, and resampling so original audio bits reach the DAC untouched.` |  |
+| `BS2B Crossfeed & FIR Convolver` |  |
+| `BS2B Crossfeed preset` |  |
 | `Center balance` |  |
 | `Channel balance` |  |
 | `Checks DAC hardware output at -12 dBFS` |  |
+| `Clear impulse response` |  |
 | `Connect USB DAC` |  |
 | `Connected to {name}` |  |
 | `Copy diagnostics log` |  |
+| `Crossfade duration` |  |
+| `Crossfeed cutoff` |  |
+| `Crossfeed level` |  |
+| `Crossfeed, Convolver, Skip Silence, Crossfade, and Speed are automatically bypassed 100% when Bit-Perfect mode is on.` |  |
 | `Diagnostics log copied` |  |
 | `Disconnect USB DAC` |  |
+| `Engine playback speed` |  |
+| `Failed to load impulse response file` |  |
+| `FIR Convolver` |  |
 | `Frequency` |  |
 | `Gain` |  |
 | `Hardware volume` |  |
 | `Import` | Button that confirms replacing the settings with the ones in the file |
 | `Import AutoEQ preset` |  |
 | `Imported {n} PEQ filters` |  |
+| `Impulse response cleared` |  |
 | `Includes signal path and UAC descriptor tree` | The line under “Copy diagnostics log”, explaining it |
 | `Initial safe level` |  |
 | `Invalid AutoEQ preset` |  |
+| `IR file: {name}` |  |
+| `Load WAV impulse response` |  |
+| `Loaded IR: {name}` |  |
+| `Minimum silence duration` |  |
+| `Mono or stereo .wav (FFT overlap-add)` | The line under “FIR Convolver”, explaining it |
 | `No playback events logged yet.` |  |
 | `No USB DAC connected` |  |
 | `No USB DAC found or permission denied` |  |
@@ -970,16 +988,25 @@ you are actually typing into, which is easier than reading it here.
 | `Paste EqualizerAPO or AutoEQ text` | The line under “Import AutoEQ preset”, explaining it |
 | `PEQ bands` |  |
 | `PEQ preamp` |  |
+| `Per-device AutoEQ` |  |
 | `Play 440 Hz test tone` |  |
+| `Playback DSP` |  |
 | `Recent playback & connection logs` |  |
+| `Removed preset for {device}` |  |
 | `Reset PEQ bands` |  |
 | `Rust audio core binary is not loaded on this build. Settings are saved and will activate automatically on Android arm64-v8a builds.` |  |
 | `Safe volume on new DAC` |  |
+| `Save current EQ for {device}` |  |
+| `Saved EQ preset for {device}` |  |
 | `Signal path & diagnostics` |  |
+| `Silence threshold` |  |
+| `Skip silence` |  |
 | `Stop 440 Hz test tone` |  |
 | `Target sample rate` |  |
 | `UAC descriptor tree` |  |
 | `USB DAC` |  |
+| `Volume button step` |  |
+| `Volume buttons control DAC gain` |  |
 
 ## Settings › Cache
 

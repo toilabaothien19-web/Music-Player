@@ -6,7 +6,7 @@
  */
 const fs = require('fs');
 const path = require('path');
-const { withAndroidManifest, withDangerousMod } = require('@expo/config-plugins');
+const { withAndroidManifest, withDangerousMod, withStringsXml } = require('@expo/config-plugins');
 
 const SERVICE_NAME = 'expo.modules.audiophilecore.AudiophilePlaybackService';
 
@@ -91,6 +91,21 @@ module.exports = function withAudiophileCore(config) {
       return cfg;
     },
   ]);
+
+  config = withStringsXml(config, (cfg) => {
+    const strings = cfg.modResults.resources.string ?? [];
+    const existing = strings.find((item) => item?.$?.name === 'app_name');
+    if (existing) {
+      existing._ = 'Reresonus';
+    } else {
+      strings.push({
+        $: { name: 'app_name' },
+        _: 'Reresonus',
+      });
+    }
+    cfg.modResults.resources.string = strings;
+    return cfg;
+  });
 
   return config;
 };

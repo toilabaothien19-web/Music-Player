@@ -161,6 +161,22 @@ export const SETTINGS_INDEX: SettingEntry[] = [
     ]
   },
   {
+    "label": "Volume buttons control DAC gain",
+    "screen": "audio-engine",
+    "root": "audio-engine",
+    "path": [
+      "Audio Engine & USB DAC"
+    ]
+  },
+  {
+    "label": "Volume button step",
+    "screen": "audio-engine",
+    "root": "audio-engine",
+    "path": [
+      "Audio Engine & USB DAC"
+    ]
+  },
+  {
     "label": "Parametric EQ",
     "screen": "audio-engine",
     "root": "audio-engine",
@@ -234,6 +250,102 @@ export const SETTINGS_INDEX: SettingEntry[] = [
   },
   {
     "label": "Reset PEQ bands",
+    "screen": "audio-engine",
+    "root": "audio-engine",
+    "path": [
+      "Audio Engine & USB DAC"
+    ]
+  },
+  {
+    "label": "Auto-switch EQ by output device",
+    "screen": "audio-engine",
+    "root": "audio-engine",
+    "path": [
+      "Audio Engine & USB DAC"
+    ]
+  },
+  {
+    "label": "Save current EQ for {device}",
+    "screen": "audio-engine",
+    "root": "audio-engine",
+    "path": [
+      "Audio Engine & USB DAC"
+    ]
+  },
+  {
+    "label": "BS2B Crossfeed preset",
+    "screen": "audio-engine",
+    "root": "audio-engine",
+    "path": [
+      "Audio Engine & USB DAC"
+    ]
+  },
+  {
+    "label": "Crossfeed cutoff",
+    "screen": "audio-engine",
+    "root": "audio-engine",
+    "path": [
+      "Audio Engine & USB DAC"
+    ]
+  },
+  {
+    "label": "Crossfeed level",
+    "screen": "audio-engine",
+    "root": "audio-engine",
+    "path": [
+      "Audio Engine & USB DAC"
+    ]
+  },
+  {
+    "label": "FIR Convolver",
+    "screen": "audio-engine",
+    "root": "audio-engine",
+    "path": [
+      "Audio Engine & USB DAC"
+    ]
+  },
+  {
+    "label": "Clear impulse response",
+    "screen": "audio-engine",
+    "root": "audio-engine",
+    "path": [
+      "Audio Engine & USB DAC"
+    ]
+  },
+  {
+    "label": "Skip silence",
+    "screen": "audio-engine",
+    "root": "audio-engine",
+    "path": [
+      "Audio Engine & USB DAC"
+    ]
+  },
+  {
+    "label": "Silence threshold",
+    "screen": "audio-engine",
+    "root": "audio-engine",
+    "path": [
+      "Audio Engine & USB DAC"
+    ]
+  },
+  {
+    "label": "Minimum silence duration",
+    "screen": "audio-engine",
+    "root": "audio-engine",
+    "path": [
+      "Audio Engine & USB DAC"
+    ]
+  },
+  {
+    "label": "Crossfade duration",
+    "screen": "audio-engine",
+    "root": "audio-engine",
+    "path": [
+      "Audio Engine & USB DAC"
+    ]
+  },
+  {
+    "label": "Engine playback speed",
     "screen": "audio-engine",
     "root": "audio-engine",
     "path": [

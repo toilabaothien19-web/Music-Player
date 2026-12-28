@@ -55,6 +55,27 @@ const TARGET_RATES: { value: number; label: string }[] = [
   { value: 192000, label: '192 kHz' },
 ];
 
+const VOLUME_STEPS: { value: number; label: string }[] = [
+  { value: 0.5, label: '0.5 dB' },
+  { value: 1.0, label: '1.0 dB' },
+  { value: 2.0, label: '2.0 dB' },
+];
+
+const CROSSFEED_PRESETS: { value: CrossfeedPreset; label: string }[] = [
+  { value: 'off', label: 'Off' },
+  { value: 'default', label: 'Default' },
+  { value: 'chu_moy', label: 'Chu Moy' },
+  { value: 'jan_meier', label: 'Jan Meier' },
+  { value: 'custom', label: 'Custom' },
+];
+
+const SKIP_SILENCE_MS: { value: number; label: string }[] = [
+  { value: 150, label: '150 ms' },
+  { value: 300, label: '300 ms' },
+  { value: 500, label: '500 ms' },
+  { value: 1000, label: '1000 ms' },
+];
+
 const FILTER_TYPES: PeqFilterType[] = ['PK', 'LSC', 'HSC', 'LP', 'HP'];
 
 function formatDb(v: number): string {
@@ -87,6 +108,22 @@ export default function AudioEngineSettings() {
   const targetSampleRate = useAudiophile((s) => s.targetSampleRate);
   const safeVolumeOnNewDac = useAudiophile((s) => s.safeVolumeOnNewDac);
   const safeVolumeDb = useAudiophile((s) => s.safeVolumeDb);
+  const autoDeviceEqEnabled = useAudiophile((s) => s.autoDeviceEqEnabled);
+  const devicePresets = useAudiophile((s) => s.devicePresets);
+  const activeDeviceLabel = useAudiophile((s) => s.activeDeviceLabel);
+  const volumeButtonControlEnabled = useAudiophile((s) => s.volumeButtonControlEnabled);
+  const volumeStepDb = useAudiophile((s) => s.volumeStepDb);
+  const crossfeedPreset = useAudiophile((s) => s.crossfeedPreset);
+  const crossfeedCutoffHz = useAudiophile((s) => s.crossfeedCutoffHz);
+  const crossfeedFeedDb = useAudiophile((s) => s.crossfeedFeedDb);
+  const convolverEnabled = useAudiophile((s) => s.convolverEnabled);
+  const convolverIrPath = useAudiophile((s) => s.convolverIrPath);
+  const convolverIrName = useAudiophile((s) => s.convolverIrName);
+  const skipSilenceEnabled = useAudiophile((s) => s.skipSilenceEnabled);
+  const skipSilenceThresholdDb = useAudiophile((s) => s.skipSilenceThresholdDb);
+  const skipSilenceMinMs = useAudiophile((s) => s.skipSilenceMinMs);
+  const crossfadeSec = useAudiophile((s) => s.crossfadeSec);
+  const playbackSpeed = useAudiophile((s) => s.playbackSpeed);
   const detectedDacs = useAudiophile((s) => s.detectedDacs);
   const connectedDac = useAudiophile((s) => s.connectedDac);
   const hardwareVolumeDb = useAudiophile((s) => s.hardwareVolumeDb);
@@ -109,6 +146,15 @@ export default function AudioEngineSettings() {
   const setTargetSampleRate = useAudiophile((s) => s.setTargetSampleRate);
   const setSafeVolumeOnNewDac = useAudiophile((s) => s.setSafeVolumeOnNewDac);
   const setHardwareVolumeDb = useAudiophile((s) => s.setHardwareVolumeDb);
+  const setAutoDeviceEqEnabled = useAudiophile((s) => s.setAutoDeviceEqEnabled);
+  const saveCurrentPresetForDevice = useAudiophile((s) => s.saveCurrentPresetForDevice);
+  const deleteDevicePreset = useAudiophile((s) => s.deleteDevicePreset);
+  const setVolumeButtonControl = useAudiophile((s) => s.setVolumeButtonControl);
+  const setCrossfeed = useAudiophile((s) => s.setCrossfeed);
+  const setConvolver = useAudiophile((s) => s.setConvolver);
+  const setSkipSilence = useAudiophile((s) => s.setSkipSilence);
+  const setCrossfadeSec = useAudiophile((s) => s.setCrossfadeSec);
+  const setPlaybackSpeed = useAudiophile((s) => s.setPlaybackSpeed);
   const detectDacs = useAudiophile((s) => s.detectDacs);
   const connectDac = useAudiophile((s) => s.connectDac);
   const disconnectDac = useAudiophile((s) => s.disconnectDac);
@@ -140,6 +186,23 @@ export default function AudioEngineSettings() {
       toast(t('Imported {n} PEQ filters', { n: res.count }));
     } else {
       toast(res.error ?? t('Invalid AutoEQ preset'));
+    }
+  };
+
+  const handlePickIr = async () => {
+    try {
+      const picked = await DocumentPicker.getDocumentAsync({
+        type: ['audio/wav', 'audio/x-wav', '*/*'],
+        copyToCacheDirectory: true,
+      });
+      if (picked.canceled || !picked.assets?.[0]) return;
+      const asset = picked.assets[0];
+      const dest = `${FileSystem.documentDirectory ?? ''}convolver-ir.wav`;
+      await FileSystem.copyAsync({ from: asset.uri, to: dest });
+      setConvolver(true, dest, asset.name || 'impulse.wav');
+      toast(t('Loaded IR: {name}', { name: asset.name || 'impulse.wav' }));
+    } catch {
+      toast(t('Failed to load impulse response file'));
     }
   };
 
@@ -235,6 +298,22 @@ export default function AudioEngineSettings() {
             value={safeVolumeDb}
             disabled={!safeVolumeOnNewDac}
             onChange={(db) => setSafeVolumeOnNewDac(safeVolumeOnNewDac, db)}
+          />
+          <SwitchList
+            options={[
+              {
+                label: t('Volume buttons control DAC gain'),
+                value: volumeButtonControlEnabled,
+                onChange: (on) => setVolumeButtonControl(on),
+              },
+            ]}
+          />
+          <SelectList
+            label={t('Volume button step')}
+            options={VOLUME_STEPS}
+            value={volumeStepDb}
+            disabled={!volumeButtonControlEnabled}
+            onChange={(step) => setVolumeButtonControl(volumeButtonControlEnabled, step)}
           />
         </SettingsGroup>
 
@@ -356,6 +435,153 @@ export default function AudioEngineSettings() {
             </SettingsGroup>
           </>
         ) : null}
+
+        <Text style={settingsStyles.sectionTitle}>{t('Per-device AutoEQ')}</Text>
+        <SettingsGroup>
+          <SwitchList
+            options={[
+              {
+                label: t('Auto-switch EQ by output device'),
+                value: autoDeviceEqEnabled,
+                onChange: setAutoDeviceEqEnabled,
+              },
+            ]}
+          />
+          <SettingRow
+            icon="save-outline"
+            label={t('Save current EQ for {device}', { device: activeDeviceLabel })}
+            description={t('{n} saved device profiles', { n: devicePresets.length })}
+            onPress={() => {
+              saveCurrentPresetForDevice();
+              toast(t('Saved EQ preset for {device}', { device: activeDeviceLabel }));
+            }}
+          />
+          {devicePresets.map((preset) => (
+            <SettingRow
+              key={preset.deviceKey}
+              icon="options-outline"
+              label={preset.label}
+              description={`${preset.deviceKey} · ${preset.filters.length} bands`}
+              right={t('Remove')}
+              onPress={() => {
+                deleteDevicePreset(preset.deviceKey);
+                toast(t('Removed preset for {device}', { device: preset.label }));
+              }}
+            />
+          ))}
+        </SettingsGroup>
+
+        <Text style={settingsStyles.sectionTitle}>{t('BS2B Crossfeed & FIR Convolver')}</Text>
+        <SettingsGroup>
+          <SelectList
+            label={t('BS2B Crossfeed preset')}
+            options={CROSSFEED_PRESETS}
+            value={crossfeedPreset}
+            disabled={bitPerfect}
+            onChange={(p) => setCrossfeed(p)}
+          />
+          {crossfeedPreset === 'custom' && !bitPerfect ? (
+            <>
+              <SliderRow
+                label={t('Crossfeed cutoff')}
+                value={crossfeedCutoffHz}
+                min={300}
+                max={2000}
+                step={25}
+                formatValue={formatFreq}
+                onChange={(fc) => setCrossfeed('custom', fc, crossfeedFeedDb)}
+              />
+              <SliderRow
+                label={t('Crossfeed level')}
+                value={crossfeedFeedDb}
+                min={1}
+                max={15}
+                step={0.5}
+                formatValue={formatDb}
+                onChange={(fd) => setCrossfeed('custom', crossfeedCutoffHz, fd)}
+              />
+            </>
+          ) : null}
+          <SwitchList
+            options={[
+              {
+                label: t('FIR Convolver'),
+                value: convolverEnabled,
+                onChange: (on) => setConvolver(on),
+              },
+            ]}
+          />
+          <SettingRow
+            icon="document-outline"
+            label={convolverIrName ? t('IR file: {name}', { name: convolverIrName }) : t('Load WAV impulse response')}
+            description={t('Mono or stereo .wav (FFT overlap-add)')}
+            disabled={bitPerfect}
+            onPress={() => void handlePickIr()}
+          />
+          {convolverIrPath ? (
+            <SettingRow
+              icon="trash-outline"
+              label={t('Clear impulse response')}
+              onPress={() => {
+                setConvolver(false, '', '');
+                toast(t('Impulse response cleared'));
+              }}
+            />
+          ) : null}
+        </SettingsGroup>
+
+        <Text style={settingsStyles.sectionTitle}>{t('Playback DSP')}</Text>
+        <SettingsGroup>
+          <SwitchList
+            options={[
+              {
+                label: t('Skip silence'),
+                value: skipSilenceEnabled,
+                onChange: (on) => setSkipSilence(on),
+              },
+            ]}
+          />
+          <SliderRow
+            label={t('Silence threshold')}
+            value={skipSilenceThresholdDb}
+            min={-70}
+            max={-20}
+            step={1}
+            formatValue={formatDb}
+            disabled={bitPerfect || !skipSilenceEnabled}
+            onChange={(th) => setSkipSilence(skipSilenceEnabled, th, skipSilenceMinMs)}
+          />
+          <SelectList
+            label={t('Minimum silence duration')}
+            options={SKIP_SILENCE_MS}
+            value={skipSilenceMinMs}
+            disabled={bitPerfect || !skipSilenceEnabled}
+            onChange={(ms) => setSkipSilence(skipSilenceEnabled, skipSilenceThresholdDb, ms)}
+          />
+          <SliderRow
+            label={t('Crossfade duration')}
+            value={crossfadeSec}
+            min={0}
+            max={12}
+            step={0.5}
+            formatValue={(v) => (v <= 0 ? 'Off' : `${v.toFixed(1)} s`)}
+            disabled={bitPerfect}
+            onChange={setCrossfadeSec}
+          />
+          <SliderRow
+            label={t('Engine playback speed')}
+            value={playbackSpeed}
+            min={0.5}
+            max={2.0}
+            step={0.05}
+            formatValue={(v) => `${v.toFixed(2)}x`}
+            disabled={bitPerfect}
+            onChange={setPlaybackSpeed}
+          />
+        </SettingsGroup>
+        <Text style={settingsStyles.sectionDescription}>
+          {t('Crossfeed, Convolver, Skip Silence, Crossfade, and Speed are automatically bypassed 100% when Bit-Perfect mode is on.')}
+        </Text>
 
         <Text style={settingsStyles.sectionTitle}>{t('Signal path & diagnostics')}</Text>
         <SettingsGroup>
