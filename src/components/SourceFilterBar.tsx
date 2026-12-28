@@ -2,8 +2,9 @@
  * Compact horizontal source filter chips for Home and Library when multiple
  * sources exist (2+ active servers or server + on-device music/downloads).
  */
-import { useEffect, useMemo } from 'react';
+import { useEffect } from 'react';
 import { Pressable, ScrollView, Text, View } from 'react-native';
+import { useShallow } from 'zustand/react/shallow';
 
 import { useT } from '@/i18n';
 import { haptic } from '@/lib/haptics';
@@ -32,19 +33,13 @@ function dotColor(state: string | undefined): string {
 export function SourceFilterBar({ stylePaddingHorizontal }: { stylePaddingHorizontal?: number }) {
   useTheme();
   const t = useT();
-  const auth = useAuthStore((s) => s.auth);
   const offline = useAuthStore((s) => s.offline);
-  const profiles = useAuthStore((s) => s.profiles);
-  const activeServerKeys = useAuthStore((s) => s.activeServerKeys);
   const hasDownloads = useDownloads(anyDownloads);
   const serverStatus = useLibraryMirror((s) => s.serverStatus);
   const source = useSourceFilter((s) => s.source);
   const setSource = useSourceFilter((s) => s.setSource);
 
-  const activeServers = useMemo(() => {
-    const all = useAuthStore.getState().getActiveServerAuths();
-    return auth || profiles.length >= 0 || activeServerKeys.length >= 0 ? all : all;
-  }, [auth, profiles.length, activeServerKeys.length]);
+  const activeServers = useAuthStore(useShallow((s) => s.getActiveServerAuths()));
   const serverKeysKey = activeServers.map((a) => serverProfileKey(a)).join('|');
   const showLocal = offline || hasDownloads;
   const totalSources = activeServers.length + (showLocal ? 1 : 0);

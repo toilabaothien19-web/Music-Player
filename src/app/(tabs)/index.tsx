@@ -349,13 +349,16 @@ function AlbumSection({
     queryFn: () => getAlbumList(type, filtered ? SHELF_POOL : undefined),
     enabled: canFetch,
   });
-  const data = useMemo(() => {
-    const base = filtered ? all?.filter(albumWanted).slice(0, SHELF_SIZE) : all;
-    if (!base || sourceFilter === 'all') return base;
-    return base.filter((a) => matchesSourceFilter(a, sourceFilter, primaryKey));
+  const data = useMemo(
+    () => {
+      const base = filtered ? all?.filter(albumWanted).slice(0, SHELF_SIZE) : all;
+      if (!base || sourceFilter === 'all') return base;
+      return base.filter((a) => matchesSourceFilter(a, sourceFilter, primaryKey));
+    },
     // `unwanted` changes with the ratings `albumWanted` reads.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [all, filtered, unwanted, sourceFilter, primaryKey]);
+    [all, filtered, unwanted, sourceFilter, primaryKey],
+  );
 
   if (isLoading) {
     return (

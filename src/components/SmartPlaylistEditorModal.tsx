@@ -164,22 +164,26 @@ function SmartPlaylistEditorForm({
     initial ? (initial.limit ? String(initial.limit) : '') : '100',
   );
 
+  const initialId = initial?.id ?? 'preview';
+  const initialAutoCache = initial?.autoCache ?? false;
+  const initialMaxCacheMb = initial?.maxCacheMb ?? 1024;
+
   const draft = useMemo<SmartPlaylist>(() => {
     const parsedLimit = parseInt(limitText, 10);
     return {
-      id: initial?.id ?? 'preview',
+      id: initialId,
       name: name.trim() || t('Smart playlist'),
       matchMode,
       rules,
       sortBy,
       sortDir,
       limit: Number.isFinite(parsedLimit) && parsedLimit > 0 ? parsedLimit : undefined,
-      autoCache: initial?.autoCache ?? false,
-      maxCacheMb: initial?.maxCacheMb ?? 1024,
+      autoCache: initialAutoCache,
+      maxCacheMb: initialMaxCacheMb,
       createdAt: 0,
       updatedAt: 0,
     };
-  }, [initial, name, matchMode, rules, sortBy, sortDir, limitText, t]);
+  }, [initialId, initialAutoCache, initialMaxCacheMb, name, matchMode, rules, sortBy, sortDir, limitText, t]);
 
   const matchCount = useMemo(
     () => evaluateSmartPlaylist(draft, songPool, { primaryServerKey }).length,
