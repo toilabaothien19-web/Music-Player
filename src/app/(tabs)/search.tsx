@@ -1,7 +1,7 @@
 /** Album and song search on the server. */
 import Icon from '@/components/Icon';
 import { useQuery } from '@tanstack/react-query';
-import { Link, useFocusEffect, useNavigation } from 'expo-router';
+import { Link, router, useFocusEffect, useNavigation } from 'expo-router';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   ActivityIndicator,
@@ -76,19 +76,22 @@ const ARTIST_SIZE = 110;
 const ARTIST_IDEAL = 120;
 const ALBUM_IDEAL = 180;
 const GRID_GAP = spacing.md;
+// Browse all: exactly two equal columns with a fixed 12px gutter.
+const GENRE_GAP = 12;
+const GENRE_COVER = 66;
 const GENRE_PALETTE = [
   '#E13300',
   '#1E3264',
   '#8D67AB',
   '#148A08',
+  '#E8115B',
   '#BC5900',
   '#0D73EC',
-  '#E8115B',
+  '#7358FF',
+  '#477D95',
+  '#AF2896',
   '#503750',
   '#006450',
-  '#AF2896',
-  '#477D95',
-  '#7D4B32',
 ];
 
 export default function SearchScreen() {
@@ -105,7 +108,7 @@ export default function SearchScreen() {
   // the settings (#131).
   const { width } = useScreenSize();
   const pagePad = centredPadding(width, spacing.lg);
-  const genreCardW = Math.floor((width - pagePad * 2 - spacing.sm) / 2);
+  const genreCardW = Math.floor((width - pagePad * 2 - GENRE_GAP) / 2);
   const offline = useAuthStore((s) => s.offline);
   const canSearch = useAuthStore((s) => !!s.auth || s.offline);
   const auth = useAuthStore((s) => s.auth);
@@ -410,7 +413,7 @@ export default function SearchScreen() {
       <ScrollView
         contentContainerStyle={[
           styles.content,
-          { paddingBottom: bottomPad, paddingHorizontal: pagePad },
+          { paddingBottom: bottomPad + spacing.lg, paddingHorizontal: pagePad },
         ]}
         keyboardShouldPersistTaps="handled"
       >
@@ -467,29 +470,27 @@ export default function SearchScreen() {
                   ? coverArtUrl(matchingAlbum.coverArt ?? matchingAlbum.id, COVER.thumb)
                   : undefined;
                 return (
-                  <Link
+                  <Pressable
                     key={g.value}
-                    href={`/genre/${encodeURIComponent(g.value)}`}
-                    asChild
+                    accessibilityRole="button"
+                    accessibilityLabel={g.value}
+                    onPress={() => router.push(`/genre/${encodeURIComponent(g.value)}`)}
+                    style={({ pressed }) => [
+                      styles.genreCard,
+                      { backgroundColor: bg, width: genreCardW, opacity: pressed ? 0.85 : 1 },
+                    ]}
                   >
-                    <Pressable
-                      style={StyleSheet.flatten([
-                        styles.genreCard,
-                        { backgroundColor: bg, width: genreCardW },
-                      ])}
-                    >
-                      <Text style={styles.genreCardTitle} numberOfLines={2}>
-                        {g.value}
-                      </Text>
-                      <View style={styles.genreCardDecor}>
-                        {coverUri ? (
-                          <Cover uri={coverUri} size={68} />
-                        ) : (
-                          <Icon name="musical-notes" size={32} color="rgba(255,255,255,0.45)" />
-                        )}
-                      </View>
-                    </Pressable>
-                  </Link>
+                    <Text style={styles.genreCardTitle} numberOfLines={2}>
+                      {g.value}
+                    </Text>
+                    <View style={styles.genreCardDecor}>
+                      {coverUri ? (
+                        <Cover uri={coverUri} size={GENRE_COVER} />
+                      ) : (
+                        <Icon name="musical-notes" size={32} color="rgba(255,255,255,0.45)" />
+                      )}
+                    </View>
+                  </Pressable>
                 );
               })}
             </View>
@@ -784,7 +785,7 @@ const styles = themed((colors) => ({
   genreGrid: {
     flexDirection: 'row',
     flexWrap: 'wrap',
-    gap: spacing.sm,
+    gap: GENRE_GAP,
   },
   genreCard: {
     position: 'relative',
@@ -802,9 +803,9 @@ const styles = themed((colors) => ({
     zIndex: 2,
   },
   genreCardDecor: {
-    width: 68,
-    height: 68,
-    borderRadius: 8,
+    width: GENRE_COVER,
+    height: GENRE_COVER,
+    borderRadius: 6,
     position: 'absolute',
     right: -12,
     bottom: -6,
@@ -814,7 +815,6 @@ const styles = themed((colors) => ({
     alignItems: 'center',
     justifyContent: 'center',
     overflow: 'hidden',
-    boxShadow: '0px 4px 10px rgba(0, 0, 0, 0.3)',
   },
   artist: {
     alignItems: 'center',
