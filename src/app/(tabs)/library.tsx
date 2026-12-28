@@ -61,8 +61,8 @@ import {
 } from '@/api/podcasts';
 import { useSongMenu } from '@/store/songMenu';
 import { openPodcastMenu } from '@/components/PodcastMenuSheet';
-import { getDownloadShelf, useDownloads } from '@/store/downloads';
-import { profileScopeId, useAuthStore } from '@/store/auth';
+import { useDownloads } from '@/store/downloads';
+import { useAuthStore } from '@/store/auth';
 import { useLastPlayed } from '@/store/lastPlayed';
 import { useMediaMenu } from '@/store/mediaMenu';
 import { usePins } from '@/store/pins';

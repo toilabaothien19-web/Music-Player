@@ -113,6 +113,14 @@ export const SETTINGS_INDEX: SettingEntry[] = [
     "path": []
   },
   {
+    "label": "USB Exclusive Mode",
+    "screen": "audio-engine",
+    "root": "audio-engine",
+    "path": [
+      "Audio Engine & USB DAC"
+    ]
+  },
+  {
     "label": "Audio output",
     "screen": "audio-engine",
     "root": "audio-engine",

@@ -21,6 +21,7 @@ class AudiophilePlaybackService : Service() {
 
   override fun onCreate() {
     super.onCreate()
+    isServiceRunning = true
     createNotificationChannel()
     val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager
     wakeLock = pm?.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, WAKE_LOCK_TAG)?.apply {
@@ -32,11 +33,13 @@ class AudiophilePlaybackService : Service() {
     when (intent?.action) {
       ACTION_STOP -> {
         releaseWakeLock()
+        isServiceRunning = false
         stopForeground(STOP_FOREGROUND_REMOVE)
         stopSelf()
         return START_NOT_STICKY
       }
       ACTION_START, ACTION_UPDATE -> {
+        isServiceRunning = true
         val title = intent.getStringExtra(EXTRA_TITLE) ?: "Reresonus"
         val artist = intent.getStringExtra(EXTRA_ARTIST) ?: "Bit-Perfect USB Audio"
         val playing = intent.getBooleanExtra(EXTRA_PLAYING, true)
@@ -58,6 +61,7 @@ class AudiophilePlaybackService : Service() {
 
   override fun onDestroy() {
     releaseWakeLock()
+    isServiceRunning = false
     super.onDestroy()
   }
 
@@ -68,8 +72,9 @@ class AudiophilePlaybackService : Service() {
       if (wakeLock?.isHeld == false) {
         wakeLock?.acquire(6 * 60 * 60 * 1000L) // 6h safety ceiling
       }
+      isWakeLockHeld = wakeLock?.isHeld == true
     } catch (_: Throwable) {
-      // ignore
+      isWakeLockHeld = false
     }
   }
 
@@ -78,8 +83,9 @@ class AudiophilePlaybackService : Service() {
       if (wakeLock?.isHeld == true) {
         wakeLock?.release()
       }
+      isWakeLockHeld = false
     } catch (_: Throwable) {
-      // ignore
+      isWakeLockHeld = false
     }
   }
 
@@ -112,6 +118,12 @@ class AudiophilePlaybackService : Service() {
   }
 
   companion object {
+    @Volatile
+    var isServiceRunning: Boolean = false
+
+    @Volatile
+    var isWakeLockHeld: Boolean = false
+
     private const val CHANNEL_ID = "audiophile_engine_playback"
     private const val NOTIFICATION_ID = 4401
     private const val WAKE_LOCK_TAG = "Reresonus:AudiophileUsbPlayback"

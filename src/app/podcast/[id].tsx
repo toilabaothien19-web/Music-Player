@@ -149,7 +149,7 @@ export default function PodcastScreen() {
       ]),
     );
     return { songs: shown, meta: line, episodeInfo: info };
-  }, [data.data, hideUnavailable, playedIds, lang]);
+  }, [data.data, hideUnavailable, playedIds, lang, t]);
 
   // The feed comes newest first; 'added' is that list turned round. Kept per
   // show: a course is listened to from the start, a news show from the top.
@@ -190,7 +190,7 @@ export default function PodcastScreen() {
       }
     } else if (download.status === 'active') cancelDownload(`podcast:${ch.id}`);
     else setConfirming(ch);
-  }, [download.status, data.data, t, toast]);
+  }, [download.status, data.data, t, toast, cancelDownload, deletePodcastChannelDownloads]);
 
   if (data.isLoading) {
     return <TrackListSkeleton />;

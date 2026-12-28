@@ -19,13 +19,14 @@ use crate::decoder::{
     PlaybackError, SourceKind, TrackFormat,
 };
 use crate::dsp::{
-    parse_autoeq_preset, Bs2bPreset, DopPacker, DspConfig, DspPipeline, PeqFilterSpec, SineTestTone,
+    parse_autoeq_preset, Bs2bPreset, DopPacker, DspConfig, DspPipeline, PeqFilterSpec,
+    SignalStats, SineTestTone,
 };
 use crate::resampler::HighQualityResampler;
 use crate::sink::audio_track::AudioTrackSink;
 use crate::sink::direct_bit_perfect::DirectBitPerfectSink;
 use crate::sink::oboe::{OboeBackendPreference, OboeSink};
-use crate::sink::usb_exclusive::UsbExclusiveSink;
+use crate::sink::usb_exclusive::{UsbExclusiveConfig, UsbExclusiveSink};
 use crate::sink::{AudioSink, NegotiatedFormat, OutputMode, SinkTelemetry, StreamConfig};
 use crate::usb_uac::parse_usb_descriptors;
 
@@ -64,6 +65,15 @@ pub struct SignalPathSnapshot {
     pub audio_session_id: i32,
     pub is_playing: bool,
     pub test_tone: bool,
+    pub buffer_waterline_ms: u32,
+    pub iso_in_flight: u32,
+    pub iso_total_urbs: u32,
+    pub sample_peak_db: f64,
+    pub clipped_samples: u64,
+    pub invalid_samples: u64,
+    pub has_hardware_volume: bool,
+    pub usb_vid_pid: String,
+    pub uac_version: String,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -89,11 +99,13 @@ pub struct UsbConnectionInfo {
     pub device_name: String,
     pub descriptor_tree: String,
     pub uac_version: String,
+    pub has_volume_control: bool,
 }
 
 struct EngineInner {
     output_mode: OutputMode,
     dsp_config: DspConfig,
+    usb_exclusive_cfg: UsbExclusiveConfig,
     target_sample_rate: u32, // 0 = native/source
     hardware_volume_db: f32,
     usb_conn: Option<UsbConnectionInfo>,
@@ -110,6 +122,8 @@ struct EngineInner {
     test_tone_enabled: Arc<AtomicBool>,
     crossfade_ms: Arc<AtomicU64>,
     bit_perfect_flag: Arc<AtomicBool>,
+    signal_stats: Arc<Mutex<SignalStats>>,
+    buffer_waterline_ms: Arc<AtomicU64>,
     telemetry: SinkTelemetry,
     last_error: String,
     last_error_code: String,
@@ -140,6 +154,7 @@ impl AudioEngine {
             inner: Arc::new(Mutex::new(EngineInner {
                 output_mode: OutputMode::Auto,
                 dsp_config: DspConfig::default(),
+                usb_exclusive_cfg: UsbExclusiveConfig::default(),
                 target_sample_rate: 0,
                 hardware_volume_db: -20.0,
                 usb_conn: None,
@@ -156,6 +171,8 @@ impl AudioEngine {
                 test_tone_enabled: Arc::new(AtomicBool::new(false)),
                 crossfade_ms: Arc::new(AtomicU64::new(0)),
                 bit_perfect_flag: Arc::new(AtomicBool::new(true)),
+                signal_stats: Arc::new(Mutex::new(SignalStats::default())),
+                buffer_waterline_ms: Arc::new(AtomicU64::new(0)),
                 telemetry: SinkTelemetry::default(),
                 last_error: String::new(),
                 last_error_code: String::new(),
@@ -289,6 +306,52 @@ impl AudioEngine {
         }
     }
 
+    pub fn set_digital_headroom_db(&self, db: f64) {
+        if let Ok(mut g) = self.inner.lock() {
+            g.dsp_config.digital_headroom_db = db.clamp(-12.0, 0.0);
+        }
+    }
+
+    pub fn set_tpdf_dither(&self, enabled: bool) {
+        if let Ok(mut g) = self.inner.lock() {
+            g.dsp_config.tpdf_dither_enabled = enabled;
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn set_usb_exclusive_options(
+        &self,
+        output_bit_depth: u8,
+        fg_buffer_ms: u32,
+        bg_buffer_ms: u32,
+        bit_depth_compat: bool,
+        channel_compat: bool,
+        delayed_usb_link: bool,
+        smooth_volume_handoff: bool,
+        volume_control_mode: &str,
+    ) {
+        if let Ok(mut g) = self.inner.lock() {
+            g.usb_exclusive_cfg = UsbExclusiveConfig {
+                target_bit_depth: output_bit_depth,
+                fg_buffer_ms: fg_buffer_ms.clamp(50, 500),
+                bg_buffer_ms: bg_buffer_ms.clamp(500, 3000),
+                bit_depth_compat,
+                channel_compat,
+                delayed_usb_link,
+                smooth_volume_handoff,
+                volume_control_mode: volume_control_mode.to_string(),
+            };
+        }
+    }
+
+    pub fn reset_signal_stats(&self) {
+        if let Ok(g) = self.inner.lock() {
+            if let Ok(mut stats) = g.signal_stats.lock() {
+                stats.reset();
+            }
+        }
+    }
+
     pub fn attach_usb_dac(
         &self,
         fd: i32,
@@ -298,6 +361,7 @@ impl AudioEngine {
         let parsed = parse_usb_descriptors(&raw_descriptors)?;
         let tree = parsed.format_descriptor_tree();
         let uac_version = parsed.version.label().to_string();
+        let has_volume_control = parsed.has_volume_control();
         if let Ok(mut g) = self.inner.lock() {
             g.usb_conn = Some(UsbConnectionInfo {
                 fd,
@@ -305,13 +369,14 @@ impl AudioEngine {
                 device_name,
                 descriptor_tree: tree.clone(),
                 uac_version: uac_version.clone(),
+                has_volume_control,
             });
             g.last_error.clear();
         }
         serde_json::to_string(&serde_json::json!({
             "uacVersion": uac_version,
             "descriptorTree": tree,
-            "hasVolumeControl": parsed.primary_volume_feature_unit().map(|f| f.has_volume).unwrap_or(false),
+            "hasVolumeControl": has_volume_control,
             "clockSourceId": parsed.primary_clock_source_id(),
         }))
         .map_err(|e| e.to_string())
@@ -325,6 +390,10 @@ impl AudioEngine {
             g.is_paused.store(true, Ordering::SeqCst);
             g.telemetry.active_alt_setting = None;
             g.telemetry.active_endpoint = None;
+            g.telemetry.iso_in_flight = 0;
+            g.telemetry.buffer_waterline_ms = 0;
+            g.telemetry.has_hardware_volume = false;
+            g.buffer_waterline_ms.store(0, Ordering::Relaxed);
         }
     }
 
@@ -352,9 +421,12 @@ impl AudioEngine {
 
         if try_usb {
             if let Some(usb) = &inner.usb_conn {
-                if let Ok(mut sink) =
-                    UsbExclusiveSink::new(usb.fd, &usb.raw_descriptors, usb.device_name.clone())
-                {
+                if let Ok(mut sink) = UsbExclusiveSink::with_config(
+                    usb.fd,
+                    &usb.raw_descriptors,
+                    usb.device_name.clone(),
+                    inner.usb_exclusive_cfg.clone(),
+                ) {
                     let _ = sink.set_hardware_volume_db(inner.hardware_volume_db);
                     return Box::new(sink);
                 }
@@ -405,7 +477,12 @@ impl AudioEngine {
             );
         }
 
-        let (producer, mut consumer) = create_chunk_ring(64);
+        let ring_slots = self
+            .inner
+            .lock()
+            .map(|g| ((g.usb_exclusive_cfg.bg_buffer_ms as usize) / 20).clamp(32, 256))
+            .unwrap_or(64);
+        let (producer, mut consumer) = create_chunk_ring(ring_slots);
         let stop_flag = Arc::new(AtomicBool::new(false));
         let is_playing = Arc::new(AtomicBool::new(true));
         let is_paused = Arc::new(AtomicBool::new(false));
@@ -413,7 +490,7 @@ impl AudioEngine {
         let seek_req = Arc::new(Mutex::new(None));
         let next_slot = Arc::new(Mutex::new(None));
 
-        let (cf_ms, bp_flag) = {
+        let (cf_ms, bp_flag, sig_stats_arc, waterline_arc) = {
             let g = self.inner.lock().unwrap();
             g.bit_perfect_flag
                 .store(g.dsp_config.bit_perfect, Ordering::Relaxed);
@@ -421,7 +498,12 @@ impl AudioEngine {
                 (g.dsp_config.crossfade_sec.clamp(0.0, 12.0) * 1000.0).round() as u64,
                 Ordering::Relaxed,
             );
-            (g.crossfade_ms.clone(), g.bit_perfect_flag.clone())
+            (
+                g.crossfade_ms.clone(),
+                g.bit_perfect_flag.clone(),
+                g.signal_stats.clone(),
+                g.buffer_waterline_ms.clone(),
+            )
         };
 
         let dec_handle = spawn_decoder_thread(
@@ -554,12 +636,20 @@ impl AudioEngine {
 
                     // Hot-sync DSP and hardware volume updates
                     if let Ok(g) = engine_ref.lock() {
-                        dsp.update_config(g.dsp_config.clone());
+                        let mut cfg = g.dsp_config.clone();
+                        cfg.output_bit_depth = negotiated.bit_depth;
+                        dsp.update_config(cfg);
                         if (g.hardware_volume_db - last_vol_db).abs() > 0.05 {
                             last_vol_db = g.hardware_volume_db;
                             let _ = sink.set_hardware_volume_db(last_vol_db);
                         }
                     }
+
+                    let ring_slots = consumer.slots() as u64;
+                    let est_ring_ms = (ring_slots * 1024 * 1000) / (negotiated.sample_rate.max(1) as u64);
+                    let sink_tel = sink.telemetry();
+                    let combined_waterline = sink_tel.buffer_waterline_ms as u64 + est_ring_ms.min(500);
+                    waterline_arc.store(combined_waterline, Ordering::Relaxed);
 
                     match consumer.pop() {
                         Ok(DecodedChunk::PcmF64(mut samples)) => {
@@ -583,6 +673,10 @@ impl AudioEngine {
                             } else {
                                 samples
                             };
+
+                            if let Ok(mut stats) = sig_stats_arc.lock() {
+                                stats.observe(&processed);
+                            }
 
                             i32_buf.clear();
                             i32_buf.reserve(processed.len());
@@ -950,6 +1044,15 @@ impl AudioEngine {
                     g.dsp_config.digital_volume_db
                 ));
             }
+            if g.dsp_config.digital_headroom_db < -0.05 {
+                active_dsp_list.push(format!(
+                    "Digital Headroom ({:.1} dB)",
+                    g.dsp_config.digital_headroom_db
+                ));
+            }
+            if g.dsp_config.tpdf_dither_enabled && neg.map(|n| n.bit_depth).unwrap_or(24) == 16 {
+                active_dsp_list.push("TPDF Dither (16-bit)".to_string());
+            }
             if active_peq > 0 {
                 active_dsp_list.push(format!("Parametric EQ ({active_peq} bands)"));
             }
@@ -1068,6 +1171,23 @@ impl AudioEngine {
             .map(|t| t.codec_name.clone())
             .unwrap_or_else(|| "Idle".to_string());
 
+        let (sample_peak_db, clipped_samples, invalid_samples) = g
+            .signal_stats
+            .lock()
+            .map(|s| (s.peak_dbfs(), s.clipped_samples, s.invalid_samples))
+            .unwrap_or((-120.0, 0, 0));
+        let waterline_ms = g.buffer_waterline_ms.load(Ordering::Relaxed) as u32;
+        let has_hw_vol = g
+            .usb_conn
+            .as_ref()
+            .map(|u| u.has_volume_control)
+            .unwrap_or(g.telemetry.has_hardware_volume);
+        let uac_version = g
+            .usb_conn
+            .as_ref()
+            .map(|u| u.uac_version.clone())
+            .unwrap_or_default();
+
         let snap = SignalPathSnapshot {
             source_format: codec.clone(),
             source_codec: codec,
@@ -1106,6 +1226,15 @@ impl AudioEngine {
             audio_session_id: g.telemetry.audio_session_id,
             is_playing: g.is_playing.load(Ordering::Relaxed),
             test_tone: g.test_tone_enabled.load(Ordering::Relaxed),
+            buffer_waterline_ms: waterline_ms.max(g.telemetry.buffer_waterline_ms),
+            iso_in_flight: g.telemetry.iso_in_flight,
+            iso_total_urbs: g.telemetry.iso_total_urbs,
+            sample_peak_db,
+            clipped_samples,
+            invalid_samples,
+            has_hardware_volume: has_hw_vol,
+            usb_vid_pid: String::new(),
+            uac_version,
         };
         serde_json::to_string(&snap).unwrap_or_else(|_| "{}".to_string())
     }

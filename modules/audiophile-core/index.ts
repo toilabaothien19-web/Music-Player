@@ -69,6 +69,22 @@ export interface SignalPathInfo {
   audioSessionId: number;
   isPlaying: boolean;
   testTone: boolean;
+  bufferWaterlineMs: number;
+  isoInFlight: number;
+  isoTotalUrbs: number;
+  samplePeakDb: number;
+  clippedSamples: number;
+  invalidSamples: number;
+  hasHardwareVolume: boolean;
+  usbVidPid: string;
+  uacVersion: string;
+}
+
+export interface BatteryDiagnosticsInfo {
+  batteryUnrestricted: boolean;
+  foregroundServiceActive: boolean;
+  wakeLockActive: boolean;
+  androidSdkInt: number;
 }
 
 export interface DiagnosticsInfo {
@@ -202,6 +218,21 @@ interface NativeAudiophileCore {
   setSkipSilence: (enabled: boolean, thresholdDb: number, minMs: number) => void;
   setCrossfadeSec: (sec: number) => void;
   setPlaybackSpeed: (speed: number) => void;
+  setDigitalHeadroomDb: (db: number) => void;
+  setTpdfDither: (enabled: boolean) => void;
+  setUsbExclusiveOptions: (
+    outputBitDepth: number,
+    fgBufferMs: number,
+    bgBufferMs: number,
+    bitDepthCompat: boolean,
+    channelCompat: boolean,
+    delayedUsbLink: boolean,
+    smoothVolumeHandoff: boolean,
+    volumeControlMode: string,
+  ) => void;
+  resetSignalStats: () => void;
+  getBatteryDiagnostics: () => BatteryDiagnosticsInfo;
+  openBatteryOptimizationSettings: () => boolean;
   setSafeVolumeOnNewDac: (enabled: boolean, safeDb: number) => void;
   playTestTone: (enabled: boolean) => void;
   getSignalPath: () => SignalPathInfo;

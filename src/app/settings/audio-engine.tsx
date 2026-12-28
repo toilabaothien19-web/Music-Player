@@ -9,6 +9,7 @@
  */
 import * as DocumentPicker from 'expo-document-picker';
 import * as FileSystem from 'expo-file-system/legacy';
+import { router } from 'expo-router';
 import { useEffect, useState } from 'react';
 import { Modal, Pressable, ScrollView, Text, TextInput, View } from 'react-native';
 
@@ -219,6 +220,15 @@ export default function AudioEngineSettings() {
             </Text>
           </View>
         ) : null}
+
+        <SettingsGroup>
+          <SettingRow
+            icon="hardware-chip-outline"
+            label={t('USB Exclusive Mode')}
+            description={t('UAC1/UAC2 status, buffers, dither, signal monitor')}
+            onPress={() => router.push('/settings/usb-exclusive')}
+          />
+        </SettingsGroup>
 
         <Text style={settingsStyles.sectionTitle}>{t('Output mode')}</Text>
         <SettingsGroup>

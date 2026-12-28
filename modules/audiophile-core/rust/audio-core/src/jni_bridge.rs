@@ -636,6 +636,58 @@ mod android {
         };
         env.new_string(out).unwrap().into_raw()
     }
+
+    #[no_mangle]
+    pub extern "system" fn Java_expo_modules_audiophilecore_NativeAudioCore_nativeSetDigitalHeadroomDb(
+        _env: JNIEnv,
+        _class: JClass,
+        db: jdouble,
+    ) {
+        engine().set_digital_headroom_db(db);
+    }
+
+    #[no_mangle]
+    pub extern "system" fn Java_expo_modules_audiophilecore_NativeAudioCore_nativeSetTpdfDither(
+        _env: JNIEnv,
+        _class: JClass,
+        enabled: jboolean,
+    ) {
+        engine().set_tpdf_dither(enabled == JNI_TRUE);
+    }
+
+    #[no_mangle]
+    pub extern "system" fn Java_expo_modules_audiophilecore_NativeAudioCore_nativeSetUsbExclusiveOptions(
+        mut env: JNIEnv,
+        _class: JClass,
+        output_bit_depth: jint,
+        fg_buffer_ms: jint,
+        bg_buffer_ms: jint,
+        bit_depth_compat: jboolean,
+        channel_compat: jboolean,
+        delayed_usb_link: jboolean,
+        smooth_volume_handoff: jboolean,
+        volume_control_mode: JString,
+    ) {
+        let mode = get_string(&mut env, volume_control_mode);
+        engine().set_usb_exclusive_options(
+            output_bit_depth.clamp(0, 32) as u8,
+            fg_buffer_ms.clamp(50, 500) as u32,
+            bg_buffer_ms.clamp(500, 3000) as u32,
+            bit_depth_compat == JNI_TRUE,
+            channel_compat == JNI_TRUE,
+            delayed_usb_link == JNI_TRUE,
+            smooth_volume_handoff == JNI_TRUE,
+            &mode,
+        );
+    }
+
+    #[no_mangle]
+    pub extern "system" fn Java_expo_modules_audiophilecore_NativeAudioCore_nativeResetSignalStats(
+        _env: JNIEnv,
+        _class: JClass,
+    ) {
+        engine().reset_signal_stats();
+    }
 }
 
 #[cfg(target_os = "android")]

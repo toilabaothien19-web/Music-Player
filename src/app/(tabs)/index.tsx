@@ -735,6 +735,7 @@ function NextEpisodeSection({ title, reshuffleKey }: { title: string; reshuffleK
         .map((group) => shuffled(group).slice(0, 2))
         .flat(),
     );
+    if (reshuffleKey < 0) return [];
     return [...first, ...second];
   }, [data, reshuffleKey]);
   const picks = useMemo(
@@ -799,7 +800,7 @@ function ArtistSection({ title, reshuffleKey }: { title: string; reshuffleKey: n
   const unwanted = useUnwantedKey();
   // Dealt first and filtered after: rating one takes it off the shelf and
   // leaves the others where they were.
-  const dealt = useMemo(() => (data ? shuffled(data) : []), [data, reshuffleKey]);
+  const dealt = useMemo(() => (data && reshuffleKey >= 0 ? shuffled(data) : []), [data, reshuffleKey]);
   const artists = useMemo(
     () => dealt.filter(artistWanted).slice(0, 10),
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -851,7 +852,7 @@ function DiscoverSection({ title, reshuffleKey }: { title: string; reshuffleKey:
   const unwanted = useUnwantedKey();
   // Dealt first and filtered after: rating one takes it off the shelf and
   // leaves the others where they were.
-  const dealt = useMemo(() => (data ? shuffled(data) : []), [data, reshuffleKey]);
+  const dealt = useMemo(() => (data && reshuffleKey >= 0 ? shuffled(data) : []), [data, reshuffleKey]);
   const albums = useMemo(
     () => dealt.filter(albumWanted).slice(0, 10),
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -1207,6 +1208,7 @@ export default function HomeScreen() {
   // Increments on each pull-to-refresh to force that the random rows (artists
   // and Discover) bring a new selection even if the library hasn't changed.
   const [reshuffleKey, setReshuffleKey] = useState(0);
+  const [homeFilter, setHomeFilter] = useState<'all' | 'music' | 'albums' | 'playlists'>('all');
   const homeButtons = useSettings((s) => s.homeButtons);
   const showQuickGrid = useSettings((s) => s.showQuickGrid);
   const showPlayingElsewhere = useSettings((s) => s.showPlayingElsewhere);
@@ -1325,6 +1327,47 @@ export default function HomeScreen() {
         <JamCards />
         {showPlayingElsewhere ? <PlayingElsewhereCard /> : null}
         <WrappedCard />
+        <ScrollView
+          horizontal
+          showsHorizontalScrollIndicator={false}
+          style={styles.spotifyFilterRow}
+          contentContainerStyle={styles.spotifyFilters}
+        >
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel={t('Profile')}
+            onPress={() => router.push('/settings/profile')}
+            style={styles.avatarPill}
+          >
+            <Icon name="person" size={16} color={colors.text} />
+          </Pressable>
+          {(
+            [
+              { key: 'all', label: 'All' },
+              { key: 'music', label: 'Music' },
+              { key: 'albums', label: 'Albums' },
+              { key: 'playlists', label: 'Playlists' },
+            ] as const
+          ).map((f) => {
+            const active = homeFilter === f.key;
+            return (
+              <Pressable
+                key={f.key}
+                accessibilityRole="button"
+                accessibilityState={{ selected: active }}
+                onPress={() => {
+                  haptic('light');
+                  setHomeFilter(f.key);
+                }}
+                style={[styles.spotifyChip, active && styles.spotifyChipActive]}
+              >
+                <Text style={[styles.spotifyChipText, active && styles.spotifyChipTextActive]}>
+                  {t(f.label)}
+                </Text>
+              </Pressable>
+            );
+          })}
+        </ScrollView>
         <HomeChips offline={offline} />
         {!offline && serverUnreachable ? (
           <Message
@@ -1333,7 +1376,7 @@ export default function HomeScreen() {
           />
         ) : (
           <>
-            {showQuickGrid ? <QuickGrid /> : null}
+            {showQuickGrid && (homeFilter === 'all' || homeFilter === 'music') ? <QuickGrid /> : null}
 
             {/* Toggleable and reorderable rows (Settings → Personalization →
                 Home sections). «Recently played» doesn't exist offline. */}
@@ -1342,6 +1385,28 @@ export default function HomeScreen() {
               // not applicable offline. «Recently played» does: the local
               // history records just the same in that mode.
               if (!s.enabled) return null;
+              if (homeFilter === 'albums') {
+                const isAlbum =
+                  s.key === 'recentlyAdded' ||
+                  s.key === 'newReleases' ||
+                  s.key === 'recentlyPlayed' ||
+                  s.key === 'mostPlayed' ||
+                  s.key === 'randomAlbums' ||
+                  s.key === 'discover';
+                if (!isAlbum) return null;
+              } else if (homeFilter === 'playlists') {
+                if (s.key !== 'playlists' && s.key !== 'savedQueues') return null;
+              } else if (homeFilter === 'music') {
+                const isMusic =
+                  s.key === 'mostPlayedSongs' ||
+                  s.key === 'recentSongs' ||
+                  s.key === 'randomSongs' ||
+                  s.key === 'radios' ||
+                  s.key === 'randomArtists' ||
+                  s.key === 'discover' ||
+                  s.key === 'recentlyPlayed';
+                if (!isMusic) return null;
+              }
               if (s.key === 'discover' && offline) return null;
               if (s.key === 'discover') {
                 return (
@@ -1418,6 +1483,38 @@ const styles = themed((colors) => ({
     flexDirection: 'row',
     alignItems: 'center',
     gap: spacing.md,
+  },
+  spotifyFilterRow: { flexGrow: 0, marginBottom: spacing.md },
+  spotifyFilters: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: spacing.sm,
+    paddingHorizontal: spacing.lg,
+  },
+  avatarPill: {
+    width: 34,
+    height: 34,
+    borderRadius: 17,
+    alignItems: 'center',
+    justifyContent: 'center',
+    backgroundColor: colors.cardHighlight,
+  },
+  spotifyChip: {
+    paddingVertical: 7,
+    paddingHorizontal: 14,
+    borderRadius: radius.pill,
+    backgroundColor: colors.cardHighlight,
+  },
+  spotifyChipActive: {
+    backgroundColor: colors.accent,
+  },
+  spotifyChipText: {
+    color: colors.text,
+    fontSize: fontSize.sm,
+    fontWeight: '600',
+  },
+  spotifyChipTextActive: {
+    color: colors.onAccent,
   },
   chipsRow: { flexGrow: 0, marginBottom: spacing.lg },
   chips: { gap: spacing.sm, paddingHorizontal: spacing.lg },

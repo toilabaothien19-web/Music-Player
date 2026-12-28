@@ -233,6 +233,10 @@ impl UsbAudioDescriptor {
             .or_else(|| self.feature_units.first())
     }
 
+    pub fn has_volume_control(&self) -> bool {
+        self.feature_units.iter().any(|fu| fu.has_volume)
+    }
+
     /// Formats a human-readable UAC descriptor tree for the Diagnostics screen.
     pub fn format_descriptor_tree(&self) -> String {
         let mut out = String::new();
@@ -325,6 +329,7 @@ pub fn parse_usb_descriptors(raw: &[u8]) -> Result<UsbAudioDescriptor, String> {
     let mut cur_class: u8 = 0;
     let mut cur_subclass: u8 = 0;
     let mut cur_as_idx: Option<usize> = None;
+    let mut config_seen: u32 = 0;
 
     let mut pos = 0usize;
     while pos + 2 <= raw.len() {
@@ -334,6 +339,19 @@ pub fn parse_usb_descriptors(raw: &[u8]) -> Result<UsbAudioDescriptor, String> {
         }
         let desc_type = raw[pos + 1];
         let d = &raw[pos..pos + len];
+
+        if desc_type == USB_DESC_CONFIG {
+            config_seen += 1;
+            if config_seen > 1
+                && (!alt_settings.is_empty()
+                    || !clock_sources.is_empty()
+                    || !feature_units.is_empty())
+            {
+                break;
+            }
+            pos += len;
+            continue;
+        }
 
         match desc_type {
             USB_DESC_INTERFACE if d.len() >= 9 => {
@@ -571,12 +589,34 @@ pub fn parse_usb_descriptors(raw: &[u8]) -> Result<UsbAudioDescriptor, String> {
     let ac_if = ac_interface
         .ok_or_else(|| "No USB AudioControl interface found in descriptors".to_string())?;
 
+    let mut dedup_clocks: Vec<ClockSource> = Vec::with_capacity(clock_sources.len());
+    for cs in clock_sources {
+        if !dedup_clocks.iter().any(|existing| existing.id == cs.id) {
+            dedup_clocks.push(cs);
+        }
+    }
+    let mut dedup_fus: Vec<FeatureUnit> = Vec::with_capacity(feature_units.len());
+    for fu in feature_units {
+        if !dedup_fus.iter().any(|existing| existing.id == fu.id) {
+            dedup_fus.push(fu);
+        }
+    }
+    let mut dedup_alts: Vec<AudioStreamingAltSetting> = Vec::with_capacity(alt_settings.len());
+    for alt in alt_settings {
+        if !dedup_alts
+            .iter()
+            .any(|existing| existing.interface_num == alt.interface_num && existing.alt_setting == alt.alt_setting)
+        {
+            dedup_alts.push(alt);
+        }
+    }
+
     Ok(UsbAudioDescriptor {
         version,
         ac_interface: ac_if,
-        clock_sources,
-        feature_units,
-        alt_settings,
+        clock_sources: dedup_clocks,
+        feature_units: dedup_fus,
+        alt_settings: dedup_alts,
     })
 }
 
@@ -848,5 +888,26 @@ mod tests {
         // Sum 8000 packets should equal ~44101-44102 frames
         let total: usize = (0..8_000).map(|_| tracker.next_packet_frames()).sum();
         assert!((44_090..=44_120).contains(&total), "total frames = {total}");
+    }
+
+    #[test]
+    fn parses_multi_config_without_duplicating_entities() {
+        let single = sample_uac2_descriptors();
+        let mut doubled = single.clone();
+        doubled.extend_from_slice(&single);
+
+        let desc = parse_usb_descriptors(&doubled).expect("multi-config parse");
+        assert_eq!(desc.clock_sources.len(), 1);
+        assert_eq!(desc.clock_sources[0].id, 41);
+        assert_eq!(desc.feature_units.len(), 1);
+        assert_eq!(desc.feature_units[0].id, 10);
+        assert_eq!(desc.alt_settings.len(), 3);
+        let alt_keys: Vec<(u8, u8)> = desc
+            .alt_settings
+            .iter()
+            .map(|a| (a.interface_num, a.alt_setting))
+            .collect();
+        assert_eq!(alt_keys, vec![(1, 1), (1, 2), (1, 3)]);
+        assert!(desc.has_volume_control());
     }
 }

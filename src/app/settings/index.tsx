@@ -82,6 +82,13 @@ export default function SettingsScreen({ asTab = false }: { asTab?: boolean }) {
       icon: 'headset-outline' as const,
     },
     {
+      key: 'usb-exclusive',
+      group: 'listening' as const,
+      title: 'USB Exclusive Mode',
+      hint: t('UAC1/UAC2 status, buffers, dither, signal monitor'),
+      icon: 'hardware-chip-outline' as const,
+    },
+    {
       key: 'lan-sources',
       group: 'listening' as const,
       title: 'LAN & CUE / SACD',

@@ -962,6 +962,84 @@ impl PlaybackSpeedProcessor {
     }
 }
 
+/// Fast deterministic xorshift64 PRNG for triangular PDF (TPDF) 16-bit dithering.
+#[derive(Debug, Clone)]
+pub struct TpdfDither {
+    state: u64,
+}
+
+impl Default for TpdfDither {
+    fn default() -> Self {
+        Self::new(0x9E37_79B9_7F4A_7C15)
+    }
+}
+
+impl TpdfDither {
+    pub fn new(seed: u64) -> Self {
+        Self {
+            state: if seed == 0 { 0xA5A5_5A5A_1234_5678 } else { seed },
+        }
+    }
+
+    #[inline]
+    fn next_uniform(&mut self) -> f64 {
+        let mut x = self.state;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        self.state = x;
+        // Convert top 53 bits to [-0.5, +0.5]
+        let u = ((x >> 11) as f64) * (1.0 / ((1u64 << 53) as f64));
+        u - 0.5
+    }
+
+    #[inline]
+    pub fn next_tpdf_lsb(&mut self) -> f64 {
+        // Sum of two uniform [-0.5, 0.5] yields triangular PDF in [-1.0, 1.0]
+        self.next_uniform() + self.next_uniform()
+    }
+}
+
+/// Real-time read-only signal monitor tracking Sample Peak Hold, clipping, and NaN/Inf samples.
+#[derive(Debug, Clone, Default)]
+pub struct SignalStats {
+    pub sample_peak_linear: f64,
+    pub clipped_samples: u64,
+    pub invalid_samples: u64,
+}
+
+impl SignalStats {
+    pub fn observe(&mut self, samples: &[f64]) {
+        for &s in samples {
+            if !s.is_finite() {
+                self.invalid_samples = self.invalid_samples.saturating_add(1);
+                continue;
+            }
+            let a = s.abs();
+            if a > self.sample_peak_linear {
+                self.sample_peak_linear = a;
+            }
+            if a > 1.0 {
+                self.clipped_samples = self.clipped_samples.saturating_add(1);
+            }
+        }
+    }
+
+    pub fn peak_dbfs(&self) -> f64 {
+        if self.sample_peak_linear <= 1e-6 {
+            -120.0
+        } else {
+            20.0 * self.sample_peak_linear.log10()
+        }
+    }
+
+    pub fn reset(&mut self) {
+        self.sample_peak_linear = 0.0;
+        self.clipped_samples = 0;
+        self.invalid_samples = 0;
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct DspConfig {
     pub bit_perfect: bool,
@@ -971,6 +1049,9 @@ pub struct DspConfig {
     pub replay_gain_db: f64,
     pub replay_gain_preamp_db: f64,
     pub digital_volume_db: f64,
+    pub digital_headroom_db: f64,
+    pub tpdf_dither_enabled: bool,
+    pub output_bit_depth: u8,
     /// -1.0 = full left, 0.0 = center, +1.0 = full right
     pub channel_balance: f64,
     pub crossfeed_enabled: bool,
@@ -997,6 +1078,9 @@ impl Default for DspConfig {
             replay_gain_db: 0.0,
             replay_gain_preamp_db: 0.0,
             digital_volume_db: 0.0,
+            digital_headroom_db: 0.0,
+            tpdf_dither_enabled: false,
+            output_bit_depth: 24,
             channel_balance: 0.0,
             crossfeed_enabled: false,
             crossfeed_preset: Bs2bPreset::Off,
@@ -1022,6 +1106,8 @@ pub struct DspPipeline {
     preamp_linear: f64,
     rg_linear: f64,
     digital_vol_linear: f64,
+    headroom_linear: f64,
+    dither: TpdfDither,
     gain_left: f64,
     gain_right: f64,
     crossfeed: Bs2bCrossfeed,
@@ -1059,6 +1145,8 @@ impl DspPipeline {
             preamp_linear: 1.0,
             rg_linear: 1.0,
             digital_vol_linear: 1.0,
+            headroom_linear: 1.0,
+            dither: TpdfDither::default(),
             gain_left: 1.0,
             gain_right: 1.0,
         };
@@ -1111,6 +1199,12 @@ impl DspPipeline {
             0.0
         } else if self.config.digital_volume_db < -0.01 {
             db_to_linear(self.config.digital_volume_db)
+        } else {
+            1.0
+        };
+        let headroom_db = self.config.digital_headroom_db.clamp(-12.0, 0.0);
+        self.headroom_linear = if headroom_db < -0.01 {
+            db_to_linear(headroom_db)
         } else {
             1.0
         };
@@ -1174,7 +1268,11 @@ impl DspPipeline {
             return;
         }
         let ch_count = self.channels;
-        let combined_gain = self.preamp_linear * self.rg_linear * self.digital_vol_linear;
+        let combined_gain =
+            self.preamp_linear * self.rg_linear * self.digital_vol_linear * self.headroom_linear;
+        let apply_tpdf_16 =
+            self.config.tpdf_dither_enabled && self.config.output_bit_depth == 16;
+        const LSB_16: f64 = 1.0 / 32_768.0;
 
         for frame in samples.chunks_exact_mut(ch_count) {
             for (ch, s) in frame.iter_mut().enumerate() {
@@ -1193,13 +1291,27 @@ impl DspPipeline {
                     l = cl;
                     r = cr;
                 }
-                frame[0] = (l * self.gain_left).clamp(-1.0, 1.0);
-                frame[1] = (r * self.gain_right).clamp(-1.0, 1.0);
+                let mut out_l = l * self.gain_left;
+                let mut out_r = r * self.gain_right;
+                if apply_tpdf_16 {
+                    out_l += self.dither.next_tpdf_lsb() * LSB_16;
+                    out_r += self.dither.next_tpdf_lsb() * LSB_16;
+                }
+                frame[0] = out_l.clamp(-1.0, 1.0);
+                frame[1] = out_r.clamp(-1.0, 1.0);
                 for s in frame.iter_mut().skip(2) {
-                    *s = s.clamp(-1.0, 1.0);
+                    let mut v = *s;
+                    if apply_tpdf_16 {
+                        v += self.dither.next_tpdf_lsb() * LSB_16;
+                    }
+                    *s = v.clamp(-1.0, 1.0);
                 }
             } else {
-                frame[0] = frame[0].clamp(-1.0, 1.0);
+                let mut v = frame[0];
+                if apply_tpdf_16 {
+                    v += self.dither.next_tpdf_lsb() * LSB_16;
+                }
+                frame[0] = v.clamp(-1.0, 1.0);
             }
         }
     }
@@ -1544,5 +1656,84 @@ mod tests {
             .filter(|&i| buf[(i - 1) * 2] <= 0.0 && buf[i * 2] > 0.0)
             .count();
         assert!((439..=441).contains(&crossings), "crossings={crossings}");
+    }
+
+    #[test]
+    fn digital_headroom_attenuates_and_bypasses_in_bit_perfect() {
+        let mut dsp_on = DspPipeline::new(
+            DspConfig {
+                bit_perfect: false,
+                digital_headroom_db: -6.0,
+                ..DspConfig::default()
+            },
+            48_000,
+            2,
+        );
+        let mut samples = vec![0.8f64, -0.8f64, 0.5f64, -0.5f64];
+        dsp_on.process_interleaved_f64(&mut samples);
+        let expected = 0.8 * db_to_linear(-6.0);
+        assert!((samples[0] - expected).abs() < 1e-6);
+        assert!((samples[1] + expected).abs() < 1e-6);
+
+        let mut dsp_bp = DspPipeline::new(
+            DspConfig {
+                bit_perfect: true,
+                digital_headroom_db: -6.0,
+                ..DspConfig::default()
+            },
+            48_000,
+            2,
+        );
+        let orig = vec![0.8f64, -0.8f64, 0.5f64, -0.5f64];
+        let mut bp_samples = orig.clone();
+        dsp_bp.process_interleaved_f64(&mut bp_samples);
+        assert_eq!(bp_samples, orig);
+    }
+
+    #[test]
+    fn tpdf_dither_adds_sub_lsb_noise_on_16bit_and_bypasses_in_bit_perfect() {
+        let mut dsp = DspPipeline::new(
+            DspConfig {
+                bit_perfect: false,
+                tpdf_dither_enabled: true,
+                output_bit_depth: 16,
+                ..DspConfig::default()
+            },
+            48_000,
+            2,
+        );
+        let mut buf = vec![0.0f64; 256];
+        dsp.process_interleaved_f64(&mut buf);
+        let max_abs = buf.iter().fold(0.0f64, |m, v| m.max(v.abs()));
+        assert!(max_abs > 0.0, "expected non-zero TPDF dither");
+        assert!(max_abs <= (1.0 / 32_768.0) + 1e-12, "dither exceeded 1 LSB: {max_abs}");
+
+        let mut dsp_bp = DspPipeline::new(
+            DspConfig {
+                bit_perfect: true,
+                tpdf_dither_enabled: true,
+                output_bit_depth: 16,
+                ..DspConfig::default()
+            },
+            48_000,
+            2,
+        );
+        let mut bp_buf = vec![0.0f64; 256];
+        dsp_bp.process_interleaved_f64(&mut bp_buf);
+        assert!(bp_buf.iter().all(|&v| v == 0.0));
+    }
+
+    #[test]
+    fn signal_stats_tracks_peak_clipping_and_invalid_samples_and_resets() {
+        let mut stats = SignalStats::default();
+        stats.observe(&[0.5, -0.75, 1.25, f64::NAN, f64::INFINITY, -1.1]);
+        assert!((stats.sample_peak_linear - 1.25).abs() < 1e-9);
+        assert!(stats.peak_dbfs() > 1.8 && stats.peak_dbfs() < 2.1);
+        assert_eq!(stats.clipped_samples, 2);
+        assert_eq!(stats.invalid_samples, 2);
+        stats.reset();
+        assert_eq!(stats.clipped_samples, 0);
+        assert_eq!(stats.invalid_samples, 0);
+        assert_eq!(stats.peak_dbfs(), -120.0);
     }
 }

@@ -267,7 +267,7 @@ export function useChangedRegion<K extends string = Region>(
     const changed = (Object.keys(values) as K[]).find((k) => !Object.is(values[k], prev.current[k]));
     prev.current = values;
     if (changed) setState((st) => ({ region: changed, nonce: st.nonce + 1 }));
-  });
+  }, [values]);
   return state;
 }
 

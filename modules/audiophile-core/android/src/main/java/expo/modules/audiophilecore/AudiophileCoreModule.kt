@@ -3,6 +3,11 @@ package expo.modules.audiophilecore
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import android.content.Intent
+import android.net.Uri
+import android.os.Build
+import android.os.PowerManager
+import android.provider.Settings
 import expo.modules.kotlin.Promise
 import expo.modules.kotlin.modules.Module
 import expo.modules.kotlin.modules.ModuleDefinition
@@ -417,11 +422,109 @@ class AudiophileCoreModule : Module() {
       }
     }
 
-    Function("getSignalPath") {
-      if (!NativeAudioCore.isLoaded) {
-        return@Function defaultSignalPath()
+    Function("setDigitalHeadroomDb") { db: Double ->
+      if (NativeAudioCore.isLoaded) {
+        NativeAudioCore.nativeSetDigitalHeadroomDb(db)
       }
-      parseJsonToMap(NativeAudioCore.nativeGetSignalPath(), defaultSignalPath())
+    }
+
+    Function("setTpdfDither") { enabled: Boolean ->
+      if (NativeAudioCore.isLoaded) {
+        NativeAudioCore.nativeSetTpdfDither(enabled)
+      }
+    }
+
+    Function("setUsbExclusiveOptions") {
+      outputBitDepth: Int,
+      fgBufferMs: Int,
+      bgBufferMs: Int,
+      bitDepthCompat: Boolean,
+      channelCompat: Boolean,
+      delayedUsbLink: Boolean,
+      smoothVolumeHandoff: Boolean,
+      volumeControlMode: String ->
+      if (NativeAudioCore.isLoaded) {
+        NativeAudioCore.nativeSetUsbExclusiveOptions(
+          outputBitDepth,
+          fgBufferMs,
+          bgBufferMs,
+          bitDepthCompat,
+          channelCompat,
+          delayedUsbLink,
+          smoothVolumeHandoff,
+          volumeControlMode,
+        )
+      }
+    }
+
+    Function("resetSignalStats") {
+      if (NativeAudioCore.isLoaded) {
+        NativeAudioCore.nativeResetSignalStats()
+      }
+    }
+
+    Function("getBatteryDiagnostics") {
+      val ctx = appContext.reactContext
+      val unrestricted = try {
+        if (ctx != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+          val pm = ctx.getSystemService(Context.POWER_SERVICE) as? PowerManager
+          pm?.isIgnoringBatteryOptimizations(ctx.packageName) == true
+        } else {
+          true
+        }
+      } catch (_: Throwable) {
+        false
+      }
+      mapOf(
+        "batteryUnrestricted" to unrestricted,
+        "foregroundServiceActive" to AudiophilePlaybackService.isServiceRunning,
+        "wakeLockActive" to AudiophilePlaybackService.isWakeLockHeld,
+        "androidSdkInt" to Build.VERSION.SDK_INT,
+      )
+    }
+
+    Function("openBatteryOptimizationSettings") {
+      val ctx = appContext.reactContext ?: return@Function false
+      try {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+          val intent = Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS).apply {
+            data = Uri.parse("package:${ctx.packageName}")
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+          }
+          ctx.startActivity(intent)
+          return@Function true
+        }
+      } catch (_: Throwable) {
+        // fall through to general list
+      }
+      try {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+          val fallback = Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS).apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+          }
+          ctx.startActivity(fallback)
+          return@Function true
+        }
+      } catch (_: Throwable) {
+        // ignore
+      }
+      false
+    }
+
+    Function("getSignalPath") {
+      val base = if (!NativeAudioCore.isLoaded) {
+        defaultSignalPath().toMutableMap()
+      } else {
+        parseJsonToMap(NativeAudioCore.nativeGetSignalPath(), defaultSignalPath()).toMutableMap()
+      }
+      val vidPid = usbManager?.activeVidPid().orEmpty()
+      if (vidPid.isNotEmpty()) {
+        base["usbVidPid"] = vidPid
+      }
+      if (usbManager?.activeHasVolumeControl() == true) {
+        base["hasHardwareVolume"] = true
+      }
+      base
     }
 
     Function("getDiagnostics") {
@@ -640,6 +743,15 @@ class AudiophileCoreModule : Module() {
     "audioSessionId" to -1,
     "isPlaying" to false,
     "testTone" to false,
+    "bufferWaterlineMs" to 0,
+    "isoInFlight" to 0,
+    "isoTotalUrbs" to 0,
+    "samplePeakDb" to -120.0,
+    "clippedSamples" to 0,
+    "invalidSamples" to 0,
+    "hasHardwareVolume" to false,
+    "usbVidPid" to "",
+    "uacVersion" to "",
   )
 
   private fun defaultDiagnostics(): Map<String, Any?> = mapOf(

@@ -17,7 +17,7 @@ import {
 import { ScrollView } from 'react-native-gesture-handler';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
-import { COVER, coverArtUrl, getPlaylists, search } from '@/api/data';
+import { COVER, coverArtUrl, getGenres, getPlaylists, search } from '@/api/data';
 import { type Album, type Artist } from '@/api/backend';
 import { AlbumCard } from '@/components/AlbumCard';
 import { Cover } from '@/components/Cover';
@@ -75,6 +75,20 @@ const ARTIST_SIZE = 110;
 const ARTIST_IDEAL = 120;
 const ALBUM_IDEAL = 180;
 const GRID_GAP = spacing.md;
+const GENRE_PALETTE = [
+  '#E13300',
+  '#1E3264',
+  '#8D67AB',
+  '#148A08',
+  '#BC5900',
+  '#0D73EC',
+  '#E8115B',
+  '#503750',
+  '#006450',
+  '#AF2896',
+  '#477D95',
+  '#7D4B32',
+];
 
 export default function SearchScreen() {
   // Counted, to answer whether a tab you have visited keeps working
@@ -90,6 +104,8 @@ export default function SearchScreen() {
   // the settings (#131).
   const { width } = useScreenSize();
   const pagePad = centredPadding(width, spacing.lg);
+  const genreCols = columnsFor(width - pagePad * 2, 165, 2, 4);
+  const genreCardW = (width - pagePad * 2 - spacing.sm * (genreCols - 1)) / genreCols;
   const offline = useAuthStore((s) => s.offline);
   const canSearch = useAuthStore((s) => !!s.auth || s.offline);
   const auth = useAuthStore((s) => s.auth);
@@ -97,6 +113,11 @@ export default function SearchScreen() {
   const albumTitle = useAlbumTitle();
   const lang = useSettings((s) => s.language);
   const bottomPad = useScreenBottomPadding();
+  const { data: genres = [] } = useQuery({
+    queryKey: ['genres'],
+    queryFn: () => getGenres(),
+    enabled: canSearch,
+  });
   const [query, setQuery] = useState('');
   const debouncedQuery = useDebounce(query.trim(), 350);
   // One letter would match nearly everything, but in Chinese, Japanese or
@@ -420,7 +441,37 @@ export default function SearchScreen() {
           </View>
         ) : null}
 
-        {isEmpty && recent.length === 0 ? (
+        {isEmpty && genres.length > 0 ? (
+          <View style={styles.section}>
+            <Text style={styles.sectionTitle}>{t('Browse all')}</Text>
+            <View style={styles.genreGrid}>
+              {genres.slice(0, 24).map((g, idx) => {
+                const bg = GENRE_PALETTE[idx % GENRE_PALETTE.length];
+                return (
+                  <Link
+                    key={g.value}
+                    href={`/genre/${encodeURIComponent(g.value)}`}
+                    asChild
+                  >
+                    <Pressable
+                      style={[
+                        styles.genreCard,
+                        { backgroundColor: bg, width: genreCardW },
+                      ]}
+                    >
+                      <Text style={styles.genreCardTitle} numberOfLines={2}>
+                        {g.value}
+                      </Text>
+                      <View style={styles.genreCardDecor}>
+                        <Icon name="musical-notes" size={34} color="rgba(255,255,255,0.28)" />
+                      </View>
+                    </Pressable>
+                  </Link>
+                );
+              })}
+            </View>
+          </View>
+        ) : isEmpty && recent.length === 0 ? (
           <EmptyState
             icon="search-outline"
             title={t('Search your music')}
@@ -687,6 +738,30 @@ const styles = themed((colors) => ({
     flexWrap: 'wrap',
     columnGap: GRID_GAP,
     rowGap: spacing.lg,
+  },
+  genreGrid: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    gap: spacing.sm,
+  },
+  genreCard: {
+    height: 94,
+    borderRadius: 14,
+    padding: spacing.md,
+    overflow: 'hidden',
+    justifyContent: 'flex-start',
+  },
+  genreCardTitle: {
+    color: '#FFFFFF',
+    fontSize: fontSize.md,
+    fontWeight: '700',
+    paddingRight: 28,
+  },
+  genreCardDecor: {
+    position: 'absolute',
+    right: -4,
+    bottom: -4,
+    transform: [{ rotate: '18deg' }],
   },
   artist: {
     alignItems: 'center',

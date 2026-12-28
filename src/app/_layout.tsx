@@ -32,6 +32,7 @@ import { PlaylistFolderSheets } from '@/components/PlaylistFolderSheets';
 import { PodcastMenuSheet } from '@/components/PodcastMenuSheet';
 import { GlobalPlaylistPicker } from '@/components/PlaylistPickerSheet';
 import { GlobalShareSheet } from '@/components/ShareSheet';
+import { GlobalSignalPathSheet } from '@/components/SignalPathSheet';
 import { SongInfoSheet } from '@/components/SongInfoSheet';
 import { SongMenuSheet } from '@/components/SongMenuSheet';
 import { Toast } from '@/components/Toast';
@@ -490,6 +491,7 @@ export default function RootLayout() {
                 <Stack.Screen name="settings/network" />
                 <Stack.Screen name="settings/password" />
                 <Stack.Screen name="settings/audio-engine" />
+                <Stack.Screen name="settings/usb-exclusive" />
                 <Stack.Screen name="settings/lan-sources" />
                 <Stack.Screen name="settings/diagnostics" />
                 <Stack.Screen name="tag-editor" />
@@ -577,6 +579,7 @@ export default function RootLayout() {
             <PodcastMenuSheet />
             {auth || offline ? <GlobalPlaylistPicker /> : null}
             {auth || offline ? <GlobalShareSheet /> : null}
+            {auth || offline ? <GlobalSignalPathSheet /> : null}
             {auth ? <JamSheet /> : null}
             </Freeze>
             {/* Outside the freeze: it is what keeps the car up to date, and

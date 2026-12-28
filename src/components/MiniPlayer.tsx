@@ -29,6 +29,7 @@ import { router } from 'expo-router';
 import { playerOnTop, revealOffset } from '@/lib/playerReveal';
 import { pushOnce } from '@/lib/pushOnce';
 import { usePlaying } from '@/store/jam';
+import { useAudiophile } from '@/store/audiophile';
 import { currentSong, useLiveInfo, usePlayerStore } from '@/store/player';
 import { usePlaylistPicker } from '@/store/playlistPicker';
 import { CONTENT_MAX_WIDTH, useScreenSize } from '@/hooks/useScreenSize';
@@ -202,6 +203,9 @@ export function MiniPlayer({ active = true }: { active?: boolean }) {
   const pills = useSettings((s) => s.miniPlayerPills);
   const buttons = useSettings((s) => s.miniPlayerButtons);
   const showProgress = useSettings((s) => s.miniPlayerProgress);
+  const connectedDac = useAudiophile((s) => s.connectedDac);
+  const bitPerfectActive = useAudiophile((s) => s.signalPath.bitPerfectActive);
+  const setSignalSheetOpen = useAudiophile((s) => s.setSignalSheetOpen);
   // Not "unless the file is on the phone": see the player screen, which had the
   // same test in the same two places and the same hole under it.
   const favIds = useFavoriteIds(!!song && buttons === 'favorite');
@@ -256,6 +260,25 @@ export function MiniPlayer({ active = true }: { active?: boolean }) {
           ) : null}
         </View>
       </Animated.View>
+      <Pressable
+        hitSlop={10}
+        accessibilityRole="button"
+        accessibilityLabel={t('Audio signal path')}
+        onPress={(e) => {
+          e.stopPropagation();
+          setSignalSheetOpen(true);
+        }}
+        onLongPress={() => {
+          haptic('light');
+          pushOnce('/settings/usb-exclusive');
+        }}
+      >
+        <Icon
+          name={connectedDac ? 'hardware-chip-outline' : 'headset-outline'}
+          size={20}
+          color={connectedDac || bitPerfectActive ? colors.accent : colors.textSecondary}
+        />
+      </Pressable>
       {buttons === 'favorite' ? (
         <FavoriteButton
           id={song.id}

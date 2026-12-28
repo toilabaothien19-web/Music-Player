@@ -223,6 +223,8 @@ const DARK: BasePalette = {
 export type BackgroundTint =
   | 'blue'
   | 'neutral'
+  | 'spotify'
+  | 'dynamic'
   | 'purple'
   | 'green'
   | 'warm'
@@ -243,6 +245,54 @@ type TintGreys = Pick<
   Partial<Pick<BasePalette, 'background' | 'veil'>>;
 
 export const BACKGROUND_TINTS: Record<BackgroundTint, { dark: TintGreys; light: TintGreys }> = {
+  spotify: {
+    dark: {
+      background: '#121212',
+      surface: '#181818',
+      surfaceHighlight: '#282828',
+      border: '#2E2E2E',
+      control: '#4A4A4A',
+      snackbar: '#2A2A2A',
+      veil: 'rgba(18,18,18,0.62)',
+      textSecondary: '#B3B3B3',
+      textMuted: '#7A7A7A',
+    },
+    light: {
+      background: '#F7F7F7',
+      surface: '#ECECEC',
+      surfaceHighlight: '#DFDFDF',
+      border: '#D6D6D6',
+      control: '#B0B0B0',
+      snackbar: '#282828',
+      veil: 'rgba(247,247,247,0.65)',
+      textSecondary: '#545454',
+      textMuted: '#757575',
+    },
+  },
+  dynamic: {
+    dark: {
+      background: '#121212',
+      surface: '#1A1A1A',
+      surfaceHighlight: '#272727',
+      border: '#303030',
+      control: '#4E4E4E',
+      snackbar: '#2D2D2D',
+      veil: 'rgba(18,18,18,0.6)',
+      textSecondary: '#AEB0B6',
+      textMuted: '#7A7D84',
+    },
+    light: {
+      background: '#FAFAFA',
+      surface: '#EFEFEF',
+      surfaceHighlight: '#E2E2E2',
+      border: '#D8D8D8',
+      control: '#B4B4B4',
+      snackbar: '#303030',
+      veil: 'rgba(250,250,250,0.65)',
+      textSecondary: '#555555',
+      textMuted: '#767676',
+    },
+  },
   blue: {
     dark: {
       background: '#141619',
@@ -633,15 +683,37 @@ function subscribe(listener: () => void): () => void {
   };
 }
 
+/** Blends `base` toward `tintHex` by `weight` (0..1) for Material You dynamic surfaces. */
+function blendHex(base: string, tintHex: string, weight: number): string {
+  const b = channels(base);
+  const t = channels(tintHex);
+  if (!b || !t) return base;
+  return toHex(
+    b[0] * (1 - weight) + t[0] * weight,
+    b[1] * (1 - weight) + t[1] * weight,
+    b[2] * (1 - weight) + t[2] * weight,
+  );
+}
+
 /** Rebuilds `colors` from the current mode + accent and wakes everyone up. */
 function rebuild(): void {
   const light = currentMode === 'light';
-  const base = light
+  const picked = light ? lightAccent : darkAccent;
+  const rawBase = light
     ? { ...LIGHT, ...BACKGROUND_TINTS[tint].light }
     : pureBlack
       ? BLACK
       : { ...DARK, ...BACKGROUND_TINTS[tint].dark };
-  const picked = light ? lightAccent : darkAccent;
+  const base =
+    tint === 'dynamic' && !pureBlack && picked.toUpperCase() !== PLAIN_ACCENT
+      ? {
+          ...rawBase,
+          background: blendHex(rawBase.background, picked, light ? 0.04 : 0.05),
+          surface: blendHex(rawBase.surface, picked, light ? 0.07 : 0.08),
+          surfaceHighlight: blendHex(rawBase.surfaceHighlight, picked, light ? 0.1 : 0.12),
+          border: blendHex(rawBase.border, picked, light ? 0.12 : 0.14),
+        }
+      : rawBase;
   // On white the accent has to be dark enough to read as text; on near-black
   // a palette colour is already fine as picked, and a dark custom one is
   // lifted. `onAccent` follows from that: black on the vivid accent, white on

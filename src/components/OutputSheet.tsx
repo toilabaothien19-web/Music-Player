@@ -12,6 +12,7 @@
  * playing, the same as in every other sheet in the app.
  */
 import Icon from '@/components/Icon';
+import { router } from 'expo-router';
 import { useEffect, useMemo, useState } from 'react';
 import { ActivityIndicator, AppState, Pressable, ScrollView, Text, View } from 'react-native';
 
@@ -128,13 +129,13 @@ export function OutputSheet({
   const activeSonosGroupMode = activeGroupMembers.length > 1;
 
   const groupedUpnpRows = useMemo(() => {
-    const rows: Array<{
+    const rows: {
       key: string;
       label: string;
       device: UpnpDevice;
       active: boolean;
       groupSize: number;
-    }> = [];
+    }[] = [];
     const coveredIds = new Set<string>();
     const groups = new Map<string, UpnpDevice[]>();
 
@@ -334,6 +335,16 @@ export function OutputSheet({
                 action={<Icon name="chevron-forward" size={18} color={colors.textSecondary} />}
               />
             ) : null}
+
+            <Row
+              icon={<Icon name="hardware-chip-outline" size={22} color={colors.accent} />}
+              label={t('USB Exclusive Mode')}
+              onPress={() => {
+                onClose();
+                router.push('/settings/usb-exclusive');
+              }}
+              action={<Icon name="chevron-forward" size={18} color={colors.textSecondary} />}
+            />
 
             {jukeboxAvailable ? (
               <Row

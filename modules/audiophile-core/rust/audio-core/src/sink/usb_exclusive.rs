@@ -66,9 +66,37 @@ impl IsoUrbSlot {
     }
 }
 
+#[derive(Debug, Clone)]
+pub struct UsbExclusiveConfig {
+    pub target_bit_depth: u8,
+    pub fg_buffer_ms: u32,
+    pub bg_buffer_ms: u32,
+    pub bit_depth_compat: bool,
+    pub channel_compat: bool,
+    pub delayed_usb_link: bool,
+    pub smooth_volume_handoff: bool,
+    pub volume_control_mode: String,
+}
+
+impl Default for UsbExclusiveConfig {
+    fn default() -> Self {
+        Self {
+            target_bit_depth: 0,
+            fg_buffer_ms: 200,
+            bg_buffer_ms: 1500,
+            bit_depth_compat: true,
+            channel_compat: true,
+            delayed_usb_link: false,
+            smooth_volume_handoff: true,
+            volume_control_mode: "auto".to_string(),
+        }
+    }
+}
+
 pub struct UsbExclusiveSink {
     fd: i32,
     descriptor: UsbAudioDescriptor,
+    config: UsbExclusiveConfig,
     active_alt: Option<AudioStreamingAltSetting>,
     active_rate: u32,
     feedback_tracker: Option<FeedbackTracker>,
@@ -86,6 +114,15 @@ unsafe impl Send for UsbExclusiveSink {}
 
 impl UsbExclusiveSink {
     pub fn new(fd: i32, raw_descriptors: &[u8], device_name: String) -> Result<Self, String> {
+        Self::with_config(fd, raw_descriptors, device_name, UsbExclusiveConfig::default())
+    }
+
+    pub fn with_config(
+        fd: i32,
+        raw_descriptors: &[u8],
+        device_name: String,
+        config: UsbExclusiveConfig,
+    ) -> Result<Self, String> {
         if fd < 0 {
             return Err("Invalid USB file descriptor".to_string());
         }
@@ -93,6 +130,11 @@ impl UsbExclusiveSink {
         Ok(Self {
             fd,
             descriptor,
+            config: UsbExclusiveConfig {
+                fg_buffer_ms: config.fg_buffer_ms.clamp(50, 500),
+                bg_buffer_ms: config.bg_buffer_ms.clamp(500, 3000),
+                ..config
+            },
             active_alt: None,
             active_rate: 0,
             feedback_tracker: None,
@@ -120,7 +162,7 @@ impl UsbExclusiveSink {
         self.discard_all_urbs();
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     fn ioctl_raw(&self, req: u64, arg: *mut c_void) -> Result<i32, String> {
         if self.detached || self.fd < 0 {
             return Err("USB device detached".to_string());
@@ -134,7 +176,7 @@ impl UsbExclusiveSink {
         }
     }
 
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
     fn ioctl_raw(&self, _req: u64, _arg: *mut c_void) -> Result<i32, String> {
         Err("usbdevfs is only available on Linux/Android".to_string())
     }
@@ -334,7 +376,7 @@ impl UsbExclusiveSink {
         }
         for slot in self.out_urbs.iter_mut().chain(self.fb_urbs.iter_mut()) {
             if slot.in_flight {
-                #[cfg(target_os = "linux")]
+                #[cfg(any(target_os = "linux", target_os = "android"))]
                 unsafe {
                     libc::ioctl(
                         self.fd,
@@ -398,14 +440,36 @@ impl AudioSink for UsbExclusiveSink {
         if self.detached {
             return Err("USB DAC is detached".to_string());
         }
+        let wanted_bits = if !cfg.is_dsd && self.config.target_bit_depth > 0 {
+            self.config.target_bit_depth
+        } else {
+            cfg.bit_depth
+        };
         let alt = self
             .descriptor
-            .select_alt_setting(cfg.sample_rate, cfg.bit_depth, cfg.is_dsd)
+            .select_alt_setting(cfg.sample_rate, wanted_bits, cfg.is_dsd)
+            .or_else(|| {
+                if self.config.bit_depth_compat && !cfg.is_dsd {
+                    self.descriptor.select_alt_setting(cfg.sample_rate, 16, false)
+                } else {
+                    None
+                }
+            })
+            .or_else(|| {
+                if (self.config.bit_depth_compat || self.config.channel_compat) && !cfg.is_dsd {
+                    self.descriptor
+                        .alt_settings
+                        .iter()
+                        .find(|a| a.out_endpoint.is_some() && !a.is_raw_dsd)
+                } else {
+                    None
+                }
+            })
             .cloned()
             .ok_or_else(|| {
                 format!(
                     "USB DAC does not expose an AltSetting for {} Hz / {}-bit",
-                    cfg.sample_rate, cfg.bit_depth
+                    cfg.sample_rate, wanted_bits
                 )
             })?;
 
@@ -416,10 +480,15 @@ impl AudioSink for UsbExclusiveSink {
 
         // Tear down active URBs before switching AltSetting to prevent clicks/pops
         self.discard_all_urbs();
-        let _ = self.set_mute(true);
+        if self.config.smooth_volume_handoff {
+            let _ = self.set_mute(true);
+        }
 
         self.set_interface(alt.interface_num, alt.alt_setting)?;
         self.set_sample_rate(&alt, cfg.sample_rate)?;
+        if self.config.delayed_usb_link {
+            std::thread::sleep(std::time::Duration::from_millis(120));
+        }
 
         let packets_per_sec = match self.descriptor.version {
             UacVersion::Uac2 => {
@@ -447,7 +516,9 @@ impl AudioSink for UsbExclusiveSink {
         self.next_urb_idx = 0;
 
         let _ = self.set_hardware_volume_db(self.volume_db);
-        let _ = self.set_mute(false);
+        if self.config.smooth_volume_handoff {
+            let _ = self.set_mute(false);
+        }
         self.submit_feedback_urbs(&alt);
 
         Ok(NegotiatedFormat {
@@ -610,7 +681,14 @@ impl AudioSink for UsbExclusiveSink {
     }
 
     fn set_hardware_volume_db(&mut self, db: f32) -> Result<(), String> {
-        self.volume_db = db.clamp(-127.0, 0.0);
+        if self.config.volume_control_mode == "digital" {
+            return Ok(());
+        }
+        self.volume_db = if self.config.volume_control_mode == "fixed_100" {
+            0.0
+        } else {
+            db.clamp(-127.0, 0.0)
+        };
         if self.detached {
             return Ok(());
         }
@@ -663,6 +741,14 @@ impl AudioSink for UsbExclusiveSink {
     }
 
     fn telemetry(&self) -> SinkTelemetry {
+        let iso_in_flight = self.out_urbs.iter().filter(|u| u.in_flight).count() as u32;
+        let iso_total_urbs = self.out_urbs.len() as u32;
+        let buffer_waterline_ms = if iso_total_urbs > 0 {
+            ((iso_in_flight as f64 / iso_total_urbs as f64) * self.config.fg_buffer_ms as f64)
+                .round() as u32
+        } else {
+            0
+        };
         SinkTelemetry {
             feedback_hz: self
                 .feedback_tracker
@@ -677,6 +763,10 @@ impl AudioSink for UsbExclusiveSink {
                 .as_ref()
                 .and_then(|a| a.out_endpoint.as_ref().map(|e| e.address)),
             audio_session_id: -1,
+            iso_in_flight,
+            iso_total_urbs,
+            buffer_waterline_ms,
+            has_hardware_volume: self.descriptor.has_volume_control(),
         }
     }
 }

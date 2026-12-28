@@ -59,6 +59,8 @@ const HOURS = Array.from({ length: 24 }, (_, h) => ({
 /** In the order they are offered, the default first. */
 const TINTS: { key: BackgroundTint; name: string }[] = [
   { key: 'blue', name: 'Blue' },
+  { key: 'spotify', name: 'Spotify' },
+  { key: 'dynamic', name: 'Dynamic' },
   { key: 'neutral', name: 'Neutral' },
   { key: 'purple', name: 'Purple' },
   { key: 'green', name: 'Green' },

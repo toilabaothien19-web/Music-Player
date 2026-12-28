@@ -384,10 +384,17 @@ export function SignalPathSheet({
 
         <View style={styles.actionsRow}>
           <Pressable
-            onPress={() => close(() => router.push('/settings/audio-engine'))}
+            onPress={() => close(() => router.push('/settings/usb-exclusive'))}
             style={({ pressed }) => [styles.actionBtn, styles.actionPrimary, pressed && { opacity: 0.78 }]}
           >
-            <Icon name="settings-outline" size={16} color="#FFFFFF" />
+            <Icon name="hardware-chip-outline" size={16} color="#FFFFFF" />
+            <Text style={styles.actionText}>{t('USB Exclusive Mode')}</Text>
+          </Pressable>
+          <Pressable
+            onPress={() => close(() => router.push('/settings/audio-engine'))}
+            style={({ pressed }) => [styles.actionBtn, pressed && { opacity: 0.78 }]}
+          >
+            <Icon name="settings-outline" size={16} color="#E5E7EB" />
             <Text style={styles.actionText}>{t('Audio Engine & USB DAC')}</Text>
           </Pressable>
           <Pressable
@@ -406,6 +413,14 @@ export function SignalPathSheet({
       )}
     </SheetModal>
   );
+}
+
+export function GlobalSignalPathSheet() {
+  const open = useAudiophile((s) => s.signalSheetOpen);
+  const setOpen = useAudiophile((s) => s.setSignalSheetOpen);
+  const song = usePlayerStore((s) => s.queue[s.index] ?? null);
+  if (!song || !open) return null;
+  return <SignalPathSheet visible={open} song={song} onClose={() => setOpen(false)} />;
 }
 
 const styles = themed(() => ({

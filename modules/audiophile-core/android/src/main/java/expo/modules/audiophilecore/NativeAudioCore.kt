@@ -196,6 +196,19 @@ object NativeAudioCore {
   @JvmStatic external fun nativePlayTestTone(enabled: Boolean)
   @JvmStatic external fun nativeGetSignalPath(): String
   @JvmStatic external fun nativeGetDiagnostics(): String
+  @JvmStatic external fun nativeSetDigitalHeadroomDb(db: Double)
+  @JvmStatic external fun nativeSetTpdfDither(enabled: Boolean)
+  @JvmStatic external fun nativeSetUsbExclusiveOptions(
+    outputBitDepth: Int,
+    fgBufferMs: Int,
+    bgBufferMs: Int,
+    bitDepthCompat: Boolean,
+    channelCompat: Boolean,
+    delayedUsbLink: Boolean,
+    smoothVolumeHandoff: Boolean,
+    volumeControlMode: String,
+  )
+  @JvmStatic external fun nativeResetSignalStats()
   @JvmStatic external fun nativeParseCueFile(path: String): String
   @JvmStatic external fun nativeInspectSacdIso(path: String): String
   @JvmStatic external fun nativeLanList(

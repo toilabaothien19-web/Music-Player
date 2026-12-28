@@ -74,6 +74,10 @@ pub struct SinkTelemetry {
     pub active_alt_setting: Option<u8>,
     pub active_endpoint: Option<u8>,
     pub audio_session_id: i32,
+    pub iso_in_flight: u32,
+    pub iso_total_urbs: u32,
+    pub buffer_waterline_ms: u32,
+    pub has_hardware_volume: bool,
 }
 
 impl Default for SinkTelemetry {
@@ -85,6 +89,10 @@ impl Default for SinkTelemetry {
             active_alt_setting: None,
             active_endpoint: None,
             audio_session_id: -1,
+            iso_in_flight: 0,
+            iso_total_urbs: 0,
+            buffer_waterline_ms: 0,
+            has_hardware_volume: false,
         }
     }
 }
