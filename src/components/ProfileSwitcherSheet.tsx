@@ -12,9 +12,9 @@ import { ProfileAvatar } from '@/components/ProfileAvatar';
 import { SheetModal } from '@/components/SheetModal';
 import { useT } from '@/i18n';
 import { requestAddProfile } from '@/lib/loginIntent';
-import { isActiveProfile } from '@/lib/profileIdentity';
+import { isActiveProfile, serverProfileKey } from '@/lib/profileIdentity';
 import { accountLabel, serverName } from '@/lib/serverLogo';
-import { type Profile, useAuthStore } from '@/store/auth';
+import { type Profile, type ServerProfile, useAuthStore } from '@/store/auth';
 import { avatarKey } from '@/store/avatars';
 import { useToast } from '@/store/toast';
 import { colors, fontSize, radius, spacing, themed, useTheme } from '@/theme';
@@ -28,6 +28,8 @@ export function ProfileSwitcherSheet({ openRef }: { openRef: MutableRefObject<()
   const offline = useAuthStore((s) => s.offline);
   const offlineSource = useAuthStore((s) => s.offlineSource);
   const switchProfile = useAuthStore((s) => s.switchProfile);
+  const toggleActiveServer = useAuthStore((s) => s.toggleActiveServer);
+  const activeServerKeys = useAuthStore((s) => s.activeServerKeys);
   const logout = useAuthStore((s) => s.logout);
   const removeProfile = useAuthStore((s) => s.removeProfile);
   const toast = useToast((s) => s.show);
@@ -54,36 +56,67 @@ export function ProfileSwitcherSheet({ openRef }: { openRef: MutableRefObject<()
             {profiles.map((p) => {
               const current = isCurrent(p);
               const key = p._type === 'server' ? `${p.username}@${p.serverUrl}` : `local:${p.name}`;
+              const also =
+                p._type === 'server' &&
+                !current &&
+                activeServerKeys.includes(serverProfileKey(p));
               return (
-                <Pressable
-                  key={key}
-                  accessibilityRole="button"
-                  accessibilityState={{ selected: current }}
-                  style={({ pressed }) => [styles.row, current && styles.rowCurrent, pressed && { opacity: 0.6 }]}
-                  onPress={() => close(current ? undefined : () => void pick(p))}
-                  onLongPress={() => close(() => setRemoving(p))}
-                  delayLongPress={400}
-                >
-                  <ProfileAvatar
-                    photoKey={avatarKey(p._type === 'server' ? p : null)}
-                    name={p._type === 'server' ? p.username : undefined}
-                    serverType={p._type === 'server' ? p.serverType : undefined}
-                    size={44}
-                    ringColor={current ? colors.surfaceHighlight : colors.surface}
-                    auth={p._type === 'server' ? p : null}
-                  />
-                  <View style={styles.flex}>
-                    <Text style={styles.name} numberOfLines={1}>
-                      {p._type === 'server' ? p.username : t('Local profile')}
-                    </Text>
-                    <Text style={styles.sub} numberOfLines={1}>
-                      {p._type === 'server'
-                        ? `${serverName(p.serverType)} · ${p.serverUrl.replace(/^https?:\/\//, '')}`
-                        : t('Music on your device')}
-                    </Text>
-                  </View>
-                  {current ? <Icon name="checkmark" size={22} color={accent} /> : null}
-                </Pressable>
+                <View key={key} style={[styles.row, current && styles.rowCurrent]}>
+                  <Pressable
+                    accessibilityRole="button"
+                    accessibilityState={{ selected: current }}
+                    style={({ pressed }) => [styles.rowMain, pressed && { opacity: 0.6 }]}
+                    onPress={() => close(current ? undefined : () => void pick(p))}
+                    onLongPress={() => close(() => setRemoving(p))}
+                    delayLongPress={400}
+                  >
+                    <ProfileAvatar
+                      photoKey={avatarKey(p._type === 'server' ? p : null)}
+                      name={p._type === 'server' ? p.username : undefined}
+                      serverType={p._type === 'server' ? p.serverType : undefined}
+                      size={44}
+                      ringColor={current ? colors.surfaceHighlight : colors.surface}
+                      auth={p._type === 'server' ? p : null}
+                    />
+                    <View style={styles.flex}>
+                      <Text style={styles.name} numberOfLines={1}>
+                        {p._type === 'server' ? p.username : t('Local profile')}
+                      </Text>
+                      <Text style={styles.sub} numberOfLines={1}>
+                        {p._type === 'server'
+                          ? `${serverName(p.serverType)} · ${p.serverUrl.replace(/^https?:\/\//, '')}`
+                          : t('Music on your device')}
+                      </Text>
+                      {current ? (
+                        <Text style={[styles.badge, { color: accent }]} numberOfLines={1}>
+                          {t('Primary')}
+                        </Text>
+                      ) : also ? (
+                        <Text style={[styles.badge, { color: accent }]} numberOfLines={1}>
+                          {t('Also active')}
+                        </Text>
+                      ) : null}
+                    </View>
+                  </Pressable>
+                  {p._type === 'server' ? (
+                    <Pressable
+                      accessibilityRole="checkbox"
+                      accessibilityLabel={current ? t('Primary') : t('Also active')}
+                      accessibilityState={{ checked: current || also }}
+                      hitSlop={8}
+                      onPress={() => {
+                        if (!current) void toggleActiveServer(p as ServerProfile);
+                      }}
+                      style={styles.toggle}
+                    >
+                      <Icon
+                        name={current || also ? 'checkmark-circle' : 'ellipse-outline'}
+                        size={22}
+                        color={current || also ? accent : colors.textMuted}
+                      />
+                    </Pressable>
+                  ) : null}
+                </View>
               );
             })}
             <Pressable
@@ -136,13 +169,34 @@ const styles = themed((colors) => ({
   row: {
     flexDirection: 'row',
     alignItems: 'center',
-    gap: spacing.md,
+    gap: spacing.sm,
     minHeight: 64,
-    paddingHorizontal: spacing.md,
+    paddingRight: spacing.sm,
     borderRadius: radius.lg,
   },
+  rowMain: {
+    flex: 1,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: spacing.md,
+    minHeight: 64,
+    paddingLeft: spacing.md,
+    paddingVertical: spacing.xs,
+  },
+  toggle: {
+    width: 44,
+    height: 44,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
   rowCurrent: { backgroundColor: colors.surfaceHighlight },
-  add: { marginTop: spacing.xs, borderWidth: 1, borderStyle: 'dashed', borderColor: colors.border },
+  add: {
+    marginTop: spacing.xs,
+    paddingLeft: spacing.md,
+    borderWidth: 1,
+    borderStyle: 'dashed',
+    borderColor: colors.border,
+  },
   avatar: {
     width: 44,
     height: 44,
@@ -153,5 +207,6 @@ const styles = themed((colors) => ({
   },
   flex: { flex: 1 },
   name: { color: colors.text, fontSize: fontSize.md, fontWeight: '500' },
+  badge: { fontSize: fontSize.xs, fontWeight: '700', marginTop: 2 },
   sub: { color: colors.textSecondary, fontSize: fontSize.sm, marginTop: 2 },
 }));

@@ -1438,5 +1438,7 @@
   "Main artist": "Main artist",
   "Credits": "Credits",
   "Up next": "Up next",
-  "Open queue": "Open queue"
+  "Open queue": "Open queue",
+  "Primary": "Primary",
+  "Also active": "Also active"
 }

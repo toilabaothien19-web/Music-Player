@@ -18,7 +18,7 @@ import {
   type SubsonicAuth,
 } from '@/api/backend';
 import { renewedCredentials } from '@/lib/renewCredentials';
-import { accountChanged, planProfileRemoval, same, sameSource } from '@/lib/profileIdentity';
+import { accountChanged, planProfileRemoval, same, sameSource, serverProfileKey } from '@/lib/profileIdentity';
 import { primaryUrl } from '@/lib/serverUrls';
 import { bump, timed } from '@/lib/perfLog';
 import { clearLocalCatalog } from '@/lib/localLibrary';
@@ -35,6 +35,7 @@ const PROFILES_KEY = 'resonus.profiles';
 const OFFLINE_KEY = 'resonus.offline';
 const OFFLINE_AUTO_KEY = 'resonus.offlineAuto';
 const OFFLINE_SOURCE_KEY = 'resonus.offlineSource';
+const ACTIVE_SERVERS_KEY = 'resonus.activeServers';
 
 /** Where offline mode gets its music from. Several folders, since one profile
  *  can have its music spread over more than one (#158). */
@@ -171,6 +172,12 @@ interface AuthState {
   autoOffline: boolean;
   /** Chosen source for local music (null = not yet chosen). */
   offlineSource: OfflineSource | null;
+  /**
+   * Saved server profiles browsing at the same time as the primary `auth`.
+   * Empty (or only the primary) is the single-server path: every read still
+   * uses `auth` alone. Keys are `serverProfileKey`.
+   */
+  activeServerKeys: string[];
   /** true while the saved session is being rehydrated on startup. */
   hydrating: boolean;
   login: (
@@ -188,6 +195,15 @@ interface AuthState {
    * which mode was entered so the UI can notify.
    */
   switchProfile: (profile: Profile) => Promise<'online' | 'offline'>;
+  /**
+   * Enables or disables a saved server for simultaneous browse/search/play.
+   * The primary account stays active; at least one server is always left on.
+   */
+  toggleActiveServer: (profile: ServerProfile) => Promise<void>;
+  /** Active server credentials, primary first. One entry unless the user turned more on. */
+  getActiveServerAuths: () => SubsonicAuth[];
+  /** Credentials for a tagged item, or the primary session when the key is missing. */
+  resolveAuthFor: (serverKey?: string) => SubsonicAuth | null;
   removeProfile: (profile: Profile) => Promise<void>;
   /** Switches the active URL of the profile (one of its `urls`). Reloads the
    *  current track against the new URL; the queue is preserved. */
@@ -257,14 +273,15 @@ export const useAuthStore = create<AuthState>((set, get) => ({
   offline: false,
   autoOffline: false,
   offlineSource: null,
+  activeServerKeys: [],
   hydrating: true,
 
   hydrate: async () => {
     try {
       // Timed because it is the first thing the app waits for and nothing is
-      // drawn until it answers: five reads out of SecureStore, which is the
+      // drawn until it answers: six reads out of SecureStore, which is the
       // Android KeyStore decrypting one value at a time.
-      const [rawAuth, rawProfiles, rawOffline, rawAuto, rawSource] = await timed(
+      const [rawAuth, rawProfiles, rawOffline, rawAuto, rawSource, rawActive] = await timed(
         'boot session',
         () =>
           Promise.all([
@@ -273,6 +290,7 @@ export const useAuthStore = create<AuthState>((set, get) => ({
             getItem(OFFLINE_KEY),
             getItem(OFFLINE_AUTO_KEY),
             getItem(OFFLINE_SOURCE_KEY),
+            getItem(ACTIVE_SERVERS_KEY),
           ]),
       );
       const profiles: Profile[] = rawProfiles
@@ -291,12 +309,24 @@ export const useAuthStore = create<AuthState>((set, get) => ({
           })
         : [];
       const activeAuth = rawAuth ? (JSON.parse(rawAuth) as SubsonicAuth) : null;
+      let activeServerKeys: string[] = [];
+      if (rawActive) {
+        try {
+          const parsed = JSON.parse(rawActive) as unknown;
+          if (Array.isArray(parsed)) {
+            activeServerKeys = parsed.filter((k): k is string => typeof k === 'string');
+          }
+        } catch {
+          activeServerKeys = [];
+        }
+      }
       set({
         auth: activeAuth ? withUrls(activeAuth) : null,
         profiles,
         offline: rawOffline === '1',
         autoOffline: rawAuto === '1',
         offlineSource: rawSource ? migrateSource(JSON.parse(rawSource)) : null,
+        activeServerKeys,
       });
     } catch {
       // If something fails, login will be required again.
@@ -428,6 +458,55 @@ export const useAuthStore = create<AuthState>((set, get) => ({
     return 'online';
   },
 
+  toggleActiveServer: async (profile) => {
+    const key = serverProfileKey(profile);
+    const { auth, activeServerKeys } = get();
+    const primary = auth ? serverProfileKey(auth) : null;
+    const current = new Set(activeServerKeys);
+    if (primary) current.add(primary);
+    if (current.has(key)) {
+      // The signed-in server stays. Turning the last extra off is just the
+      // single-server path again; turning the only one off is refused.
+      if (!primary || key === primary || current.size <= 1) return;
+      current.delete(key);
+    } else {
+      current.add(key);
+    }
+    const next = [...current];
+    await setItem(ACTIVE_SERVERS_KEY, JSON.stringify(next));
+    set({ activeServerKeys: next });
+    void queryClient.invalidateQueries();
+  },
+
+  getActiveServerAuths: () => {
+    const { auth, offline, profiles, activeServerKeys } = get();
+    if (!auth || offline) return [];
+    const primaryKey = serverProfileKey(auth);
+    const wanted = new Set(activeServerKeys);
+    if (!wanted.has(primaryKey) && wanted.size === 0) return [auth];
+    wanted.add(primaryKey);
+    if (wanted.size <= 1) return [auth];
+    const extras: SubsonicAuth[] = [];
+    for (const profile of profiles) {
+      if (profile._type !== 'server') continue;
+      const key = serverProfileKey(profile);
+      if (key === primaryKey || !wanted.has(key)) continue;
+      extras.push(profile);
+    }
+    return extras.length > 0 ? [auth, ...extras] : [auth];
+  },
+
+  resolveAuthFor: (serverKey) => {
+    const { auth, profiles } = get();
+    if (!serverKey) return auth;
+    const active = get().getActiveServerAuths().find((a) => serverProfileKey(a) === serverKey);
+    if (active) return active;
+    const saved = profiles.find(
+      (p): p is ServerProfile => p._type === 'server' && serverProfileKey(p) === serverKey,
+    );
+    return saved ?? auth;
+  },
+
   removeProfile: async (profile) => {
     const plan = planProfileRemoval(profile, get());
     // Signed into the one being removed: stop playback (both engines) and leave
@@ -436,7 +515,12 @@ export const useAuthStore = create<AuthState>((set, get) => ({
       await get().logout();
     }
     await setItem(PROFILES_KEY, JSON.stringify(plan.remaining));
-    set({ profiles: plan.remaining });
+    const dropped = profile._type === 'server' ? serverProfileKey(profile) : null;
+    const activeServerKeys = dropped
+      ? get().activeServerKeys.filter((k) => k !== dropped)
+      : get().activeServerKeys;
+    if (dropped) await setItem(ACTIVE_SERVERS_KEY, JSON.stringify(activeServerKeys));
+    set({ profiles: plan.remaining, activeServerKeys });
     // Its downloads and its offline library go with it. The local profile owns
     // none of that: it is the phone's own music.
     if (profile._type === 'server') await deleteProfileData(profile);

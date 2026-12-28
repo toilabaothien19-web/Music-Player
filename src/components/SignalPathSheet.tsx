@@ -223,7 +223,7 @@ export function SignalPathSheet({
         <>
           <View style={styles.header}>
         <View style={styles.headerTitles}>
-          <Text style={styles.title}>{t('Audio signal path')}</Text>
+          <Text style={styles.title} numberOfLines={1}>{t('Audio signal path')}</Text>
           <Text style={styles.subtitle} numberOfLines={1}>
             {song.title}
           </Text>
@@ -236,6 +236,7 @@ export function SignalPathSheet({
           ]}
         >
           <Text
+            numberOfLines={1}
             style={[
               styles.statusBadgeText,
               bitPerfectReal && styles.accentGreen,
@@ -382,31 +383,33 @@ export function SignalPathSheet({
           </View>
         </View>
 
-        <View style={styles.actionsRow}>
+        <View style={styles.actionsGroup}>
           <Pressable
             onPress={() => close(() => router.push('/settings/usb-exclusive'))}
             style={({ pressed }) => [styles.actionBtn, styles.actionPrimary, pressed && { opacity: 0.78 }]}
           >
-            <Icon name="hardware-chip-outline" size={16} color="#FFFFFF" />
-            <Text style={styles.actionText}>{t('USB Exclusive Mode')}</Text>
+            <Icon name="hardware-chip-outline" size={16} color="#4ADE80" />
+            <Text style={styles.actionText} numberOfLines={1}>{t('USB Exclusive Mode')}</Text>
           </Pressable>
-          <Pressable
-            onPress={() => close(() => router.push('/settings/audio-engine'))}
-            style={({ pressed }) => [styles.actionBtn, pressed && { opacity: 0.78 }]}
-          >
-            <Icon name="settings-outline" size={16} color="#E5E7EB" />
-            <Text style={styles.actionText}>{t('Audio Engine & USB DAC')}</Text>
-          </Pressable>
-          <Pressable
-            onPress={() => {
-              copyDiagnosticsLog();
-              toast(t('Diagnostics log copied'));
-            }}
-            style={({ pressed }) => [styles.actionBtn, pressed && { opacity: 0.78 }]}
-          >
-            <Icon name="duplicate" size={16} color="#E5E7EB" />
-            <Text style={styles.actionText}>{t('Copy log')}</Text>
-          </Pressable>
+          <View style={styles.actionsRow}>
+            <Pressable
+              onPress={() => close(() => router.push('/settings/audio-engine'))}
+              style={({ pressed }) => [styles.actionBtn, styles.actionGrow, pressed && { opacity: 0.78 }]}
+            >
+              <Icon name="settings-outline" size={16} color="#E5E7EB" />
+              <Text style={styles.actionText} numberOfLines={1}>{t('Audio Engine & USB DAC')}</Text>
+            </Pressable>
+            <Pressable
+              onPress={() => {
+                copyDiagnosticsLog();
+                toast(t('Diagnostics log copied'));
+              }}
+              style={({ pressed }) => [styles.actionBtn, styles.actionCopy, pressed && { opacity: 0.78 }]}
+            >
+              <Icon name="duplicate" size={16} color="#E5E7EB" />
+              <Text style={styles.actionText} numberOfLines={1}>{t('Copy log')}</Text>
+            </Pressable>
+          </View>
         </View>
       </ScrollView>
         </>
@@ -433,6 +436,7 @@ const styles = themed(() => ({
   },
   headerTitles: {
     flex: 1,
+    minWidth: 0,
     gap: 2,
   },
   title: {
@@ -445,6 +449,8 @@ const styles = themed(() => ({
     fontSize: fontSize.xs,
   },
   statusBadge: {
+    maxWidth: '46%',
+    flexShrink: 1,
     paddingHorizontal: spacing.sm + 2,
     paddingVertical: 4,
     borderRadius: radius.pill,
@@ -561,28 +567,40 @@ const styles = themed(() => ({
     color: '#D1D5DB',
     fontSize: 11,
   },
+  actionsGroup: {
+    gap: spacing.sm,
+    marginTop: spacing.xs,
+  },
   actionsRow: {
     flexDirection: 'row',
     gap: spacing.sm,
-    marginTop: spacing.xs,
   },
   actionBtn: {
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'center',
     gap: spacing.xs + 2,
+    minHeight: 44,
     paddingVertical: spacing.sm + 2,
     paddingHorizontal: spacing.md,
     borderRadius: radius.md,
     backgroundColor: 'rgba(255,255,255,0.08)',
   },
   actionPrimary: {
-    flex: 1,
-    backgroundColor: 'rgba(34,197,94,0.22)',
+    width: '100%',
+    backgroundColor: 'rgba(34,197,94,0.18)',
     borderWidth: 0.5,
     borderColor: 'rgba(34,197,94,0.45)',
   },
+  actionGrow: {
+    flex: 1,
+    minWidth: 0,
+  },
+  actionCopy: {
+    flexShrink: 0,
+  },
   actionText: {
+    flexShrink: 1,
     color: '#FFFFFF',
     fontSize: fontSize.xs,
     fontWeight: '600',

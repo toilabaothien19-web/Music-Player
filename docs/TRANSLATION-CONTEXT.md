@@ -5,7 +5,7 @@
      `src/i18n/context.jsonc`, and where a string shows up is read off the
      code, so both are fixed at the source and this page follows. -->
 
-Every string the app can show, under the screen it shows up on. 1440 of them.
+Every string the app can show, under the screen it shows up on. 1442 of them.
 The second column is only filled in where the English is ambiguous on its own.
 If one tripped you up and the column is empty, that is worth telling us, and
 the answer goes into `src/i18n/context.jsonc` where the next translator of the
@@ -896,6 +896,7 @@ you are actually typing into, which is easier than reading it here.
 | `Accent color` | The colour the app uses for buttons, links and anything it wants you to notice. Also a chip in Settings › Appearance, so keep it short |
 | `Add profile` | Add another account, keeping the ones already saved |
 | `Album pages` | Chip: how the screen of an album looks |
+| `Also active` |  |
 | `Animated covers` | Settings › Player: name of the chip with the settings for covers that move (video artwork). |
 | `App` | Settings home: heading over the group of general categories (General, Language, About). Short, like the other two headings. |
 | `Background` | What is drawn behind the player (`Plain` or `Blurred cover`), and behind the whole app: there it is a chip in Settings › Appearance, with `None`, `Photo` and `Color` |
@@ -925,6 +926,7 @@ you are actually typing into, which is easier than reading it here.
 | `Music on your device` | Signing in to nothing at all and playing the phone's own files |
 | `Navigation bar` | Settings screen: which tabs are on the bar at the bottom, and in what order |
 | `Opening screen, vibration, screen, battery` |  |
+| `Primary` |  |
 | `Profiles` | Title of the sheet listing saved profiles. |
 | `Quick grid` | The grid of shortcut tiles on Home |
 | `Remove profile?` | Dialog title: take a saved account off this phone |
