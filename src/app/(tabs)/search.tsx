@@ -105,8 +105,7 @@ export default function SearchScreen() {
   // the settings (#131).
   const { width } = useScreenSize();
   const pagePad = centredPadding(width, spacing.lg);
-  const genreCols = columnsFor(width - pagePad * 2, 165, 2, 4);
-  const genreCardW = (width - pagePad * 2 - spacing.sm * (genreCols - 1)) / genreCols;
+  const genreCardW = Math.floor((width - pagePad * 2 - spacing.sm) / 2);
   const offline = useAuthStore((s) => s.offline);
   const canSearch = useAuthStore((s) => !!s.auth || s.offline);
   const auth = useAuthStore((s) => s.auth);
@@ -474,10 +473,10 @@ export default function SearchScreen() {
                     asChild
                   >
                     <Pressable
-                      style={[
+                      style={StyleSheet.flatten([
                         styles.genreCard,
                         { backgroundColor: bg, width: genreCardW },
-                      ]}
+                      ])}
                     >
                       <Text style={styles.genreCardTitle} numberOfLines={2}>
                         {g.value}
@@ -788,17 +787,19 @@ const styles = themed((colors) => ({
     gap: spacing.sm,
   },
   genreCard: {
-    height: 100,
-    borderRadius: radius.md,
-    padding: spacing.md,
+    position: 'relative',
+    height: 96,
+    borderRadius: 10,
     overflow: 'hidden',
+    padding: 12,
     justifyContent: 'flex-start',
   },
   genreCardTitle: {
     color: '#FFFFFF',
     fontSize: fontSize.md,
     fontWeight: '700',
-    maxWidth: '72%',
+    maxWidth: '62%',
+    zIndex: 2,
   },
   genreCardDecor: {
     width: 68,
@@ -806,7 +807,8 @@ const styles = themed((colors) => ({
     borderRadius: 8,
     position: 'absolute',
     right: -12,
-    bottom: -10,
+    bottom: -6,
+    zIndex: 1,
     transform: [{ rotate: '25deg' }],
     backgroundColor: 'rgba(0,0,0,0.22)',
     alignItems: 'center',
