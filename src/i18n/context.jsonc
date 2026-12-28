@@ -679,7 +679,6 @@
     // ── Settings › Library ───────────────────────────────────────────────────
     "Libraries": "Section header over the server's libraries, when it has more than one",
     "Storage": "Section header over the cache",
-    "Scan now": "Ask the server to look for new music",
     "Scanning…": "The server is looking for new music right now",
     "Rescanning your music…": "The phone is going through its own files again, offline",
     "Library updated": "Toast after the phone finished going through its own files",

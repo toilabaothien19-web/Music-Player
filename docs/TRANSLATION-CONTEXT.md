@@ -5,7 +5,7 @@
      `src/i18n/context.jsonc`, and where a string shows up is read off the
      code, so both are fixed at the source and this page follows. -->
 
-Every string the app can show, under the screen it shows up on. 1293 of them.
+Every string the app can show, under the screen it shows up on. 1292 of them.
 The second column is only filled in where the English is ambiguous on its own.
 If one tripped you up and the column is empty, that is worth telling us, and
 the answer goes into `src/i18n/context.jsonc` where the next translator of the
@@ -867,7 +867,6 @@ you are actually typing into, which is easier than reading it here.
 | `Profiles` | Title of the sheet listing saved profiles. |
 | `Quick grid` | The grid of shortcut tiles on Home |
 | `Remove profile?` | Dialog title: take a saved account off this phone |
-| `Scan now` | Ask the server to look for new music |
 | `Scrobbling, Discord` |  |
 | `Search settings` |  |
 | `Sections` | Tab of Settings › Home & tabs: the rows of Home (Discover, Radios, Playlists…), their order, and the artist radios |
