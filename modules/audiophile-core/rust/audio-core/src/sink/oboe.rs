@@ -135,6 +135,7 @@ pub struct OboeSink {
     underruns: u64,
     #[cfg(target_os = "android")]
     opensl_bridge_active: bool,
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
     paused: bool,
 }
 

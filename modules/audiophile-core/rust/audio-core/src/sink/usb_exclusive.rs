@@ -315,6 +315,8 @@ impl UsbExclusiveSink {
             implicit_fb_ready: false,
             last_feedback_instant: None,
             stream_started_instant: None,
+            last_raw_feedback_hex: String::new(),
+            muted: false,
         };
         probe.query_uac2_clock_ranges();
         // Prevent Drop::close from sending mute/set_interface on a probe-only handle.
