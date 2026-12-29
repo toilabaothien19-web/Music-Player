@@ -17,14 +17,15 @@ use crate::sink::{AudioSink, NegotiatedFormat, SinkTelemetry, StreamConfig};
 use crate::usb_ioctl::{
     db_to_uac_volume_i16, UsbDevFsCtrlTransfer, UsbDevFsIoctl, UsbDevFsIsoPacketDesc,
     UsbDevFsSetInterface, UsbDevFsUrb, UAC1_EP_SAMPLING_FREQ_CONTROL, UAC1_SET_CUR, UAC2_CS_CUR,
-    UAC2_CS_SAM_FREQ_CONTROL, UAC_FU_MUTE_CONTROL, UAC_FU_VOLUME_CONTROL, USBDEVFS_CLAIMINTERFACE,
-    USBDEVFS_CONTROL, USBDEVFS_DISCARDURB, USBDEVFS_DISCONNECT, USBDEVFS_IOCTL,
-    USBDEVFS_REAPURBNDELAY, USBDEVFS_SETINTERFACE, USBDEVFS_SUBMITURB, USBDEVFS_URB_ISO_ASAP,
-    USBDEVFS_URB_TYPE_ISO, USB_REQ_TYPE_CLASS_EP_OUT, USB_REQ_TYPE_CLASS_IF_OUT,
+    UAC2_CS_RANGE, UAC2_CS_SAM_FREQ_CONTROL, UAC_FU_MUTE_CONTROL, UAC_FU_VOLUME_CONTROL,
+    USBDEVFS_CLAIMINTERFACE, USBDEVFS_CONTROL, USBDEVFS_DISCARDURB, USBDEVFS_DISCONNECT,
+    USBDEVFS_IOCTL, USBDEVFS_REAPURBNDELAY, USBDEVFS_SETINTERFACE, USBDEVFS_SUBMITURB,
+    USBDEVFS_URB_ISO_ASAP, USBDEVFS_URB_TYPE_ISO, USB_REQ_TYPE_CLASS_EP_OUT,
+    USB_REQ_TYPE_CLASS_IF_IN, USB_REQ_TYPE_CLASS_IF_OUT,
 };
 use crate::usb_uac::{
-    parse_usb_descriptors, AudioStreamingAltSetting, FeedbackTracker, UacVersion,
-    UsbAudioDescriptor,
+    parse_uac2_clock_range_response, parse_usb_descriptors, AudioStreamingAltSetting,
+    FeedbackTracker, UacVersion, UsbAudioDescriptor,
 };
 
 pub const NUM_OUT_URBS: usize = 8;
@@ -311,7 +312,6 @@ impl UsbExclusiveSink {
             stream_started_instant: None,
         };
         probe.query_uac2_clock_ranges();
-        let _ = cs_id;
         // Prevent Drop::close from sending mute/set_interface on a probe-only handle.
         probe.detached = true;
         let out = probe.descriptor.clone();
