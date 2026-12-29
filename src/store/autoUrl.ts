@@ -21,8 +21,9 @@ import { AppState } from 'react-native';
 import { bump } from '@/lib/perfLog';
 
 import { reachable } from '@/api/backend';
-import { SubsonicRequestError } from '@/api/subsonic';
+import { SubsonicRequestError, type SubsonicAuth } from '@/api/subsonic';
 import { tg } from '@/i18n';
+import { serverProfileKey } from '@/lib/profileIdentity';
 import { queryClient } from '@/lib/query';
 import { byProbePriority, primaryUrl } from '@/lib/serverUrls';
 import { useAuthStore } from './auth';
@@ -67,6 +68,24 @@ function retryReturn(): void {
   if (!connected || AppState.currentState !== 'active') return;
   schedule(RETURN_RETRY_MS[Math.min(returnTries, RETURN_RETRY_MS.length - 1)]);
   returnTries += 1;
+}
+
+/**
+ * In multi-server mode, one server dropping must NOT put the entire app into
+ * global offline mode while another enabled server is still reachable.
+ */
+async function anyOtherActiveServerReachable(primaryAuth: SubsonicAuth): Promise<boolean> {
+  const active = useAuthStore.getState().getActiveServerAuths();
+  if (active.length <= 1) return false;
+  const primaryKey = serverProfileKey(primaryAuth);
+  for (const srv of active) {
+    if (serverProfileKey(srv) === primaryKey) continue;
+    const candidates = srv.urls ?? [srv.serverUrl];
+    for (const u of byProbePriority(candidates)) {
+      if (await reachable(srv, u)) return true;
+    }
+  }
+  return false;
 }
 
 /**
@@ -160,21 +179,28 @@ async function check(): Promise<void> {
         void queryClient.refetchQueries({ type: 'active', predicate: (q) => q.state.status === 'error' });
       }
     } else if (!now.offline && autoSwitch && (await downloadsToFallBackTo())) {
-      // No server responds and there are downloads. We confirm with a 2nd probe
-      // before falling to offline (a stray failure could be a hiccup). Without
-      // downloads it stays online (the UI already warns); falling to an empty
-      // library would be worse than the warning.
-      consecutiveFails += 1;
-      if (consecutiveFails < 2) {
-        schedule(); // re-probes shortly to confirm
-      } else if (canSwitchMode()) {
+      // Multi-server guard: keep the app online while any other active server responds.
+      if (await anyOtherActiveServerReachable(now.auth)) {
         consecutiveFails = 0;
-        await now.goOffline(true);
-        useToast.getState().show(tg('Offline'));
+        bump('offline · other active server reachable, staying online');
+        retryReturn();
       } else {
-        // Same as above, the other way round: the server has gone and the mode
-        // is not free to follow yet. Ask again when it is.
-        retryAfterCooldown();
+        // No server responds and there are downloads. We confirm with a 2nd probe
+        // before falling to offline (a stray failure could be a hiccup). Without
+        // downloads it stays online (the UI already warns); falling to an empty
+        // library would be worse than the warning.
+        consecutiveFails += 1;
+        if (consecutiveFails < 2) {
+          schedule(); // re-probes shortly to confirm
+        } else if (canSwitchMode()) {
+          consecutiveFails = 0;
+          await now.goOffline(true);
+          useToast.getState().show(tg('Offline'));
+        } else {
+          // Same as above, the other way round: the server has gone and the mode
+          // is not free to follow yet. Ask again when it is.
+          retryAfterCooldown();
+        }
       }
     } else if (!now.offline || autoSwitch) {
       // Offline by itself, or online with nothing to fall back to.

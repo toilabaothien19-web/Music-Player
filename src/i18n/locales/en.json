@@ -1246,6 +1246,8 @@
   "Audio output mode": "Audio output mode",
   "Output device": "Output device",
   "Output format": "Output format",
+  "{hz} · {bits}-bit": "{hz} · {bits}-bit",
+  "{hz} · {src}-bit ({usb}-bit USB)": "{hz} · {src}-bit ({usb}-bit USB)",
   "Managed by Android mixer": "Managed by Android mixer",
   "Feedback clock": "Feedback clock",
   "URB errors": "URB errors",

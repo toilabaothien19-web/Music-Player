@@ -31,11 +31,12 @@ import {
   mirrorCoversInfo,
   type CoverWant,
 } from '@/lib/mirrorCovers';
-import { serverProfileKey } from '@/lib/profileIdentity';
+import { canonicalServerKey, sameServerKey, serverProfileKey } from '@/lib/profileIdentity';
 import { serverName } from '@/lib/serverLogo';
 import { primaryUrl } from '@/lib/serverUrls';
 import { mergeArtistsAcrossServers } from '@/lib/unifiedArtists';
 import { useAuthStore } from './auth';
+import { useNetworkType } from './networkType';
 
 export interface ServerSyncStatus {
   serverKey: string;
@@ -72,6 +73,19 @@ export interface DownloadsView {
 export type MirrorStats = Db.MirrorStats & { coverBytes: number; covers: number };
 
 const DIR = FileSystem.documentDirectory + 'library-mirror/';
+
+/** One in-flight sync per server. Pull-to-refresh must not start a second one. */
+const syncingKeys = new Set<string>();
+
+function lastSyncedAtFor(status: Record<string, ServerSyncStatus>, key: string): number {
+  const direct = status[key]?.lastSyncedAt;
+  if (direct) return direct;
+  const want = canonicalServerKey(key);
+  for (const [k, row] of Object.entries(status)) {
+    if (canonicalServerKey(k) === want && row.lastSyncedAt) return row.lastSyncedAt;
+  }
+  return 0;
+}
 
 /**
  * Keeps the covers of what is being written (see `lib/mirrorCovers`). The
@@ -283,7 +297,7 @@ interface MirrorState {
   /** Opens the active profile's mirror, migrating its JSON the first time. */
   load: () => Promise<void>;
   /** Syncs all enabled servers in parallel, keeping existing offline copies on failure. */
-  syncAllActiveServers: () => Promise<void>;
+  syncAllActiveServers: (opts?: { ifOlderThanMs?: number }) => Promise<void>;
   /** Unified local reads across active servers (and local/downloads when applicable). */
   getUnifiedSongs: (sourceFilter?: string) => Promise<Song[]>;
   getUnifiedAlbums: (sourceFilter?: string) => Promise<Album[]>;
@@ -346,7 +360,7 @@ function activeTargetsForFilter(sourceFilter?: string): { auth: SubsonicAuth; ke
     : store.getActiveServerAuths();
   const picked =
     sourceFilter && sourceFilter !== 'all'
-      ? all.filter((a) => serverProfileKey(a) === sourceFilter)
+      ? all.filter((a) => sameServerKey(serverProfileKey(a), sourceFilter))
       : all;
   return picked.map((a) => {
     const p = pathsFor(a);
@@ -375,14 +389,27 @@ export const useLibraryMirror = create<MirrorState>((set, get) => ({
     set({ profile: target.profile });
   },
 
-  syncAllActiveServers: async () => {
+  syncAllActiveServers: async (opts) => {
     const { offline, getActiveServerAuths } = useAuthStore.getState();
-    const auths = offline ? [] : getActiveServerAuths();
+    if (offline || !useNetworkType.getState().connected) return;
+    const auths = getActiveServerAuths();
     if (auths.length === 0) return;
+    const older = opts?.ifOlderThanMs;
+    const due = auths.filter((a) => {
+      const key = serverProfileKey(a);
+      if (syncingKeys.has(key)) return false;
+      if (older != null) {
+        const last = lastSyncedAtFor(get().serverStatus, key);
+        if (last > 0 && Date.now() - last < older) return false;
+      }
+      return true;
+    });
+    if (due.length === 0) return;
 
     const initial: Record<string, ServerSyncStatus> = { ...get().serverStatus };
-    for (const a of auths) {
+    for (const a of due) {
       const key = serverProfileKey(a);
+      syncingKeys.add(key);
       initial[key] = {
         ...initial[key],
         serverKey: key,
@@ -394,7 +421,7 @@ export const useLibraryMirror = create<MirrorState>((set, get) => ({
     set({ serverStatus: initial });
 
     await Promise.allSettled(
-      auths.map(async (a) => {
+      due.map(async (a) => {
         const key = serverProfileKey(a);
         const label = `${serverName(a.serverType)} · ${a.username}`;
         const target = pathsFor(a);
@@ -484,6 +511,8 @@ export const useLibraryMirror = create<MirrorState>((set, get) => ({
               },
             },
           }));
+        } finally {
+          syncingKeys.delete(key);
         }
       }),
     );

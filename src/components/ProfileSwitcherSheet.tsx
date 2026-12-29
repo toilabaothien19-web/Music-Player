@@ -12,7 +12,7 @@ import { ProfileAvatar } from '@/components/ProfileAvatar';
 import { SheetModal } from '@/components/SheetModal';
 import { useT } from '@/i18n';
 import { requestAddProfile } from '@/lib/loginIntent';
-import { isActiveProfile, serverProfileKey } from '@/lib/profileIdentity';
+import { isActiveProfile, serverKeyListed, serverProfileKey } from '@/lib/profileIdentity';
 import { accountLabel, serverName } from '@/lib/serverLogo';
 import { type Profile, type ServerProfile, useAuthStore } from '@/store/auth';
 import { avatarKey } from '@/store/avatars';
@@ -59,7 +59,7 @@ export function ProfileSwitcherSheet({ openRef }: { openRef: MutableRefObject<()
               const also =
                 p._type === 'server' &&
                 !current &&
-                activeServerKeys.includes(serverProfileKey(p));
+                serverKeyListed(activeServerKeys, serverProfileKey(p));
               return (
                 <View key={key} style={[styles.row, current && styles.rowCurrent]}>
                   <Pressable
@@ -144,7 +144,8 @@ export function ProfileSwitcherSheet({ openRef }: { openRef: MutableRefObject<()
               style={({ pressed }) => [styles.row, styles.add, pressed && { opacity: 0.6 }]}
               onPress={() =>
                 close(() => {
-                  requestAddProfile();
+                  const current = profiles.find((p) => isCurrent(p)) ?? null;
+                  requestAddProfile(current);
                   void logout();
                 })
               }

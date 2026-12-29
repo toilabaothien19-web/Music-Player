@@ -13,15 +13,58 @@ import expo.modules.kotlin.modules.Module
 import expo.modules.kotlin.modules.ModuleDefinition
 import org.json.JSONArray
 import org.json.JSONObject
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicLong
 
 class AudiophileCoreModule : Module() {
   private var volumeStore: DacVolumeStore? = null
   private var usbManager: UsbDacManager? = null
   private var volumeController: HardwareVolumeController? = null
   private var ioExecutor = Executors.newSingleThreadExecutor()
+  /** Serializes play / prepareNext / stop so an older play cannot run after a newer one. */
+  private val playbackExecutor = Executors.newSingleThreadExecutor { runnable ->
+    Thread(runnable, "audiophile-playback").apply { isDaemon = true }
+  }
+  private val latestPlaySeq = AtomicLong(0)
+  private val onPlaybackThread = ThreadLocal<Boolean>()
   private var lastTitle: String = "Reresonus"
   private var lastArtist: String = "Audiophile Engine"
+
+  private fun noteSeq(playSeq: Double?) {
+    val seq = playSeq?.toLong() ?: return
+    if (seq <= 0L) return
+    latestPlaySeq.updateAndGet { cur -> if (seq > cur) seq else cur }
+    if (NativeAudioCore.isLoaded) {
+      try {
+        NativeAudioCore.nativeNotePlaySeq(seq)
+      } catch (_: Throwable) {
+        // ignore
+      }
+    }
+  }
+
+  private fun runPlaybackBlocking(block: () -> Unit) {
+    if (onPlaybackThread.get() == true) {
+      block()
+      return
+    }
+    val latch = CountDownLatch(1)
+    playbackExecutor.execute {
+      try {
+        onPlaybackThread.set(true)
+        block()
+      } finally {
+        latch.countDown()
+      }
+    }
+    try {
+      latch.await(30, TimeUnit.SECONDS)
+    } catch (_: InterruptedException) {
+      Thread.currentThread().interrupt()
+    }
+  }
 
   private fun safeSendEvent(name: String, body: Map<String, Any?>) {
     try {
@@ -50,6 +93,7 @@ class AudiophileCoreModule : Module() {
       "onDacStateChange",
       "onHardwareVolumeChange",
       "onError",
+      "onTransportCommand",
     )
 
     OnCreate {
@@ -87,8 +131,18 @@ class AudiophileCoreModule : Module() {
           )
         }.also { it.register() }
 
-        NativeAudioCore.playbackStateListener = { playing, posMs, durMs, ended ->
+        // Lock screen / notification / headset. Not an AppState hook: leaving
+        // the app must not pause or reopen the USB stream.
+        AudiophilePlaybackService.onTransport = { action, value ->
+          safeSendEvent(
+            "onTransportCommand",
+            mapOf("action" to action, "value" to (value?.toDouble() ?: 0.0)),
+          )
+        }
+
+        NativeAudioCore.playbackStateListener = { playing, posMs, durMs, ended, playSeq ->
           volumeController?.onPlaybackChanged(playing)
+          AudiophilePlaybackService.noteProgress(playing, posMs, durMs)
           safeSendEvent(
             "onPlaybackStateChange",
             mapOf(
@@ -96,26 +150,30 @@ class AudiophileCoreModule : Module() {
               "positionMs" to posMs.toDouble(),
               "durationMs" to durMs.toDouble(),
               "ended" to ended,
+              "playSeq" to playSeq.toDouble(),
             ),
           )
         }
 
-        NativeAudioCore.trackTransitionListener = { nextUri ->
+        NativeAudioCore.trackTransitionListener = { nextUri, playSeq ->
           safeSendEvent(
             "onTrackTransition",
-            mapOf("uri" to nextUri),
+            mapOf(
+              "uri" to nextUri,
+              "playSeq" to playSeq.toDouble(),
+            ),
           )
         }
 
-        NativeAudioCore.playbackErrorListener = { code, message ->
+        NativeAudioCore.playbackErrorListener = { code, message, playSeq ->
           volumeController?.onPlaybackChanged(false)
           safeSendEvent(
             "onPlaybackError",
-            mapOf("code" to code, "message" to message),
+            mapOf("code" to code, "message" to message, "playSeq" to playSeq.toDouble()),
           )
           safeSendEvent(
             "onError",
-            mapOf("code" to code, "message" to message),
+            mapOf("code" to code, "message" to message, "playSeq" to playSeq.toDouble()),
           )
         }
       } catch (_: Throwable) {
@@ -145,8 +203,14 @@ class AudiophileCoreModule : Module() {
       NativeAudioCore.playbackStateListener = null
       NativeAudioCore.trackTransitionListener = null
       NativeAudioCore.playbackErrorListener = null
+      AudiophilePlaybackService.onTransport = null
       try {
         ioExecutor.shutdownNow()
+      } catch (_: Throwable) {
+        // ignore
+      }
+      try {
+        playbackExecutor.shutdownNow()
       } catch (_: Throwable) {
         // ignore
       }
@@ -195,7 +259,7 @@ class AudiophileCoreModule : Module() {
       }
     }
 
-    AsyncFunction("play") { uri: String, headers: Map<String, String>?, promise: Promise ->
+    AsyncFunction("play") { uri: String, headers: Map<String, String>?, playSeq: Double?, promise: Promise ->
       if (!NativeAudioCore.isLoaded) {
         promise.resolve(
           mapOf(
@@ -206,10 +270,21 @@ class AudiophileCoreModule : Module() {
         )
         return@AsyncFunction
       }
+      val seq = playSeq?.toLong() ?: 0L
+      noteSeq(playSeq)
       val headersJson = JSONObject(headers ?: emptyMap<String, String>()).toString()
-      ioExecutor.execute {
+      playbackExecutor.execute {
+        onPlaybackThread.set(true)
         try {
-          val err = NativeAudioCore.nativePlay(uri, headersJson)
+          if (seq > 0L && seq != latestPlaySeq.get()) {
+            promise.resolve(mapOf("ok" to false, "code" to "SUPERSEDED", "error" to "stale play"))
+            return@execute
+          }
+          val err = NativeAudioCore.nativePlay(uri, headersJson, seq)
+          if (seq > 0L && seq != latestPlaySeq.get()) {
+            promise.resolve(mapOf("ok" to false, "code" to "SUPERSEDED", "error" to "stale play"))
+            return@execute
+          }
           if (err.isEmpty()) {
             appContext.reactContext?.let {
               AudiophilePlaybackService.startOrUpdate(it, lastTitle, lastArtist, true)
@@ -217,27 +292,40 @@ class AudiophileCoreModule : Module() {
             promise.resolve(mapOf("ok" to true))
           } else {
             val (code, message) = parseWireError(err)
-            safeSendEvent("onPlaybackError", mapOf("code" to code, "message" to message))
-            safeSendEvent("onError", mapOf("code" to code, "message" to message))
+            if (code != "SUPERSEDED") {
+              safeSendEvent(
+                "onPlaybackError",
+                mapOf("code" to code, "message" to message, "playSeq" to seq.toDouble()),
+              )
+              safeSendEvent(
+                "onError",
+                mapOf("code" to code, "message" to message, "playSeq" to seq.toDouble()),
+              )
+            }
             promise.resolve(mapOf("ok" to false, "code" to code, "error" to message))
           }
         } catch (t: Throwable) {
           val msg = t.message ?: t.javaClass.simpleName
-          safeSendEvent("onPlaybackError", mapOf("code" to "NETWORK_ERROR", "message" to msg))
+          safeSendEvent(
+            "onPlaybackError",
+            mapOf("code" to "NETWORK_ERROR", "message" to msg, "playSeq" to seq.toDouble()),
+          )
           promise.resolve(mapOf("ok" to false, "code" to "NETWORK_ERROR", "error" to msg))
         }
       }
     }
 
-    AsyncFunction("prepareNext") { uri: String, headers: Map<String, String>?, promise: Promise ->
+    AsyncFunction("prepareNext") { uri: String, headers: Map<String, String>?, playSeq: Double?, promise: Promise ->
       if (!NativeAudioCore.isLoaded) {
         promise.resolve(mapOf("ok" to false, "code" to "SINK_ERROR", "error" to "Native library not loaded"))
         return@AsyncFunction
       }
+      val seq = playSeq?.toLong() ?: 0L
       val headersJson = JSONObject(headers ?: emptyMap<String, String>()).toString()
-      ioExecutor.execute {
+      playbackExecutor.execute {
+        onPlaybackThread.set(true)
         try {
-          val err = NativeAudioCore.nativePrepareNext(uri, headersJson)
+          val err = NativeAudioCore.nativePrepareNext(uri, headersJson, seq)
           if (err.isEmpty()) {
             promise.resolve(mapOf("ok" to true))
           } else {
@@ -252,13 +340,40 @@ class AudiophileCoreModule : Module() {
       }
     }
 
-    Function("stop") {
-      volumeController?.onPlaybackChanged(false)
-      if (NativeAudioCore.isLoaded) {
+    Function("notePlaySeq") { playSeq: Double ->
+      noteSeq(playSeq)
+    }
+
+    Function("noteNextSeq") { nextSeq: Double ->
+      val seq = nextSeq.toLong()
+      if (seq > 0L && NativeAudioCore.isLoaded) {
         try {
-          NativeAudioCore.nativeStop()
+          NativeAudioCore.nativeNoteNextSeq(seq)
         } catch (_: Throwable) {
           // ignore
+        }
+      }
+    }
+
+    Function("clearNextTrack") {
+      if (NativeAudioCore.isLoaded) {
+        try {
+          NativeAudioCore.nativeClearNext()
+        } catch (_: Throwable) {
+          // ignore
+        }
+      }
+    }
+
+    Function("stop") {
+      volumeController?.onPlaybackChanged(false)
+      runPlaybackBlocking {
+        if (NativeAudioCore.isLoaded) {
+          try {
+            NativeAudioCore.nativeStop()
+          } catch (_: Throwable) {
+            // ignore
+          }
         }
       }
       appContext.reactContext?.let {
@@ -271,8 +386,11 @@ class AudiophileCoreModule : Module() {
       if (NativeAudioCore.isLoaded) {
         NativeAudioCore.nativePause()
       }
-      appContext.reactContext?.let {
-        AudiophilePlaybackService.startOrUpdate(it, lastTitle, lastArtist, false)
+      val ctx = appContext.reactContext
+      // Stop already released the session. Starting the service again would
+      // put it back in front of the default player's MediaSession.
+      if (ctx != null && AudiophilePlaybackService.isServiceRunning) {
+        AudiophilePlaybackService.startOrUpdate(ctx, lastTitle, lastArtist, false)
       }
     }
 
@@ -680,6 +798,23 @@ class AudiophileCoreModule : Module() {
       lastArtist = artist
       appContext.reactContext?.let {
         AudiophilePlaybackService.startOrUpdate(it, title, artist, isPlaying)
+      }
+    }
+
+    Function("updateMediaMetadata") { meta: Map<String, Any?> ->
+      val title = meta["title"] as? String ?: lastTitle
+      val artist = meta["artist"] as? String ?: lastArtist
+      val album = meta["album"] as? String ?: ""
+      val playing = meta["isPlaying"] as? Boolean ?: true
+      val duration = (meta["durationMs"] as? Number)?.toLong() ?: -1L
+      val position = (meta["positionMs"] as? Number)?.toLong() ?: -1L
+      val artwork = meta["artworkUrl"] as? String
+      lastTitle = title
+      lastArtist = artist
+      appContext.reactContext?.let {
+        AudiophilePlaybackService.startOrUpdate(
+          it, title, artist, playing, album, duration, position, artwork,
+        )
       }
     }
   }

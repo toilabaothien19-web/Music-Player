@@ -13,16 +13,44 @@ export function folderSetKey(uris: string[]): string {
   return [...uris].sort().join('|');
 }
 
+/** Lowercase the scheme and host, drop a trailing slash. Path and user stay. */
+export function canonicalServerUrl(url: string): string {
+  const trimmed = url.trim().replace(/\/+$/, '');
+  const m = /^(https?):\/\/([^/?#]+)(.*)$/i.exec(trimmed);
+  if (!m) return trimmed;
+  return `${m[1].toLowerCase()}://${m[2].toLowerCase()}${m[3]}`;
+}
+
+/**
+ * `url|username` with a stable URL. The username is everything after the last
+ * `|`, so a pipe inside a URL is not treated as the account.
+ */
+export function canonicalServerKey(key: string): string {
+  if (!key || key === 'all' || key === 'local') return key;
+  const bar = key.lastIndexOf('|');
+  if (bar <= 0) return key;
+  return `${canonicalServerUrl(key.slice(0, bar))}|${key.slice(bar + 1)}`;
+}
+
+export function sameServerKey(a: string | null | undefined, b: string | null | undefined): boolean {
+  if (!a || !b) return a === b;
+  return canonicalServerKey(a) === canonicalServerKey(b);
+}
+
+export function serverKeyListed(keys: readonly string[], key: string): boolean {
+  return keys.some((k) => sameServerKey(k, key));
+}
+
 /**
  * Stable id for a saved server account. Same shape as a profile's storage
  * scope (`primary URL|username`), including Jellyfin, so a second active
  * server is not confused with the one signed in. Alternative URLs of the
- * same account stay one key.
+ * same account stay one key. Scheme, host, and a trailing slash do not.
  */
 export function serverProfileKey(
   auth: Pick<SubsonicAuth, 'serverUrl' | 'username' | 'urls' | 'scopeUrl'>,
 ): string {
-  return `${primaryUrl(auth)}|${auth.username}`;
+  return canonicalServerKey(`${primaryUrl(auth)}|${auth.username}`);
 }
 
 export function same(a: Profile, b: Profile): boolean {

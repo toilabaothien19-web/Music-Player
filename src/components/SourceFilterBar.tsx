@@ -9,7 +9,7 @@ import { useShallow } from 'zustand/react/shallow';
 import { FilterChip, useReduceMotion } from '@/components/FilterMotion';
 import { useT } from '@/i18n';
 import { haptic } from '@/lib/haptics';
-import { serverProfileKey } from '@/lib/profileIdentity';
+import { canonicalServerKey, serverProfileKey } from '@/lib/profileIdentity';
 import { serverName } from '@/lib/serverLogo';
 import { useAuthStore } from '@/store/auth';
 import { anyDownloads, useDownloads } from '@/store/downloads';
@@ -47,6 +47,7 @@ export function SourceFilterBar({ stylePaddingHorizontal }: { stylePaddingHorizo
   const chipX = useRef<Record<string, number>>({});
 
   const activeServers = useAuthStore(useShallow((s) => s.getActiveServerAuths()));
+  const sourceKey = canonicalServerKey(source);
   const activeKeys = activeServers.map((a) => serverProfileKey(a));
   const activeKeysId = activeKeys.join(KEY_SEP);
   const includeLocal = useAuthStore((s) => s.includeLocalSource);
@@ -57,14 +58,14 @@ export function SourceFilterBar({ stylePaddingHorizontal }: { stylePaddingHorizo
   // on `|` turned `https://host|user` into two fragments and reset every tap
   // back to All sources.
   useEffect(() => {
-    if (source === 'all') return;
-    if (source === 'local') {
+    if (sourceKey === 'all') return;
+    if (sourceKey === 'local') {
       if (!showLocal) setSource('all');
       return;
     }
     const valid = activeKeysId ? activeKeysId.split(KEY_SEP) : [];
-    if (!valid.includes(source)) setSource('all');
-  }, [source, showLocal, activeKeysId, setSource]);
+    if (!valid.some((k) => canonicalServerKey(k) === sourceKey)) setSource('all');
+  }, [sourceKey, showLocal, activeKeysId, setSource]);
 
   useEffect(() => {
     const x = chipX.current[source];
@@ -90,7 +91,7 @@ export function SourceFilterBar({ stylePaddingHorizontal }: { stylePaddingHorizo
     >
       <FilterChip
         label={t('All sources')}
-        active={source === 'all'}
+        active={sourceKey === 'all'}
         size="sm"
         idleTextColor={colors.textSecondary}
         onLayoutX={(x) => {
@@ -104,7 +105,7 @@ export function SourceFilterBar({ stylePaddingHorizontal }: { stylePaddingHorizo
 
       {activeServers.map((srv) => {
         const key = serverProfileKey(srv);
-        const active = source === key;
+        const active = sourceKey === key;
         const status = serverStatus[key];
         const label = `${serverName(srv.serverType)} · ${srv.username}`;
         return (
@@ -137,7 +138,7 @@ export function SourceFilterBar({ stylePaddingHorizontal }: { stylePaddingHorizo
       {showLocal ? (
         <FilterChip
           label={t('On this device')}
-          active={source === 'local'}
+          active={sourceKey === 'local'}
           size="sm"
           idleTextColor={colors.textSecondary}
           onLayoutX={(x) => {
@@ -145,7 +146,7 @@ export function SourceFilterBar({ stylePaddingHorizontal }: { stylePaddingHorizo
           }}
           onPress={() => {
             haptic('light');
-            setSource(source === 'local' ? 'all' : 'local');
+            setSource(sourceKey === 'local' ? 'all' : 'local');
           }}
         />
       ) : null}

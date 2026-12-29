@@ -4,6 +4,8 @@
  */
 import { create } from 'zustand';
 
+import { canonicalServerKey, sameServerKey } from '@/lib/profileIdentity';
+
 interface SourceFilterState {
   /** 'all' | 'local' | <serverProfileKey> */
   source: string;
@@ -12,7 +14,10 @@ interface SourceFilterState {
 
 export const useSourceFilter = create<SourceFilterState>((set) => ({
   source: 'all',
-  setSource: (source) => set({ source }),
+  setSource: (source) =>
+    set({
+      source: source === 'all' || source === 'local' ? source : canonicalServerKey(source),
+    }),
 }));
 
 /**
@@ -26,5 +31,5 @@ export function matchesSourceFilter(
   if (!item || source === 'all') return true;
   if (source === 'local') return !!item.localUri || item.availableOffline === true;
   const itemKey = item._serverKey ?? primaryServerKey;
-  return itemKey === source;
+  return sameServerKey(itemKey, source);
 }

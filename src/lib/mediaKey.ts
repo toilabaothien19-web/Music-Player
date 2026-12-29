@@ -4,6 +4,8 @@
  * so existing installs remain 100% backwards compatible.
  */
 
+import { canonicalServerKey, sameServerKey } from '@/lib/profileIdentity';
+
 /** Short deterministic FNV-1a 32-bit hex hash (pure JS, works in Node tests). */
 export function shortScopeHash(input: string): string {
   let hash = 0x811c9dc5;
@@ -25,10 +27,10 @@ export function storageSongKey(
   serverKey?: string,
   primaryServerKey?: string,
 ): string {
-  if (!serverKey || !primaryServerKey || serverKey === primaryServerKey) {
+  if (!serverKey || !primaryServerKey || sameServerKey(serverKey, primaryServerKey)) {
     return songId;
   }
-  return `${shortScopeHash(serverKey)}:${songId}`;
+  return `${shortScopeHash(canonicalServerKey(serverKey))}:${songId}`;
 }
 
 /**
@@ -42,7 +44,7 @@ export function lookupBySong<T>(
 ): T | undefined {
   const key = storageSongKey(song.id, song._serverKey, primaryServerKey);
   if (key in map) return map[key];
-  if (!song._serverKey || !primaryServerKey || song._serverKey === primaryServerKey) {
+  if (!song._serverKey || !primaryServerKey || sameServerKey(song._serverKey, primaryServerKey)) {
     return map[song.id];
   }
   return undefined;

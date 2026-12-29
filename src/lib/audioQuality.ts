@@ -7,6 +7,7 @@
  * screens describing the same file differently is worse than either wording.
  */
 import type { Song } from '@/api/subsonic';
+import type { TFunction } from '@/i18n';
 
 /** "24-bit / 96 kHz", or nothing if the file says neither. */
 export function sampleLabel(song: Song): string | null {
@@ -18,6 +19,33 @@ export function sampleLabel(song: Song): string | null {
     : '';
   const sample = [depth, rate].filter(Boolean).join(' / ');
   return sample || null;
+}
+
+/** Compact rate: `48 kHz` or `44.1 kHz`. */
+export function compactRate(hz: number): string {
+  if (!hz || hz <= 0) return '';
+  const khz = hz / 1000;
+  return Number.isInteger(khz) ? `${khz} kHz` : `${khz.toFixed(1)} kHz`;
+}
+
+/**
+ * USB Exclusive output line. A 24-bit file zero-padded into a 32-bit UAC2
+ * alt-setting is still bit-perfect; saying only "32-bit" looks like a resample.
+ */
+export function usbContainerFormat(
+  t: TFunction,
+  rateHz: number,
+  sourceBits: number,
+  outputBits: number,
+  bitPerfect: boolean,
+): string {
+  const hz = compactRate(rateHz);
+  if (!hz) return '';
+  if (bitPerfect && sourceBits > 0 && outputBits > sourceBits) {
+    return t('{hz} · {src}-bit ({usb}-bit USB)', { hz, src: sourceBits, usb: outputBits });
+  }
+  if (outputBits > 0) return t('{hz} · {bits}-bit', { hz, bits: outputBits });
+  return hz;
 }
 
 /** Extensions that only ever hold lossless audio. */
