@@ -121,6 +121,26 @@ export function ProfileSwitcherSheet({ openRef }: { openRef: MutableRefObject<()
             })}
             <Pressable
               accessibilityRole="button"
+              style={({ pressed }) => [
+                styles.row,
+                { paddingLeft: spacing.md, paddingRight: spacing.md },
+                pressed && { opacity: 0.6 },
+              ]}
+              onPress={() => close(() => router.push('/settings/sources'))}
+            >
+              <View style={styles.avatar}>
+                <Icon name="library-outline" size={22} color={colors.text} />
+              </View>
+              <View style={styles.flex}>
+                <Text style={styles.name}>{t('Music sources')}</Text>
+                <Text style={styles.sub} numberOfLines={1}>
+                  {t('Jellyfin, Navidrome, Subsonic, and this device')}
+                </Text>
+              </View>
+              <Icon name="chevron-forward" size={18} color={colors.textMuted} />
+            </Pressable>
+            <Pressable
+              accessibilityRole="button"
               style={({ pressed }) => [styles.row, styles.add, pressed && { opacity: 0.6 }]}
               onPress={() =>
                 close(() => {

@@ -52,6 +52,8 @@ import type { DlAlbum } from '@/lib/downloadsDb';
 import { netTally, note, timed } from '@/lib/perfLog';
 import { oneAtATime } from '@/lib/oneAtATime';
 import { queryClient } from '@/lib/query';
+import { lookupBySong, storageSongKey } from '@/lib/mediaKey';
+import { serverProfileKey } from '@/lib/profileIdentity';
 import { primaryUrl } from '@/lib/serverUrls';
 import { isManualOffline } from '@/api/netGate';
 import { profileScopeId, useAuthStore } from './auth';
@@ -1068,6 +1070,20 @@ export function countSongs(files: Record<string, string>): number {
 }
 
 /**
+ * Resolves the local downloaded URI for a song using its collision-free
+ * `(serverKey, songId)` key while staying backwards compatible with bare
+ * `song.id` entries from the primary server.
+ */
+export function downloadedFileFor(
+  files: Record<string, string>,
+  song: { id: string; _serverKey?: string },
+): string | undefined {
+  const auth = useAuthStore.getState().auth;
+  const primaryKey = auth ? serverProfileKey(auth) : undefined;
+  return lookupBySong(files, song, primaryKey);
+}
+
+/**
  * A selector that works something out from `files` and does it again only when
  * they change. The store also changes with the progress of every download,
  * several times a second, and a list of thousands was walked each time.
@@ -1206,7 +1222,7 @@ export const useDownloads = create<DownloadsState>((set, get) => {
     const { files } = get();
     const { pending, done, total } = planDownload(
       songs,
-      (s) => (s.url ? null : !!files[s.id] || !!s.localUri),
+      (s) => (s.url ? null : !!downloadedFileFor(files, s) || !!s.localUri),
       about.total,
     );
     if (pending.length === 0) {
@@ -1332,7 +1348,16 @@ export const useDownloads = create<DownloadsState>((set, get) => {
         song: Song,
         { url, ext, bitRate: dlBitRate }: { url: string; ext: string; bitRate?: number },
       ): Promise<void> => {
-        const file = `${dir}files/${hashKey(song.id)}.${ext}`;
+        const primaryKey = serverProfileKey(auth);
+        const targetAuth = song._serverKey
+          ? (useAuthStore.getState().resolveAuthFor(song._serverKey) ?? auth)
+          : auth;
+        const songDir = serverDir(targetAuth);
+        const entryKey = storageSongKey(song.id, song._serverKey, primaryKey);
+        if (songDir !== dir) {
+          await FileSystem.makeDirectoryAsync(`${songDir}files/`, { intermediates: true }).catch(() => {});
+        }
+        const file = `${songDir}files/${hashKey(entryKey)}.${ext}`;
         const task = FileSystem.createDownloadResumable(url, file, {}, (p) => {
           if (p.totalBytesExpectedToWrite > 0) {
             const fraction = p.totalBytesWritten / p.totalBytesExpectedToWrite;
@@ -1354,14 +1379,14 @@ export const useDownloads = create<DownloadsState>((set, get) => {
           netTally('stream.view (download)', Number(header(res?.headers, 'content-length')) || 0);
           if (!res || res.status !== 200) throw new TransferError(`HTTP ${res?.status}`, res?.status);
           if (isErrorBody(res.headers)) throw new TransferError('error body, not audio', 200);
-          await cacheLyricsForDownload(auth, song, file);
+          await cacheLyricsForDownload(targetAuth, song, file);
           // The size comes from the response, which already counted it. Only
           // ask the file system when the server sent no length.
           const bytes = Number(header(res.headers, 'content-length')) || (await fileSize(file));
           // Each song is persisted on completion: if the app dies mid-album,
           // already downloaded items survive a restart.
           if (song.coverArt && !trackArt.has(song.coverArt)) uncovered.push(song);
-          await Db.addToCatalog(dir, {
+          await Db.addToCatalog(songDir, {
             songs: [
               toLocalSong(song, file, dlBitRate, bytes, song.coverArt ? trackArt.get(song.coverArt) : undefined),
             ],
@@ -1371,10 +1396,10 @@ export const useDownloads = create<DownloadsState>((set, get) => {
             // Another profile may be in by now, and this file is not its own.
             const mine = activeServerDir() === dir;
             return {
-              files: mine ? { ...st.files, [song.id]: file } : st.files,
+              files: mine ? { ...st.files, [entryKey]: file } : st.files,
               dlBitRates:
                 mine && dlBitRate != null
-                  ? { ...st.dlBitRates, [song.id]: dlBitRate }
+                  ? { ...st.dlBitRates, [entryKey]: dlBitRate }
                   : st.dlBitRates,
               active: cur
                 ? { ...st.active, [groupKey]: { ...cur, done: cur.done + 1, fraction: 0 } }
@@ -1757,6 +1782,8 @@ export const useDownloads = create<DownloadsState>((set, get) => {
       // every account's then, which put them all under the local profile.
       const active = activeServerDir();
       const dirs = active ? [active] : [];
+      const activeAuths = useAuthStore.getState().getActiveServerAuths();
+      const primaryKey = activeAuths[0] ? serverProfileKey(activeAuths[0]) : undefined;
       for (const dir of dirs) {
         // Two columns out of the database, not every song parsed out of a file.
         // Timed because offline this is on the way in: nothing is drawn until
@@ -1772,6 +1799,21 @@ export const useDownloads = create<DownloadsState>((set, get) => {
           } catch (e) {
             note(`downloads hydrate failed (try ${attempt}): ${e instanceof Error ? e.message : String(e)}`);
             if (attempt === 1) await new Promise((r) => setTimeout(r, 1000));
+          }
+        }
+      }
+      // Secondary active servers: store under collision-free `(serverKey, songId)` keys.
+      if (primaryKey && activeAuths.length > 1) {
+        for (const extra of activeAuths.slice(1)) {
+          const extraKey = serverProfileKey(extra);
+          const extraDir = serverDir(extra);
+          try {
+            const extraFiles = await Db.downloadedFiles(extraDir);
+            for (const [id, uri] of Object.entries(extraFiles)) {
+              files[storageSongKey(id, extraKey, primaryKey)] = uri;
+            }
+          } catch {
+            // Keep hydrating remaining servers even if one fails.
           }
         }
       }

@@ -182,6 +182,17 @@ export function AppDrawer() {
             <Pressable
               accessibilityRole="button"
               style={({ pressed }) => [styles.row, pressed && styles.pressed]}
+              onPress={() => navigateTo('/settings/sources')}
+            >
+              <Icon name="library-outline" size={22} color={colors.text} />
+              <Text style={styles.rowLabel} numberOfLines={1}>
+                {t('Music sources')}
+              </Text>
+            </Pressable>
+
+            <Pressable
+              accessibilityRole="button"
+              style={({ pressed }) => [styles.row, pressed && styles.pressed]}
               onPress={() => navigateTo('/settings/usb-exclusive')}
             >
               <Icon

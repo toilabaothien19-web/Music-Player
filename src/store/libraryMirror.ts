@@ -19,6 +19,7 @@
 import * as FileSystem from 'expo-file-system/legacy';
 import { create } from 'zustand';
 
+import * as Backend from '@/api/backend';
 import type { Album, Artist, Playlist, Song, Starred, SubsonicAuth } from '@/api/subsonic';
 import { hashKey } from '@/lib/localLibrary';
 import { whenIdle } from '@/lib/idle';
@@ -30,8 +31,22 @@ import {
   mirrorCoversInfo,
   type CoverWant,
 } from '@/lib/mirrorCovers';
+import { serverProfileKey } from '@/lib/profileIdentity';
+import { serverName } from '@/lib/serverLogo';
 import { primaryUrl } from '@/lib/serverUrls';
+import { mergeArtistsAcrossServers } from '@/lib/unifiedArtists';
 import { useAuthStore } from './auth';
+
+export interface ServerSyncStatus {
+  serverKey: string;
+  name: string;
+  state: 'idle' | 'syncing' | 'ok' | 'offline' | 'error';
+  lastSyncedAt?: number;
+  songCount?: number;
+  albumCount?: number;
+  artistCount?: number;
+  error?: string;
+}
 
 export type { AlbumDetail, ArtistDetail, PlaylistDetail } from '@/lib/mirrorDb';
 
@@ -261,8 +276,19 @@ export function flushMirror(): Promise<void> {
 interface MirrorState {
   /** Profile whose mirror is open (empty = none). */
   profile: string;
+  /** Per-server sync status keyed by `serverProfileKey`. */
+  serverStatus: Record<string, ServerSyncStatus>;
+  /** Bumped after parallel server sync writes new metadata. */
+  unifiedRevision: number;
   /** Opens the active profile's mirror, migrating its JSON the first time. */
   load: () => Promise<void>;
+  /** Syncs all enabled servers in parallel, keeping existing offline copies on failure. */
+  syncAllActiveServers: () => Promise<void>;
+  /** Unified local reads across active servers (and local/downloads when applicable). */
+  getUnifiedSongs: (sourceFilter?: string) => Promise<Song[]>;
+  getUnifiedAlbums: (sourceFilter?: string) => Promise<Album[]>;
+  getUnifiedArtists: (sourceFilter?: string) => Promise<Artist[]>;
+  getUnifiedPlaylists: (sourceFilter?: string) => Promise<Playlist[]>;
   saveStarred: (s: Starred) => void;
   savePlaylists: (list: Playlist[]) => void;
   savePlaylistDetail: (id: string, playlist: Playlist, songs: Song[]) => void;
@@ -310,8 +336,28 @@ interface MirrorState {
   albumIds: () => Promise<Set<string>>;
 }
 
+function activeTargetsForFilter(sourceFilter?: string): { auth: SubsonicAuth; key: string; dir: string; profile: string }[] {
+  const store = useAuthStore.getState();
+  const primary = store.auth;
+  if (!primary) return [];
+  if (sourceFilter === 'local') return [];
+  const all = store.offline
+    ? [primary]
+    : store.getActiveServerAuths();
+  const picked =
+    sourceFilter && sourceFilter !== 'all'
+      ? all.filter((a) => serverProfileKey(a) === sourceFilter)
+      : all;
+  return picked.map((a) => {
+    const p = pathsFor(a);
+    return { auth: a, key: serverProfileKey(a), dir: p.dir, profile: p.profile };
+  });
+}
+
 export const useLibraryMirror = create<MirrorState>((set, get) => ({
   profile: '',
+  serverStatus: {},
+  unifiedRevision: 0,
 
   load: async () => {
     const target = active();
@@ -327,6 +373,233 @@ export const useLibraryMirror = create<MirrorState>((set, get) => ({
     // offline (see `mirrorCovers`).
     await loadMirrorCovers(target.profile);
     set({ profile: target.profile });
+  },
+
+  syncAllActiveServers: async () => {
+    const { offline, getActiveServerAuths } = useAuthStore.getState();
+    const auths = offline ? [] : getActiveServerAuths();
+    if (auths.length === 0) return;
+
+    const initial: Record<string, ServerSyncStatus> = { ...get().serverStatus };
+    for (const a of auths) {
+      const key = serverProfileKey(a);
+      initial[key] = {
+        ...initial[key],
+        serverKey: key,
+        name: `${serverName(a.serverType)} · ${a.username}`,
+        state: 'syncing',
+        error: undefined,
+      };
+    }
+    set({ serverStatus: initial });
+
+    await Promise.allSettled(
+      auths.map(async (a) => {
+        const key = serverProfileKey(a);
+        const label = `${serverName(a.serverType)} · ${a.username}`;
+        const target = pathsFor(a);
+        try {
+          await Db.mirrorDb(target.dir, target.profile);
+          const [albumsRes, artistsRes, playlistsRes, genresRes, starredRes, randomRes] =
+            await Promise.allSettled([
+              Backend.getAlbumList(a, 'newest', 200),
+              Backend.getArtists(a),
+              Backend.getPlaylists(a),
+              Backend.getGenres(a),
+              Backend.getStarred(a),
+              Backend.getRandomSongs(a, 500),
+            ]);
+
+          const anyOk =
+            albumsRes.status === 'fulfilled' ||
+            artistsRes.status === 'fulfilled' ||
+            playlistsRes.status === 'fulfilled' ||
+            genresRes.status === 'fulfilled' ||
+            starredRes.status === 'fulfilled' ||
+            randomRes.status === 'fulfilled';
+
+          if (!anyOk) {
+            const firstErr = [albumsRes, artistsRes, playlistsRes, genresRes, starredRes, randomRes].find(
+              (r): r is PromiseRejectedResult => r.status === 'rejected',
+            );
+            throw firstErr?.reason ?? new Error('Server unreachable');
+          }
+
+          const songsBatch: Song[] = [];
+          if (starredRes.status === 'fulfilled') {
+            songsBatch.push(...starredRes.value.songs);
+            await Db.saveEntry(
+              target.dir,
+              target.profile,
+              'starred',
+              '',
+              starredRes.value,
+              starredRes.value.songs,
+            );
+          }
+          if (randomRes.status === 'fulfilled') {
+            songsBatch.push(...randomRes.value);
+          }
+          if (albumsRes.status === 'fulfilled') {
+            await Db.saveCatalog(target.dir, target.profile, 'albums', albumsRes.value, songsBatch);
+          }
+          if (artistsRes.status === 'fulfilled') {
+            await Db.saveCatalog(target.dir, target.profile, 'artists', artistsRes.value);
+          }
+          if (genresRes.status === 'fulfilled') {
+            await Db.saveCatalog(target.dir, target.profile, 'genres', genresRes.value);
+          }
+          if (playlistsRes.status === 'fulfilled') {
+            await Db.saveEntry(target.dir, target.profile, 'playlists', '', playlistsRes.value);
+          }
+
+          const storedSongs = await Db.allSongs(target.dir, target.profile).catch(() => []);
+          set((st) => ({
+            unifiedRevision: st.unifiedRevision + 1,
+            serverStatus: {
+              ...st.serverStatus,
+              [key]: {
+                serverKey: key,
+                name: label,
+                state: 'ok',
+                lastSyncedAt: Date.now(),
+                songCount: storedSongs.length,
+                albumCount: albumsRes.status === 'fulfilled' ? albumsRes.value.length : st.serverStatus[key]?.albumCount,
+                artistCount: artistsRes.status === 'fulfilled' ? artistsRes.value.length : st.serverStatus[key]?.artistCount,
+                error: undefined,
+              },
+            },
+          }));
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          set((st) => ({
+            serverStatus: {
+              ...st.serverStatus,
+              [key]: {
+                ...st.serverStatus[key],
+                serverKey: key,
+                name: label,
+                state: 'offline',
+                error: msg,
+              },
+            },
+          }));
+        }
+      }),
+    );
+  },
+
+  getUnifiedSongs: async (sourceFilter) => {
+    const out: Song[] = [];
+    const seen = new Set<string>();
+    const multi = useAuthStore.getState().getActiveServerAuths().length > 1;
+    const targets = activeTargetsForFilter(sourceFilter);
+    for (const target of targets) {
+      try {
+        const list = await Db.allSongs(target.dir, target.profile);
+        for (const s of list) {
+          const k = `${target.key}:${s.id}`;
+          if (seen.has(k)) continue;
+          seen.add(k);
+          out.push(
+            multi
+              ? { ...s, _serverKey: target.key, _sourceType: target.auth.serverType || 'subsonic' }
+              : s,
+          );
+        }
+      } catch {
+        // Keep reading remaining servers even if one mirror fails.
+      }
+    }
+    if (
+      useAuthStore.getState().includeLocalSource !== false &&
+      (sourceFilter === 'all' || !sourceFilter || sourceFilter === 'local')
+    ) {
+      try {
+        const localMod = await import('@/lib/localQueries');
+        const localSongs = await localMod.getSongList('server', 500, 0);
+        for (const s of localSongs) {
+          const k = `local:${s.id}`;
+          if (seen.has(k)) continue;
+          seen.add(k);
+          out.push(multi ? { ...s, _sourceType: 'local' } : s);
+        }
+      } catch {
+        // Local catalog may be empty or uninitialized.
+      }
+    }
+    return out;
+  },
+
+  getUnifiedAlbums: async (sourceFilter) => {
+    const out: Album[] = [];
+    const seen = new Set<string>();
+    const multi = useAuthStore.getState().getActiveServerAuths().length > 1;
+    const targets = activeTargetsForFilter(sourceFilter);
+    for (const target of targets) {
+      try {
+        const list = await Db.allAlbums(target.dir, target.profile);
+        for (const a of list) {
+          const k = `${target.key}:${a.id}`;
+          if (seen.has(k)) continue;
+          seen.add(k);
+          out.push(
+            multi
+              ? { ...a, _serverKey: target.key, _sourceType: target.auth.serverType || 'subsonic' }
+              : a,
+          );
+        }
+      } catch {
+        // ignore single mirror read error
+      }
+    }
+    return out;
+  },
+
+  getUnifiedArtists: async (sourceFilter) => {
+    const out: Artist[] = [];
+    const multi = useAuthStore.getState().getActiveServerAuths().length > 1;
+    const targets = activeTargetsForFilter(sourceFilter);
+    for (const target of targets) {
+      try {
+        const list = await Db.allArtists(target.dir, target.profile);
+        for (const a of list) {
+          out.push(
+            multi
+              ? { ...a, _serverKey: target.key, _sourceType: target.auth.serverType || 'subsonic' }
+              : a,
+          );
+        }
+      } catch {
+        // ignore single mirror read error
+      }
+    }
+    return multi ? mergeArtistsAcrossServers(out) : out;
+  },
+
+  getUnifiedPlaylists: async (sourceFilter) => {
+    const out: Playlist[] = [];
+    const seen = new Set<string>();
+    const multi = useAuthStore.getState().getActiveServerAuths().length > 1;
+    const targets = activeTargetsForFilter(sourceFilter);
+    for (const target of targets) {
+      try {
+        const list = (await Db.getPlaylists(target.dir, target.profile)) ?? [];
+        for (const p of list) {
+          const k = `${target.key}:${p.id}`;
+          if (seen.has(k)) continue;
+          seen.add(k);
+          out.push(
+            multi
+              ? { ...p, _serverKey: target.key, _sourceType: target.auth.serverType || 'subsonic' }
+              : p,
+          );
+        }
+      } catch {
+        // ignore single mirror read error
+      }
+    }
+    return out;
   },
 
   saveStarred: (starred) => {

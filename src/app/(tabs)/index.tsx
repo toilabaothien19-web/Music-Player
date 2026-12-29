@@ -52,6 +52,7 @@ import { NextEpisodeCard } from '@/components/NextEpisodeCard';
 import { PodcastEpisodeCard } from '@/components/PodcastEpisodeCard';
 import { RadioCard } from '@/components/RadioCard';
 import { SavedQueueCard } from '@/components/SavedQueueCard';
+import { SourceFilterBar } from '@/components/SourceFilterBar';
 import { WrappedCard } from '@/components/WrappedCard';
 import { TrackRow } from '@/components/TrackRow';
 import { useScreenBottomPadding } from '@/hooks/useScreenBottomPadding';
@@ -69,6 +70,8 @@ import { shelf, shelfStamp, type SavedQueueEntry } from '@/lib/savedQueues';
 import { refreshRadios } from '@/lib/radioBuild';
 import { requestSearchFocus } from '@/lib/tabOrigin';
 import { profileScopeId, useAuthStore } from '@/store/auth';
+import { serverProfileKey } from '@/lib/profileIdentity';
+import { matchesSourceFilter, useSourceFilter } from '@/store/sourceFilter';
 import { checkAutoUrlNow } from '@/store/autoUrl';
 import { useLastPlayed } from '@/store/lastPlayed';
 import { usePlayHistory } from '@/store/playHistory';
@@ -334,6 +337,8 @@ function AlbumSection({
   type: 'recent' | 'newest' | 'frequent' | 'random' | 'byYear';
 }) {
   const canFetch = useAuthStore((s) => !!s.auth || s.offline);
+  const sourceFilter = useSourceFilter((s) => s.source);
+  const primaryKey = useAuthStore((s) => (s.auth ? serverProfileKey(s.auth) : ''));
   const card = useShelfCard();
   const unwanted = useUnwantedKey();
   // What was played is history and not a suggestion: it stays whole.
@@ -345,10 +350,14 @@ function AlbumSection({
     enabled: canFetch,
   });
   const data = useMemo(
-    () => (filtered ? all?.filter(albumWanted).slice(0, SHELF_SIZE) : all),
+    () => {
+      const base = filtered ? all?.filter(albumWanted).slice(0, SHELF_SIZE) : all;
+      if (!base || sourceFilter === 'all') return base;
+      return base.filter((a) => matchesSourceFilter(a, sourceFilter, primaryKey));
+    },
     // `unwanted` changes with the ratings `albumWanted` reads.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [all, filtered, unwanted],
+    [all, filtered, unwanted, sourceFilter, primaryKey],
   );
 
   if (isLoading) {
@@ -584,12 +593,21 @@ function RandomSongsSection({ title }: { title: string }) {
  *  playlists), so it's not filtered like server-only ones. */
 function PlaylistsSection({ title }: { title: string }) {
   const canFetch = useAuthStore((s) => !!s.auth || s.offline);
+  const sourceFilter = useSourceFilter((s) => s.source);
+  const primaryKey = useAuthStore((s) => (s.auth ? serverProfileKey(s.auth) : ''));
   const card = useShelfCard();
-  const { data, isLoading } = useQuery({
+  const { data: all, isLoading } = useQuery({
     queryKey: ['playlists'],
     queryFn: () => getPlaylists(),
     enabled: canFetch,
   });
+  const data = useMemo(
+    () =>
+      !all || sourceFilter === 'all'
+        ? all
+        : all.filter((p) => matchesSourceFilter(p, sourceFilter, primaryKey)),
+    [all, sourceFilter, primaryKey],
+  );
 
   if (isLoading) {
     return (
@@ -787,6 +805,8 @@ const ARTIST_SIZE_WIDE = 165;
 /** Row of random artists (rediscovery). */
 function ArtistSection({ title, reshuffleKey }: { title: string; reshuffleKey: number }) {
   const canFetch = useAuthStore((s) => !!s.auth || s.offline);
+  const sourceFilter = useSourceFilter((s) => s.source);
+  const primaryKey = useAuthStore((s) => (s.auth ? serverProfileKey(s.auth) : ''));
   const { wide } = useScreenSize();
   const artistSize = wide ? ARTIST_SIZE_WIDE : ARTIST_SIZE;
   const { data, isLoading } = useQuery({
@@ -803,9 +823,12 @@ function ArtistSection({ title, reshuffleKey }: { title: string; reshuffleKey: n
   // leaves the others where they were.
   const dealt = useMemo(() => (data && reshuffleKey >= 0 ? shuffled(data) : []), [data, reshuffleKey]);
   const artists = useMemo(
-    () => dealt.filter(artistWanted).slice(0, 10),
+    () =>
+      dealt
+        .filter((a) => artistWanted(a) && matchesSourceFilter(a, sourceFilter, primaryKey))
+        .slice(0, 10),
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [dealt, unwanted],
+    [dealt, unwanted, sourceFilter, primaryKey],
   );
 
   if (isLoading) {
@@ -1362,6 +1385,7 @@ export default function HomeScreen() {
             );
           })}
         </ScrollView>
+        <SourceFilterBar />
         <HomeChips offline={offline} />
         {!offline && serverUnreachable ? (
           <Message

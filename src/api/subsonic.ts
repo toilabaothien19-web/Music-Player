@@ -229,6 +229,11 @@ export interface Song {
    * they were. See `getActiveServerAuths`.
    */
   _serverKey?: string;
+  /**
+   * Kind of that server (`jellyfin`, `navidrome`, `opensubsonic`, `subsonic`,
+   * `ampache`) or `local`. Absent in the single-server path, same as `_serverKey`.
+   */
+  _sourceType?: string;
 }
 
 /** Whether a song's `url` is a stream the phone may reach: radio yes, a
@@ -316,6 +321,8 @@ export interface Album {
   discTitles?: { disc: number; title: string; coverArt?: string }[];
   /** See `Song._serverKey`. Only set while several servers are active. */
   _serverKey?: string;
+  /** See `Song._sourceType`. */
+  _sourceType?: string;
 }
 
 /**
@@ -350,6 +357,10 @@ export interface Artist {
   userRating?: number;
   /** See `Song._serverKey`. Only set while several servers are active. */
   _serverKey?: string;
+  /** See `Song._sourceType`. */
+  _sourceType?: string;
+  /** Backing `(serverKey, artistId)` entries when merged across multiple servers. */
+  _mergedSources?: { id: string; serverKey: string }[];
 }
 
 export interface Playlist {
@@ -373,6 +384,8 @@ export interface Playlist {
   availableOffline?: boolean;
   /** See `Song._serverKey`. Only set while several servers are active. */
   _serverKey?: string;
+  /** See `Song._sourceType`. */
+  _sourceType?: string;
 }
 
 /** Generates a random salt in hexadecimal. */

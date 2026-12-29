@@ -5,6 +5,7 @@
  */
 import { profileScopeId, useAuthStore } from '@/store/auth';
 import { serverProfileKey } from '@/lib/profileIdentity';
+import { getMergedArtistSources, mergeArtistsAcrossServers } from '@/lib/unifiedArtists';
 import {
   getDownloadShelf,
   getDownloadsCatalog,
@@ -57,7 +58,7 @@ export function tagWithServer<T extends { id?: string }>(
   items: T[],
   serverKey: string,
   kind: string,
-): (T & { _serverKey: string })[] {
+): (T & { _serverKey: string; _sourceType?: string })[] {
   return items.map((item) => {
     if (item?.id) {
       seenServer.set(`${kind}:${item.id}`, serverKey);
@@ -68,7 +69,11 @@ export function tagWithServer<T extends { id?: string }>(
       seenServer.set(`cover:${coverArt}`, serverKey);
       seenServer.set(`any:${coverArt}`, serverKey);
     }
-    return { ...item, _serverKey: serverKey };
+    return {
+      ...item,
+      _serverKey: serverKey,
+      _sourceType: useAuthStore.getState().resolveAuthFor(serverKey)?.serverType || 'subsonic',
+    };
   });
 }
 
@@ -529,7 +534,9 @@ export function getArtists(): Promise<Subsonic.Artist[]> {
   const many = manyAuths();
   if (!many) return artistsOne(auth());
   return settled(many, (a) => artistsOne(a)).then((parts) =>
-    parts.flatMap(({ auth: a, value }) => tagWithServer(value, serverProfileKey(a), 'artist')),
+    mergeArtistsAcrossServers(
+      parts.flatMap(({ auth: a, value }) => tagWithServer(value, serverProfileKey(a), 'artist')),
+    ),
   );
 }
 
@@ -1142,6 +1149,50 @@ export function getArtist(
     return Local.getArtist(id);
   }
   const many = manyAuths();
+  const mergedRefs = many ? getMergedArtistSources(id) : undefined;
+  if (many && mergedRefs && mergedRefs.length > 1) {
+    const primaryKey = serverProfileKey(auth());
+    const mine = sameProfile();
+    return Promise.allSettled(
+      mergedRefs.map(async (ref) => {
+        const refAuth = useAuthStore.getState().resolveAuthFor(ref.serverKey);
+        if (!refAuth) throw new Error('Server unavailable');
+        const res = await Subsonic.getArtist(refAuth, ref.id);
+        return {
+          ref,
+          refAuth,
+          artist: tagWithServer([res.artist], ref.serverKey, 'artist')[0],
+          albums: tagWithServer(res.albums, ref.serverKey, 'album'),
+        };
+      }),
+    ).then((results) => {
+      const ok = results
+        .filter((r): r is PromiseFulfilledResult<{ ref: { id: string; serverKey: string }; refAuth: Subsonic.SubsonicAuth; artist: Subsonic.Artist & { _serverKey: string }; albums: (Subsonic.Album & { _serverKey: string })[] }> => r.status === 'fulfilled')
+        .map((r) => r.value);
+      if (ok.length === 0) {
+        const bad = results.find((r): r is PromiseRejectedResult => r.status === 'rejected');
+        throw bad?.reason ?? new Error('Artist unavailable');
+      }
+      const primaryEntry = ok.find((e) => e.ref.serverKey === primaryKey) ?? ok[0];
+      const albumMap = new Map<string, Subsonic.Album>();
+      for (const entry of ok) {
+        for (const al of entry.albums) {
+          albumMap.set(`${al._serverKey ?? ''}:${al.id}`, al);
+        }
+      }
+      const combinedAlbums = [...albumMap.values()];
+      const combinedArtist: Subsonic.Artist = {
+        ...primaryEntry.artist,
+        albumCount: combinedAlbums.length,
+        _mergedSources: mergedRefs,
+      };
+      if (mine() && primaryEntry.ref.serverKey === primaryKey) {
+        useLibraryMirror.getState().saveArtist(primaryEntry.artist.id, primaryEntry.artist, primaryEntry.albums);
+        void noteDownloadedArtist(primaryEntry.refAuth, primaryEntry.artist);
+      }
+      return { artist: combinedArtist, albums: combinedAlbums };
+    });
+  }
   const a = many ? authFor('artist', id, serverKey) : auth();
   const mine = sameProfile();
   const primaryKey = many ? serverProfileKey(auth()) : '';

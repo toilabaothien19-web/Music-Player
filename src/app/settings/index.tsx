@@ -28,6 +28,14 @@ const GROUPS: { key: Group; title: string }[] = [
   { key: 'app', title: 'App' },
 ];
 
+/** First destination under the profile card. `key` is what settings search reads. */
+const MUSIC_SOURCES = {
+  key: 'sources',
+  title: 'Music sources',
+  hint: 'Jellyfin, Navidrome, Subsonic, and this device',
+  icon: 'library-outline' as const,
+};
+
 /** The search box and the gap under it. */
 const SEARCH_H = 44 + spacing.md;
 
@@ -192,6 +200,7 @@ export default function SettingsScreen({ asTab = false }: { asTab?: boolean }) {
   const [query, setQuery] = useState('');
   // Only what this profile's index leads to.
   const roots = [
+    MUSIC_SOURCES.key,
     ...sections.map((s) => s.key),
     ...(auth ? ['profile', 'network', ...(offline ? [] : ['library'])] : []),
   ].join(',');
@@ -276,6 +285,28 @@ export default function SettingsScreen({ asTab = false }: { asTab?: boolean }) {
           <>
         <ProfileCard />
         <WrappedSettingsRow />
+        <Pressable
+          accessibilityRole="button"
+          style={({ pressed }) => [
+            settingsStyles.cardBox,
+            styles.sectionRow,
+            styles.groupRow,
+            { marginBottom: spacing.lg },
+            pressed && { backgroundColor: colors.cardHighlight },
+          ]}
+          onPress={() => router.push('/settings/sources')}
+        >
+          <View style={styles.iconTile}>
+            <Icon name={MUSIC_SOURCES.icon} size={20} color={colors.text} />
+          </View>
+          <View style={styles.flex}>
+            <Text style={styles.sectionRowTitle}>{t(MUSIC_SOURCES.title)}</Text>
+            <Text style={settingsStyles.rowDescription} numberOfLines={2}>
+              {t(MUSIC_SOURCES.hint)}
+            </Text>
+          </View>
+          <Icon name="chevron-forward" size={20} color={colors.textMuted} />
+        </Pressable>
 
         {GROUPS.map((g) => {
           const rows = sections.filter((s) => s.group === g.key);
