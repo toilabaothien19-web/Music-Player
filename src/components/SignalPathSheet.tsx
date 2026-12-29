@@ -10,10 +10,10 @@ import { type Song } from '@/api/subsonic';
 import Icon from '@/components/Icon';
 import { SheetModal } from '@/components/SheetModal';
 import { useAudioRoute } from '@/hooks/useAudioRoute';
-import { useT } from '@/i18n';
+import { type TFunction, useT } from '@/i18n';
 import { transcodeTarget, usbContainerFormat } from '@/lib/audioQuality';
 import { routeLook } from '@/lib/audioRouteTypes';
-import { useAudiophile } from '@/store/audiophile';
+import { dbToVolumePercent, useAudiophile } from '@/store/audiophile';
 import { useAuthStore } from '@/store/auth';
 import { useNetworkType } from '@/store/networkType';
 import { activeDefaultAudioSessionId, localSourceFor, usePlayerStore } from '@/store/player';
@@ -33,6 +33,27 @@ function serverHostLabel(serverUrl: string | undefined): string {
     return serverUrl.replace(/^https?:\/\//i, '').split('/')[0] || serverUrl;
   } catch {
     return serverUrl;
+  }
+}
+
+function localizeBlocker(t: TFunction, code: string): string {
+  switch (code) {
+    case 'EQ/DSP': return t('EQ/DSP');
+    case 'FIR Convolver': return t('FIR Convolver');
+    case 'BS2B Crossfeed': return t('BS2B Crossfeed');
+    case 'ReplayGain': return t('ReplayGain');
+    case 'Playback speed': return t('Playback speed');
+    case 'Digital volume': return t('Digital volume');
+    case 'Digital headroom': return t('Digital headroom');
+    case 'Channel balance': return t('Channel balance');
+    case 'Skip silence': return t('Skip silence');
+    case 'Crossfade': return t('Crossfade');
+    case 'TPDF dither': return t('TPDF dither');
+    case 'Resampling': return t('Resampling');
+    case 'Bit depth truncation': return t('Bit depth truncation');
+    case 'System mixer': return t('System mixer');
+    case 'Bit-Perfect disabled': return t('Bit-Perfect disabled');
+    default: return code;
   }
 }
 
@@ -126,6 +147,12 @@ export function SignalPathSheet({
     ? signalPath.sourceChannels
     : (song.channelCount ?? 2);
 
+  const outRate = isAudiophile ? (signalPath.outputSampleRate ?? 0) : 0;
+  const outBits = isAudiophile ? (signalPath.outputBitDepth ?? 0) : 0;
+  const outChannels = isAudiophile
+    ? ((signalPath.outputChannels ?? 0) > 0 ? signalPath.outputChannels : srcChannels)
+    : srcChannels;
+
   const sourceLocation = (() => {
     if (localUri) {
       return isAudiophile && signalPath.sourcePathOrServer
@@ -208,16 +235,97 @@ export function SignalPathSheet({
   const feedbackHz = signalPath.feedbackRateHz > 0
     ? signalPath.feedbackRateHz
     : signalPath.feedbackHz;
-  const volDb = isUsbActive ? signalPath.hardwareVolumeDb ?? hardwareVolumeDb : hardwareVolumeDb;
+  const volDb = isUsbActive ? (signalPath.hardwareVolumeDb ?? hardwareVolumeDb) : hardwareVolumeDb;
+  const volPct = dbToVolumePercent(volDb);
 
   const dspList = isAudiophile ? (signalPath.activeDspList ?? []) : [];
+  const blockers = isAudiophile ? (signalPath.bitPerfectBlockers ?? []) : [];
+
+  const decodingPrecisionLabel = !isAudiophile
+    ? t('System / Default pipeline')
+    : signalPath.decodingPrecision === 'Integer PCM'
+      ? t('Integer PCM')
+      : signalPath.decodingPrecision === '1-bit DSD'
+        ? t('1-bit DSD')
+        : t('64-bit Float');
+
+  const negStatus = isAudiophile ? (signalPath.formatNegotiationStatus || 'waiting') : 'fallback';
+  const negStatusLabel = negStatus === 'established'
+    ? t('Established')
+    : negStatus === 'fallback'
+      ? t('Fallback')
+      : t('Waiting');
+  const negStatusAccent: 'green' | 'amber' | undefined =
+    negStatus === 'established' ? 'green' : negStatus === 'fallback' ? 'amber' : undefined;
+
+  const rateMatchInfo: { text: string; accent?: 'green' | 'amber' } = (() => {
+    if (!isAudiophile || srcRate <= 0 || outRate <= 0) {
+      return { text: '—' };
+    }
+    if (srcRate === outRate) {
+      return {
+        text: t('Matched: {rate} Hz', { rate: outRate.toLocaleString() }),
+        accent: 'green',
+      };
+    }
+    return {
+      text: t('Resampled: {src} Hz → {out} Hz', {
+        src: srcRate.toLocaleString(),
+        out: outRate.toLocaleString(),
+      }),
+      accent: 'amber',
+    };
+  })();
+
+  const bitMatchInfo: { text: string; accent?: 'green' | 'amber' } = (() => {
+    if (!isAudiophile) return { text: '—' };
+    if (signalPath.isRawDsd || signalPath.decodingPrecision === '1-bit DSD') {
+      return { text: t('Direct DSD'), accent: 'green' };
+    }
+    if (srcBits <= 0 || outBits <= 0) return { text: '—' };
+    if (outBits > srcBits) {
+      return {
+        text: t('Container padded: {src}-bit source / {dac}-bit DAC', {
+          src: srcBits,
+          dac: outBits,
+        }),
+        accent: 'green',
+      };
+    }
+    if (outBits === srcBits) {
+      return { text: t('Matched: {bits}-bit', { bits: outBits }), accent: 'green' };
+    }
+    return {
+      text: t('Truncated: {src}-bit → {dac}-bit', { src: srcBits, dac: outBits }),
+      accent: 'amber',
+    };
+  })();
+
+  const dacFormatLabel =
+    isAudiophile && outRate > 0 && outBits > 0
+      ? t('{rate} Hz · {ch} ch · {bits}-bit', {
+          rate: outRate.toLocaleString(),
+          ch: outChannels,
+          bits: outBits,
+        })
+      : '—';
+
+  const mixerBypassed = isAudiophile && !!signalPath.systemMixerBypassed;
+  const volMapMode = signalPath.volumeMappingMode || (isUsbActive ? 'hardware_dac' : 'digital');
+  const systemVolumeText = !isAudiophile
+    ? t('Managed by Android mixer')
+    : volMapMode === 'fixed_100'
+      ? `${t('Fixed 100% (bypassed)')} · 100 / 100 · 0.0 dB`
+      : volMapMode === 'hardware_dac'
+        ? `${t('Mapped to DAC hardware volume')} · ${volPct} / 100 · ${volDb.toFixed(1)} dB`
+        : `${t('Digital volume')} · ${volPct} / 100 · ${volDb.toFixed(1)} dB`;
 
   return (
     <SheetModal
       visible={visible}
       onClosed={onClose}
       panEnabled={atTop}
-      maxSheetHeight="86%"
+      maxSheetHeight="88%"
     >
       {(close) => (
         <>
@@ -310,6 +418,39 @@ export function SignalPathSheet({
               accent={isAudiophile ? 'green' : undefined}
             />
             <TimelineRow
+              label={t('Decoding precision')}
+              value={decodingPrecisionLabel}
+              accent={
+                isAudiophile &&
+                (signalPath.decodingPrecision === 'Integer PCM' ||
+                  signalPath.decodingPrecision === '1-bit DSD')
+                  ? 'green'
+                  : undefined
+              }
+            />
+            <TimelineRow
+              label={t('Bit-Perfect requirements')}
+              value={
+                !isAudiophile
+                  ? t('Inactive')
+                  : bitPerfectReal
+                    ? t('Active (100% bypassed)')
+                    : t('Inactive')
+              }
+              accent={bitPerfectReal ? 'green' : isAudiophile ? 'amber' : undefined}
+            />
+            {isAudiophile && !bitPerfectReal && blockers.length > 0 ? (
+              <View style={styles.pillWrap}>
+                {blockers.map((item) => (
+                  <View key={item} style={[styles.dspPill, styles.blockerPill]}>
+                    <Text style={[styles.dspPillText, styles.accentAmber]}>
+                      {localizeBlocker(t, item)}
+                    </Text>
+                  </View>
+                ))}
+              </View>
+            ) : null}
+            <TimelineRow
               label={t('DSP mode')}
               value={
                 !isAudiophile
@@ -335,7 +476,59 @@ export function SignalPathSheet({
           </View>
         </View>
 
-        {/* Stage 3: Digital Signal Output */}
+        {/* Stage 3: Format Negotiation */}
+        <View style={styles.stageRow}>
+          <View style={styles.rail}>
+            <View
+              style={[
+                styles.node,
+                negStatus === 'established' && !isWarning
+                  ? styles.nodeGreen
+                  : negStatus === 'fallback' || isWarning
+                    ? styles.nodeAmber
+                    : styles.nodeNeutral,
+              ]}
+            >
+              <Icon
+                name="swap-horizontal-outline"
+                size={18}
+                color={
+                  negStatus === 'established' && !isWarning
+                    ? '#4ADE80'
+                    : negStatus === 'fallback' || isWarning
+                      ? '#FBBF24'
+                      : '#E5E7EB'
+                }
+              />
+            </View>
+            <View style={[styles.connector, { backgroundColor: lineColor }]} />
+          </View>
+          <View style={styles.card}>
+            <Text style={styles.cardTitle}>{t('Format negotiation')}</Text>
+            <TimelineRow
+              label={t('Status')}
+              value={negStatusLabel}
+              accent={negStatusAccent}
+            />
+            <TimelineRow
+              label={t('Sample rate match')}
+              value={rateMatchInfo.text}
+              accent={rateMatchInfo.accent}
+            />
+            <TimelineRow
+              label={t('Bit depth match')}
+              value={bitMatchInfo.text}
+              accent={bitMatchInfo.accent}
+            />
+            <TimelineRow
+              label={t('DAC format')}
+              value={dacFormatLabel}
+              accent={bitPerfectReal ? 'green' : undefined}
+            />
+          </View>
+        </View>
+
+        {/* Stage 4: Digital Signal Output */}
         <View style={styles.stageRow}>
           <View style={styles.rail}>
             <View style={[styles.node, nodeToneStyle]}>
@@ -355,14 +548,24 @@ export function SignalPathSheet({
             />
             <TimelineRow label={t('Output device')} value={outputDeviceName} />
             <TimelineRow
+              label={t('System mixer')}
+              value={mixerBypassed ? t('Bypassed') : t('Android mixer')}
+              accent={mixerBypassed ? 'green' : 'amber'}
+            />
+            <TimelineRow
+              label={t('System volume')}
+              value={systemVolumeText}
+              accent={isAudiophile && volMapMode !== 'digital' ? 'green' : undefined}
+            />
+            <TimelineRow
               label={t('Output format')}
               value={
-                isAudiophile && signalPath.outputSampleRate > 0
+                isAudiophile && outRate > 0
                   ? usbContainerFormat(
                       t,
-                      signalPath.outputSampleRate,
+                      outRate,
                       srcBits,
-                      signalPath.outputBitDepth,
+                      outBits,
                       bitPerfectReal,
                     ) || t('Managed by Android mixer')
                   : t('Managed by Android mixer')
@@ -377,7 +580,7 @@ export function SignalPathSheet({
                 />
                 <TimelineRow
                   label={t('Hardware volume')}
-                  value={`${volDb.toFixed(1)} dB`}
+                  value={`${volPct} / 100 · ${volDb.toFixed(1)} dB`}
                 />
                 <TimelineRow
                   label={t('URB errors')}
@@ -568,6 +771,11 @@ const styles = themed(() => ({
     paddingVertical: 2,
     borderRadius: radius.sm,
     backgroundColor: 'rgba(255,255,255,0.08)',
+  },
+  blockerPill: {
+    backgroundColor: 'rgba(245,158,11,0.14)',
+    borderWidth: 0.5,
+    borderColor: 'rgba(245,158,11,0.38)',
   },
   dspPillText: {
     color: '#D1D5DB',

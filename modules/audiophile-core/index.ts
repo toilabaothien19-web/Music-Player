@@ -51,6 +51,11 @@ export interface SignalPathInfo {
   dspStatus: string;
   bitPerfect: boolean;
   bitPerfectActive: boolean;
+  decodingPrecision: string;
+  bitPerfectBlockers: string[];
+  volumeMappingMode: 'hardware_dac' | 'fixed_100' | 'digital' | string;
+  systemMixerBypassed: boolean;
+  formatNegotiationStatus: 'established' | 'fallback' | 'waiting' | string;
   activePeqBands: number;
   activeDspList: string[];
   resampled: boolean;
@@ -59,6 +64,7 @@ export interface SignalPathInfo {
   outputBackend: string;
   outputSampleRate: number;
   outputBitDepth: number;
+  outputChannels: number;
   isDop: boolean;
   isRawDsd: boolean;
   feedbackHz: number;

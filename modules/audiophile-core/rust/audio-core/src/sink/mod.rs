@@ -64,6 +64,7 @@ pub struct NegotiatedFormat {
     pub is_dop: bool,
     pub is_bit_perfect: bool,
     pub backend_label: String,
+    pub device_name: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]

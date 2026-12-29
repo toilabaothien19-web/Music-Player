@@ -1025,6 +1025,23 @@ impl SignalStats {
         }
     }
 
+    /// Scans left-aligned 32-bit integer PCM peak in integer math without converting the stream to `f64`.
+    pub fn observe_i32(&mut self, samples: &[i32]) {
+        let mut max_abs: u32 = 0;
+        for &s in samples {
+            let a = s.unsigned_abs();
+            if a > max_abs {
+                max_abs = a;
+            }
+        }
+        if max_abs > 0 {
+            let peak = (max_abs as f64) / 2_147_483_648.0;
+            if peak > self.sample_peak_linear {
+                self.sample_peak_linear = peak;
+            }
+        }
+    }
+
     pub fn peak_dbfs(&self) -> f64 {
         if self.sample_peak_linear <= 1e-6 {
             -120.0
@@ -1324,6 +1341,18 @@ impl DspPipeline {
         }
         let after_silence = self.skip_silence.process_chunk(samples);
         self.speed_proc.process_chunk(after_silence)
+    }
+
+    /// Applies only digital volume attenuation (used when `bit_perfect == true`
+    /// but the user selected software digital volume below 0 dB).
+    pub fn apply_digital_volume_only(&self, samples: &mut [f64]) {
+        if self.config.digital_volume_db >= -0.05 {
+            return;
+        }
+        let gain = self.digital_vol_linear;
+        for s in samples.iter_mut() {
+            *s = (*s * gain).clamp(-1.0, 1.0);
+        }
     }
 
     /// Byte-level Bit-Perfect check: returns `true` if raw bytes must pass completely unmodified.

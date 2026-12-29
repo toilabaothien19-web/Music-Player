@@ -71,6 +71,11 @@ export interface SignalPathInfo {
   dspStatus: string;
   bitPerfect: boolean;
   bitPerfectActive: boolean;
+  decodingPrecision: string;
+  bitPerfectBlockers: string[];
+  volumeMappingMode: 'hardware_dac' | 'fixed_100' | 'digital' | string;
+  systemMixerBypassed: boolean;
+  formatNegotiationStatus: 'established' | 'fallback' | 'waiting' | string;
   activePeqBands: number;
   activeDspList: string[];
   resampled: boolean;
@@ -79,6 +84,7 @@ export interface SignalPathInfo {
   outputBackend: string;
   outputSampleRate: number;
   outputBitDepth: number;
+  outputChannels: number;
   isDop: boolean;
   isRawDsd: boolean;
   feedbackHz: number;
@@ -315,6 +321,12 @@ function loadAudiophileNative(): NativeAudiophileCore | null {
 
 export const audiophileNative = loadAudiophileNative();
 
+/** Maps DAC attenuation in dB (`-60..0`) to a `0..100` integer percentage (matches Kotlin). */
+export function dbToVolumePercent(db: number): number {
+  const clamped = Math.max(-60, Math.min(0, db));
+  return Math.round(((clamped + 60) / 60) * 100);
+}
+
 const EMPTY_SIGNAL_PATH: SignalPathInfo = {
   sourceFormat: 'Idle',
   sourceCodec: 'Idle',
@@ -327,6 +339,11 @@ const EMPTY_SIGNAL_PATH: SignalPathInfo = {
   dspStatus: 'Bit-Perfect Bypass (100% DSP Off)',
   bitPerfect: true,
   bitPerfectActive: false,
+  decodingPrecision: 'Integer PCM',
+  bitPerfectBlockers: [],
+  volumeMappingMode: 'digital',
+  systemMixerBypassed: false,
+  formatNegotiationStatus: 'waiting',
   activePeqBands: 0,
   activeDspList: [],
   resampled: false,
@@ -335,6 +352,7 @@ const EMPTY_SIGNAL_PATH: SignalPathInfo = {
   outputBackend: '—',
   outputSampleRate: 0,
   outputBitDepth: 0,
+  outputChannels: 0,
   isDop: false,
   isRawDsd: false,
   feedbackHz: 0,
@@ -986,18 +1004,27 @@ export const useAudiophile = create<AudiophileState>((set, get) => ({
     const mode = get().volumeControlMode;
     const clamped = Math.max(-96, Math.min(0, Math.round(db * 2) / 2));
     if (mode === 'fixed_100') {
-      set({ hardwareVolumeDb: 0 });
+      set((s) => ({
+        hardwareVolumeDb: 0,
+        signalPath: { ...s.signalPath, hardwareVolumeDb: 0 },
+      }));
       audiophileNative?.setHardwareVolume(0);
       audiophileNative?.setDigitalVolume(0);
       return;
     }
     if (mode === 'digital') {
-      set({ hardwareVolumeDb: clamped });
+      set((s) => ({
+        hardwareVolumeDb: clamped,
+        signalPath: { ...s.signalPath, hardwareVolumeDb: clamped },
+      }));
       audiophileNative?.setHardwareVolume(0);
       audiophileNative?.setDigitalVolume(clamped);
       return;
     }
-    set({ hardwareVolumeDb: clamped });
+    set((s) => ({
+      hardwareVolumeDb: clamped,
+      signalPath: { ...s.signalPath, hardwareVolumeDb: clamped },
+    }));
     audiophileNative?.setDigitalVolume(0);
     audiophileNative?.setHardwareVolume(clamped);
   },

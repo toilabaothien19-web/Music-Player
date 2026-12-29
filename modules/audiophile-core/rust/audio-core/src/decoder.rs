@@ -87,6 +87,8 @@ impl TrackFormat {
 /// Decoded chunk pushed from the decoder thread to the audio output thread via lock-free ring buffer.
 #[derive(Debug, Clone)]
 pub enum DecodedChunk {
+    /// Interleaved left-aligned 32-bit signed integer PCM for pure bit-perfect bypass.
+    PcmI32(Vec<i32>),
     /// Interleaved 64-bit float PCM (`[-1.0, 1.0]`).
     PcmF64(Vec<f64>),
     /// Interleaved raw MSB-first 1-bit DSD bytes (1 byte per channel per slot).
@@ -706,68 +708,138 @@ impl OpenTrack {
                     Err(e) => return Err(format!("Decode error: {e}")),
                 };
 
-                let mut samples = audio_buf_to_interleaved_f64(decoded);
-                if !samples.is_empty() {
-                    let ch = self.info.channels.max(1) as usize;
-                    let frames = (samples.len() / ch) as u64;
-                    if let Some(end_ms) = self.cue_end_ms {
-                        let max_frames = end_ms.saturating_sub(self.cue_start_ms)
-                            * (self.info.sample_rate.max(1) as u64)
-                            / 1000;
-                        if self.emitted_frames >= max_frames {
-                            return Ok(None);
+                let chunk = audio_buf_to_decoded_chunk(decoded);
+                let ch = self.info.channels.max(1) as usize;
+                match chunk {
+                    DecodedChunk::PcmI32(mut samples) if !samples.is_empty() => {
+                        let frames = (samples.len() / ch) as u64;
+                        if let Some(end_ms) = self.cue_end_ms {
+                            let max_frames = end_ms.saturating_sub(self.cue_start_ms)
+                                * (self.info.sample_rate.max(1) as u64)
+                                / 1000;
+                            if self.emitted_frames >= max_frames {
+                                return Ok(None);
+                            }
+                            let allowed = (max_frames - self.emitted_frames).min(frames) as usize;
+                            samples.truncate(allowed * ch);
+                            self.emitted_frames = self.emitted_frames.saturating_add(allowed as u64);
+                        } else {
+                            self.emitted_frames = self.emitted_frames.saturating_add(frames);
                         }
-                        let allowed = (max_frames - self.emitted_frames).min(frames) as usize;
-                        samples.truncate(allowed * ch);
-                        self.emitted_frames = self.emitted_frames.saturating_add(allowed as u64);
-                    } else {
-                        self.emitted_frames = self.emitted_frames.saturating_add(frames);
+                        return Ok(Some(DecodedChunk::PcmI32(samples)));
                     }
-                    return Ok(Some(DecodedChunk::PcmF64(samples)));
+                    DecodedChunk::PcmF64(mut samples) if !samples.is_empty() => {
+                        let frames = (samples.len() / ch) as u64;
+                        if let Some(end_ms) = self.cue_end_ms {
+                            let max_frames = end_ms.saturating_sub(self.cue_start_ms)
+                                * (self.info.sample_rate.max(1) as u64)
+                                / 1000;
+                            if self.emitted_frames >= max_frames {
+                                return Ok(None);
+                            }
+                            let allowed = (max_frames - self.emitted_frames).min(frames) as usize;
+                            samples.truncate(allowed * ch);
+                            self.emitted_frames = self.emitted_frames.saturating_add(allowed as u64);
+                        } else {
+                            self.emitted_frames = self.emitted_frames.saturating_add(frames);
+                        }
+                        return Ok(Some(DecodedChunk::PcmF64(samples)));
+                    }
+                    _ => {}
                 }
             },
         }
     }
 }
 
-fn audio_buf_to_interleaved_f64(buf: AudioBufferRef<'_>) -> Vec<f64> {
+/// Converts interleaved left-aligned 32-bit signed PCM into normalized `f64` (`[-1.0, 1.0)`).
+pub fn pcm_i32_to_f64(samples: &[i32]) -> Vec<f64> {
+    samples
+        .iter()
+        .map(|&s| (s as f64) / 2_147_483_648.0)
+        .collect()
+}
+
+#[inline]
+fn s24_inner_to_i32(val: i32) -> i32 {
+    val.wrapping_shl(8)
+}
+
+#[inline]
+fn s16_to_i32(val: i16) -> i32 {
+    (val as i32).wrapping_shl(16)
+}
+
+#[inline]
+fn s8_to_i32(val: i8) -> i32 {
+    (val as i32).wrapping_shl(24)
+}
+
+#[inline]
+fn u32_to_i32(val: u32) -> i32 {
+    (val ^ 0x8000_0000) as i32
+}
+
+#[inline]
+fn u24_inner_to_i32(val: u32) -> i32 {
+    ((val ^ 0x0080_0000) as i32).wrapping_shl(8)
+}
+
+#[inline]
+fn u16_to_i32(val: u16) -> i32 {
+    ((val ^ 0x8000) as i16 as i32).wrapping_shl(16)
+}
+
+#[inline]
+fn u8_to_i32(val: u8) -> i32 {
+    ((val ^ 0x80) as i8 as i32).wrapping_shl(24)
+}
+
+fn audio_buf_to_decoded_chunk(buf: AudioBufferRef<'_>) -> DecodedChunk {
     let spec = *buf.spec();
     let ch = spec.channels.count();
     let frames = buf.frames();
-    let mut out = Vec::with_capacity(frames * ch);
 
-    macro_rules! convert {
+    macro_rules! convert_i32 {
         ($b:expr, $conv:expr) => {{
+            let mut out = Vec::with_capacity(frames * ch);
             for f in 0..frames {
                 for c in 0..ch {
                     out.push($conv($b.chan(c)[f]));
                 }
             }
+            DecodedChunk::PcmI32(out)
+        }};
+    }
+
+    macro_rules! convert_f64 {
+        ($b:expr, $conv:expr) => {{
+            let mut out = Vec::with_capacity(frames * ch);
+            for f in 0..frames {
+                for c in 0..ch {
+                    out.push($conv($b.chan(c)[f]));
+                }
+            }
+            DecodedChunk::PcmF64(out)
         }};
     }
 
     match buf {
-        AudioBufferRef::F64(b) => convert!(b, |s: f64| s),
-        AudioBufferRef::F32(b) => convert!(b, |s: f32| s as f64),
-        AudioBufferRef::S32(b) => convert!(b, |s: i32| (s as f64) / 2_147_483_648.0),
-        AudioBufferRef::S24(b) => convert!(b, |s: symphonia::core::sample::i24| {
-            (s.inner() as f64) / 8_388_608.0
-        }),
-        AudioBufferRef::S16(b) => convert!(b, |s: i16| (s as f64) / 32_768.0),
-        AudioBufferRef::S8(b) => convert!(b, |s: i8| (s as f64) / 128.0),
-        AudioBufferRef::U32(b) => {
-            convert!(b, |s: u32| ((s as f64) - 2_147_483_648.0) / 2_147_483_648.0)
+        AudioBufferRef::F64(b) => convert_f64!(b, |s: f64| s),
+        AudioBufferRef::F32(b) => convert_f64!(b, |s: f32| s as f64),
+        AudioBufferRef::S32(b) => convert_i32!(b, |s: i32| s),
+        AudioBufferRef::S24(b) => {
+            convert_i32!(b, |s: symphonia::core::sample::i24| s24_inner_to_i32(s.inner()))
         }
+        AudioBufferRef::S16(b) => convert_i32!(b, s16_to_i32),
+        AudioBufferRef::S8(b) => convert_i32!(b, s8_to_i32),
+        AudioBufferRef::U32(b) => convert_i32!(b, u32_to_i32),
         AudioBufferRef::U24(b) => {
-            convert!(b, |s: symphonia::core::sample::u24| {
-                ((s.inner() as f64) - 8_388_608.0) / 8_388_608.0
-            })
+            convert_i32!(b, |s: symphonia::core::sample::u24| u24_inner_to_i32(s.inner()))
         }
-        AudioBufferRef::U16(b) => convert!(b, |s: u16| ((s as f64) - 32_768.0) / 32_768.0),
-        AudioBufferRef::U8(b) => convert!(b, |s: u8| ((s as f64) - 128.0) / 128.0),
+        AudioBufferRef::U16(b) => convert_i32!(b, u16_to_i32),
+        AudioBufferRef::U8(b) => convert_i32!(b, u8_to_i32),
     }
-
-    out
 }
 
 /// Lock-free ring buffer channel pair for decoupling decoder thread from real-time sink thread.
@@ -884,6 +956,87 @@ pub fn spawn_decoder_thread(
                 }
 
                 match current.next_chunk() {
+                    Ok(Some(DecodedChunk::PcmI32(i32_samples))) if fading_next.is_none() => {
+                        let ch = current.info.channels.max(1) as usize;
+                        let frames = i32_samples.len() / ch;
+                        played_frames = played_frames.saturating_add(frames as u64);
+                        if !push_blocking(
+                            &mut producer,
+                            &stop_flag,
+                            DecodedChunk::PcmI32(i32_samples),
+                        ) {
+                            return;
+                        }
+                    }
+                    Ok(Some(DecodedChunk::PcmI32(i32_samples))) => {
+                        let mut samples = pcm_i32_to_f64(&i32_samples);
+                        let ch = current.info.channels.max(1) as usize;
+                        let frames = samples.len() / ch;
+                        played_frames = played_frames.saturating_add(frames as u64);
+
+                        if let Some(next) = fading_next.as_mut() {
+                            while next_carry.len() < samples.len() {
+                                match next.next_chunk() {
+                                    Ok(Some(DecodedChunk::PcmF64(nb))) => {
+                                        next_carry.extend_from_slice(&nb);
+                                    }
+                                    Ok(Some(DecodedChunk::PcmI32(nb))) => {
+                                        next_carry.extend(pcm_i32_to_f64(&nb));
+                                    }
+                                    _ => break,
+                                }
+                            }
+                            let avail_frames = (next_carry.len() / ch).min(frames);
+                            for f in 0..avail_frames {
+                                let t = (fade_done_frames as f64 / fade_total_frames.max(1) as f64)
+                                    .clamp(0.0, 1.0);
+                                let gain_out = (1.0 - t).sqrt();
+                                let gain_in = t.sqrt();
+                                for c in 0..ch {
+                                    let idx = f * ch + c;
+                                    samples[idx] =
+                                        samples[idx] * gain_out + next_carry[idx] * gain_in;
+                                }
+                                fade_done_frames = fade_done_frames.saturating_add(1);
+                            }
+                            if avail_frames > 0 {
+                                next_carry.drain(0..avail_frames * ch);
+                            }
+
+                            if !push_blocking(
+                                &mut producer,
+                                &stop_flag,
+                                DecodedChunk::PcmF64(samples),
+                            ) {
+                                return;
+                            }
+
+                            if fade_done_frames >= fade_total_frames {
+                                let next_owned = fading_next.take().unwrap();
+                                let boundary = DecodedChunk::TrackBoundary {
+                                    new_format: next_owned.info.clone(),
+                                    requires_clock_reconfig: false,
+                                };
+                                if !push_blocking(&mut producer, &stop_flag, boundary) {
+                                    return;
+                                }
+                                if !next_carry.is_empty() {
+                                    let carry = std::mem::take(&mut next_carry);
+                                    if !push_blocking(
+                                        &mut producer,
+                                        &stop_flag,
+                                        DecodedChunk::PcmF64(carry),
+                                    ) {
+                                        return;
+                                    }
+                                }
+                                played_frames = fade_done_frames;
+                                fade_done_frames = 0;
+                                fade_total_frames = 0;
+                                current = next_owned;
+                            }
+                        }
+                    }
                     Ok(Some(DecodedChunk::PcmF64(mut samples))) => {
                         let ch = current.info.channels.max(1) as usize;
                         let frames = samples.len() / ch;
@@ -894,6 +1047,9 @@ pub fn spawn_decoder_thread(
                                 match next.next_chunk() {
                                     Ok(Some(DecodedChunk::PcmF64(nb))) => {
                                         next_carry.extend_from_slice(&nb);
+                                    }
+                                    Ok(Some(DecodedChunk::PcmI32(nb))) => {
+                                        next_carry.extend(pcm_i32_to_f64(&nb));
                                     }
                                     _ => break,
                                 }
@@ -1200,5 +1356,34 @@ mod tests {
             assert_eq!(err.code, expected_code);
             let _ = srv.join();
         }
+    }
+
+    #[test]
+    fn integer_pcm_left_aligned_i32_is_bit_exact() {
+        // S16
+        assert_eq!(s16_to_i32(32_767), 0x7FFF_0000);
+        assert_eq!(s16_to_i32(-32_768), i32::MIN);
+        assert_eq!(s16_to_i32(1), 0x0001_0000);
+        assert_eq!(s16_to_i32(-1), -0x0001_0000);
+
+        // S24
+        assert_eq!(s24_inner_to_i32(0x007F_FFFF), 0x7FFF_FF00);
+        assert_eq!(s24_inner_to_i32(-0x0080_0000), i32::MIN);
+        assert_eq!(s24_inner_to_i32(0), 0);
+
+        // S8
+        assert_eq!(s8_to_i32(127), 0x7F00_0000);
+        assert_eq!(s8_to_i32(-128), i32::MIN);
+
+        // U32 / U24 / U16 / U8
+        assert_eq!(u32_to_i32(0xFFFF_FFFF), i32::MAX);
+        assert_eq!(u32_to_i32(0x0000_0000), i32::MIN);
+        assert_eq!(u24_inner_to_i32(0x00FF_FFFF), 0x7FFF_FF00);
+        assert_eq!(u24_inner_to_i32(0x0000_0000), i32::MIN);
+        assert_eq!(u16_to_i32(0xFFFF), 0x7FFF_0000);
+        assert_eq!(u16_to_i32(0x0000), i32::MIN);
+        assert_eq!(u8_to_i32(0xFF), 0x7F00_0000);
+        assert_eq!(u8_to_i32(0x00), i32::MIN);
+        assert_eq!(u8_to_i32(0x80), 0);
     }
 }

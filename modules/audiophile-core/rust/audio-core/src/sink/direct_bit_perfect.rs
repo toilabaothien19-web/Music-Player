@@ -42,14 +42,20 @@ impl AudioSink for DirectBitPerfectSink {
                 return Err("DirectAudioTrackBridge failed to open AudioTrack".to_string());
             }
             let is_bit_perfect_active = bp == 2;
+            let actual_bits = crate::jni_bridge::direct_audio_track_bit_depth();
+            let actual_dev = crate::jni_bridge::direct_audio_track_device_name();
             self.sample_rate = cfg.sample_rate;
             self.channels = cfg.channels;
-            self.bit_depth = cfg.bit_depth;
+            self.bit_depth = if actual_bits > 0 {
+                actual_bits as u8
+            } else {
+                cfg.bit_depth
+            };
             self.opened = true;
             let label = match bp {
-                2 => "Android 14+ Bit-Perfect",
+                2 => "Android 14+ Bit-Perfect (USB HAL)",
                 1 => "Android Direct PCM",
-                _ => "AudioTrack (Direct Fallback)",
+                _ => "AudioTrack (Fallback)",
             };
             Ok(NegotiatedFormat {
                 sample_rate: self.sample_rate,
@@ -59,6 +65,11 @@ impl AudioSink for DirectBitPerfectSink {
                 is_dop: false,
                 is_bit_perfect: is_bit_perfect_active,
                 backend_label: label.to_string(),
+                device_name: if actual_dev.is_empty() {
+                    None
+                } else {
+                    Some(actual_dev)
+                },
             })
         }
         #[cfg(not(target_os = "android"))]
@@ -74,7 +85,8 @@ impl AudioSink for DirectBitPerfectSink {
                 is_raw_dsd: false,
                 is_dop: false,
                 is_bit_perfect: false,
-                backend_label: "Android Direct (Host Stub)".to_string(),
+                backend_label: "AudioTrack (Fallback)".to_string(),
+                device_name: None,
             })
         }
     }
