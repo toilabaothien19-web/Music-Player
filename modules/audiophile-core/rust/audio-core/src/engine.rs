@@ -29,7 +29,7 @@ use crate::sink::oboe::{OboeBackendPreference, OboeSink};
 use crate::sink::usb_exclusive::{UsbExclusiveConfig, UsbExclusiveSink};
 use crate::sink::{AudioSink, NegotiatedFormat, OutputMode, SinkTelemetry, StreamConfig};
 
-const MAX_RECENT_LOGS: usize = 30;
+const MAX_RECENT_LOGS: usize = 80;
 const STALL_TIMEOUT: Duration = Duration::from_secs(15);
 
 fn note_latest_play_seq(cell: &AtomicU64, seq: u64) {
@@ -727,6 +727,12 @@ impl AudioEngine {
             if let Ok(mut slot) = g.next_track.lock() {
                 *slot = None;
             }
+        }
+    }
+
+    pub fn append_log(&self, line: String) {
+        if let Ok(mut g) = self.inner.lock() {
+            push_log(&mut g, line);
         }
     }
 
@@ -1742,7 +1748,9 @@ impl AudioEngine {
         let is_usb_exclusive = g.usb_conn.is_some()
             && matches!(g.output_mode, OutputMode::Auto | OutputMode::UsbExclusive);
         let system_mixer_bypassed = is_usb_exclusive
-            || neg.map(|n| n.system_mixer_bypassed).unwrap_or(false);
+            || g.telemetry
+                .system_mixer_bypassed
+                .unwrap_or_else(|| neg.map(|n| n.system_mixer_bypassed).unwrap_or(false));
 
         let bit_perfect_blockers = compute_bit_perfect_blockers(
             &g.dsp_config,
@@ -1793,7 +1801,7 @@ impl AudioEngine {
                 }
             } else if g.output_mode == OutputMode::AndroidDirect {
                 if let Some(n) = neg {
-                    if n.is_bit_perfect {
+                    if n.is_bit_perfect && system_mixer_bypassed {
                         "ANDROID 14+ BIT-PERFECT (USB HAL)".to_string()
                     } else if n.backend_label.contains("Fallback") {
                         "AUDIOTRACK (FALLBACK)".to_string()
@@ -1810,7 +1818,7 @@ impl AudioEngine {
             match g.output_mode {
                 OutputMode::AndroidDirect => {
                     if let Some(n) = neg {
-                        if n.is_bit_perfect {
+                        if n.is_bit_perfect && system_mixer_bypassed {
                             "ANDROID 14+ BIT-PERFECT (USB HAL)".to_string()
                         } else if n.backend_label.contains("Fallback") {
                             "AUDIOTRACK (FALLBACK)".to_string()
@@ -1841,17 +1849,16 @@ impl AudioEngine {
             }
         };
 
-        let output_device_name = if let Some(usb) = &g.usb_conn {
-            if matches!(g.output_mode, OutputMode::Auto | OutputMode::UsbExclusive) {
-                usb.device_name.clone()
-            } else {
-                neg.and_then(|n| n.device_name.clone())
-                    .or_else(|| neg.map(|n| n.backend_label.clone()))
-                    .unwrap_or_else(|| "—".to_string())
-            }
+        let output_device_name = if is_usb_exclusive {
+            g.usb_conn
+                .as_ref()
+                .map(|usb| usb.device_name.clone())
+                .unwrap_or_else(|| "—".to_string())
         } else {
-            neg.and_then(|n| n.device_name.clone())
-                .or_else(|| neg.map(|n| n.backend_label.clone()))
+            g.telemetry
+                .device_name
+                .clone()
+                .or_else(|| neg.and_then(|n| n.device_name.clone()))
                 .unwrap_or_else(|| "—".to_string())
         };
 

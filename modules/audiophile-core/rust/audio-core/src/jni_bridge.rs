@@ -274,6 +274,15 @@ mod android {
         })
     }
 
+    pub fn direct_audio_track_mixer_bypassed() -> bool {
+        with_bridge(false, |env, cls| {
+            let local = env.new_local_ref(cls.as_obj())?;
+            let cls_obj = JClass::from(local);
+            let res = env.call_static_method(cls_obj, "directMixerBypassed", "()Z", &[])?;
+            Ok(res.z().unwrap_or(false))
+        })
+    }
+
     pub fn compat_audio_track_session_id() -> i32 {
         with_bridge(-1, |env, cls| {
             let local = env.new_local_ref(cls.as_obj())?;
@@ -812,6 +821,18 @@ mod android {
             }
         }
         rebound
+    }
+
+    #[no_mangle]
+    pub extern "system" fn Java_expo_modules_audiophilecore_NativeAudioCore_nativeAppendDiagnosticLog(
+        mut env: JNIEnv,
+        _class: JClass,
+        line: JString,
+    ) {
+        let msg = get_string(&mut env, line);
+        if !msg.is_empty() {
+            engine().append_log(msg);
+        }
     }
 }
 

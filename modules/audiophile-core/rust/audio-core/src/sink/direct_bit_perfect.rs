@@ -127,9 +127,22 @@ impl AudioSink for DirectBitPerfectSink {
         let audio_session_id = crate::jni_bridge::direct_audio_track_session_id();
         #[cfg(not(target_os = "android"))]
         let audio_session_id = -1;
+        #[cfg(target_os = "android")]
+        let device_name = {
+            let dev = crate::jni_bridge::direct_audio_track_device_name();
+            if dev.is_empty() { None } else { Some(dev) }
+        };
+        #[cfg(not(target_os = "android"))]
+        let device_name = None;
+        #[cfg(target_os = "android")]
+        let system_mixer_bypassed = Some(crate::jni_bridge::direct_audio_track_mixer_bypassed());
+        #[cfg(not(target_os = "android"))]
+        let system_mixer_bypassed = Some(false);
         SinkTelemetry {
             feedback_hz: self.sample_rate as f64,
             audio_session_id,
+            device_name,
+            system_mixer_bypassed,
             ..Default::default()
         }
     }

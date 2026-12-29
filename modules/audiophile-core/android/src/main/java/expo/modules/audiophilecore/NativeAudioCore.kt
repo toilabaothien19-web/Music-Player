@@ -188,6 +188,24 @@ object NativeAudioCore {
   }
 
   @JvmStatic
+  fun directMixerBypassed(): Boolean {
+    return try {
+      directBridge?.actualSystemMixerBypassed() ?: false
+    } catch (_: Throwable) {
+      false
+    }
+  }
+
+  fun appendDiagnosticLog(line: String) {
+    if (!isLoaded) return
+    try {
+      nativeAppendDiagnosticLog(line)
+    } catch (_: Throwable) {
+      // Never break audio routing if diagnostic logging fails.
+    }
+  }
+
+  @JvmStatic
   fun compatSessionId(): Int {
     return try {
       compatBridge.audioSessionId()
@@ -254,4 +272,5 @@ object NativeAudioCore {
   @JvmStatic external fun nativeWriteAudioTags(path: String, payloadJson: String): String
   @JvmStatic external fun nativeSaveSiblingLrc(audioPath: String, lrcText: String): String
   @JvmStatic external fun nativeRebindKernelUsbDriver(fd: Int, interfaces: IntArray): Int
+  @JvmStatic external fun nativeAppendDiagnosticLog(line: String)
 }
