@@ -66,6 +66,78 @@ fn is_fatal_usb_errno(errno: Option<i32>) -> bool {
     matches!(errno, Some(e) if e == libc::ENODEV || e == libc::ESHUTDOWN)
 }
 
+/// Compacts a pending sample/byte buffer once enough prefix elements have been consumed
+/// or when all buffered elements are drained.
+fn compact_pending_vec<T>(buf: &mut Vec<T>, read_off: &mut usize, min_drain_elems: usize) {
+    if *read_off >= buf.len() {
+        buf.clear();
+        *read_off = 0;
+    } else if *read_off > 0 && (*read_off >= min_drain_elems || *read_off * 2 >= buf.len()) {
+        buf.drain(..*read_off);
+        *read_off = 0;
+    }
+}
+
+/// Plans exactly `n_pkts` full isochronous packets without mutating the live `FeedbackTracker`.
+///
+/// Returns `None` when `avail_frames` is smaller than the full URB demand so callers hold
+/// residual frames in `pending_pcm` instead of emitting runt packets or partial URBs.
+fn plan_pcm_urb_packets(
+    tracker: Option<&FeedbackTracker>,
+    n_pkts: usize,
+    max_frames: usize,
+    buf_cap_frames: usize,
+    avail_frames: usize,
+) -> Option<(Vec<usize>, usize, Option<FeedbackTracker>)> {
+    if n_pkts == 0 || max_frames == 0 || buf_cap_frames == 0 {
+        return None;
+    }
+    let mut probe = tracker.cloned();
+    let mut pkt_frames = Vec::with_capacity(n_pkts);
+    let mut total = 0usize;
+    for _ in 0..n_pkts {
+        let want = probe
+            .as_mut()
+            .map(|t| t.next_packet_frames())
+            .unwrap_or(max_frames);
+        let frames = want.clamp(1, max_frames);
+        total = total.saturating_add(frames);
+        if total > buf_cap_frames || total > avail_frames {
+            return None;
+        }
+        pkt_frames.push(frames);
+    }
+    Some((pkt_frames, total, probe))
+}
+
+/// Packs a planned sequence of full packets sequentially from `pending[read_off..]`
+/// into `out_buf`, returning `(pkt_byte_sizes, total_bytes)`.
+fn pack_planned_pcm_urb(
+    pending: &[i32],
+    read_off: usize,
+    pkt_frames: &[usize],
+    ch: usize,
+    subslot: u8,
+    out_buf: &mut [u8],
+) -> (Vec<usize>, usize) {
+    let mut pkt_sizes = Vec::with_capacity(pkt_frames.len());
+    let mut buf_off = 0usize;
+    let mut sample_off = read_off;
+    for &frames in pkt_frames {
+        let bytes = UsbExclusiveSink::pack_pcm_bytes(
+            &pending[sample_off..],
+            frames,
+            ch,
+            subslot,
+            &mut out_buf[buf_off..],
+        );
+        pkt_sizes.push(bytes);
+        buf_off += bytes;
+        sample_off += frames * ch;
+    }
+    (pkt_sizes, buf_off)
+}
+
 fn negotiated_from(
     sink: &UsbExclusiveSink,
     cfg: &StreamConfig,
@@ -198,6 +270,13 @@ pub struct UsbExclusiveSink {
     stream_started_instant: Option<std::time::Instant>,
     last_raw_feedback_hex: String,
     muted: bool,
+    /// Residual PCM/DSD buffers stitching across decoder chunk boundaries so
+    /// every submitted ISO URB carries exactly `packets_per_urb` full packets
+    /// with zero runt packets (eliminating boundary pops on UAC2 DACs).
+    pending_pcm: Vec<i32>,
+    pending_read_off: usize,
+    pending_dsd: Vec<u8>,
+    pending_dsd_read_off: usize,
 }
 
 unsafe impl Send for UsbExclusiveSink {}
@@ -247,6 +326,10 @@ impl UsbExclusiveSink {
             stream_started_instant: None,
             last_raw_feedback_hex: String::new(),
             muted: false,
+            pending_pcm: Vec::new(),
+            pending_read_off: 0,
+            pending_dsd: Vec::new(),
+            pending_dsd_read_off: 0,
         };
         sink.query_uac2_clock_ranges();
         Ok(sink)
@@ -317,6 +400,10 @@ impl UsbExclusiveSink {
             stream_started_instant: None,
             last_raw_feedback_hex: String::new(),
             muted: false,
+            pending_pcm: Vec::new(),
+            pending_read_off: 0,
+            pending_dsd: Vec::new(),
+            pending_dsd_read_off: 0,
         };
         probe.query_uac2_clock_ranges();
         // Prevent Drop::close from sending mute/set_interface on a probe-only handle.
@@ -333,8 +420,16 @@ impl UsbExclusiveSink {
         self.descriptor.format_descriptor_tree()
     }
 
+    fn clear_pending_buffers(&mut self) {
+        self.pending_pcm.clear();
+        self.pending_read_off = 0;
+        self.pending_dsd.clear();
+        self.pending_dsd_read_off = 0;
+    }
+
     pub fn mark_detached(&mut self) {
         self.detached = true;
+        self.clear_pending_buffers();
         self.discard_all_urbs();
     }
 
@@ -914,6 +1009,7 @@ impl AudioSink for UsbExclusiveSink {
         self.draining = true;
         self.discard_all_urbs();
         self.draining = false;
+        self.clear_pending_buffers();
         if self.detached || self.usb_dead {
             return Err("USB DAC is detached".to_string());
         }
@@ -1025,68 +1121,66 @@ impl AudioSink for UsbExclusiveSink {
         let ch = alt.channels.max(1) as usize;
         let subslot = alt.subslot_size.max(2);
         let total_frames = interleaved.len() / ch;
-        let mut frames_consumed = 0usize;
+        if total_frames == 0 {
+            return Ok(0);
+        }
+        // Buffer all incoming samples so leftover frames across chunk boundaries
+        // stitch seamlessly into the next full ISO URB (never emitting runt packets).
+        self.pending_pcm.extend_from_slice(&interleaved[..total_frames * ch]);
+
         let n_pkts = self.packets_per_urb.max(1);
         let max_pkt = (out_ep.max_packet_size as usize).max(1);
         let bpf = (ch * (subslot as usize)).max(1);
         let max_frames = (max_pkt / bpf).max(1);
 
-        while frames_consumed < total_frames {
+        loop {
+            let avail_frames = self.pending_pcm.len().saturating_sub(self.pending_read_off) / ch;
             let slot_idx = self.next_urb_idx % self.out_urbs.len();
-            // Full ring: wait for the kernel. Do not drop the rest of the song.
-            self.await_free_out_slot(slot_idx)?;
+            let buf_cap_frames = self.out_urbs[slot_idx].data_buf.len() / bpf;
 
-            let mut buf_off = 0usize;
-            let mut pkt_sizes = vec![0usize; n_pkts];
-            let mut pkts_built = 0usize;
-
-            for p in 0..n_pkts {
-                let want = self
-                    .feedback_tracker
-                    .as_mut()
-                    .map(|t| t.next_packet_frames())
-                    .unwrap_or(max_frames);
-                let want_frames = want.clamp(1, max_frames);
-                let room = self.out_urbs[slot_idx]
-                    .data_buf
-                    .len()
-                    .saturating_sub(buf_off);
-                let room_frames = room / bpf;
-                let take_frames = want_frames
-                    .min(total_frames - frames_consumed)
-                    .min(room_frames);
-                if take_frames == 0 {
-                    break;
-                }
-                let start = frames_consumed * ch;
-                let bytes = Self::pack_pcm_bytes(
-                    &interleaved[start..],
-                    take_frames,
-                    ch,
-                    subslot,
-                    &mut self.out_urbs[slot_idx].data_buf[buf_off..],
-                );
-                let got = bytes / bpf;
-                if got == 0 {
-                    break;
-                }
-                pkt_sizes[p] = bytes;
-                buf_off += bytes;
-                frames_consumed += got;
-                pkts_built += 1;
-            }
-
-            if pkts_built == 0 {
-                if frames_consumed < total_frames {
-                    return Err("USB packet could not be filled".to_string());
-                }
+            // Quick peek before blocking: keep residuals buffered until a full URB is ready.
+            if plan_pcm_urb_packets(
+                self.feedback_tracker.as_ref(),
+                n_pkts,
+                max_frames,
+                buf_cap_frames,
+                avail_frames,
+            )
+            .is_none()
+            {
                 break;
             }
+
+            // Full ring: wait for the kernel. Do not drop the rest of the song.
+            if let Err(e) = self.await_free_out_slot(slot_idx) {
+                compact_pending_vec(&mut self.pending_pcm, &mut self.pending_read_off, 4096 * ch);
+                return Err(e);
+            }
+
+            // Re-plan after reaping so any fresh feedback report is reflected cleanly.
+            let Some((pkt_frames, total_urb_frames, next_tracker)) = plan_pcm_urb_packets(
+                self.feedback_tracker.as_ref(),
+                n_pkts,
+                max_frames,
+                buf_cap_frames,
+                avail_frames,
+            ) else {
+                break;
+            };
+
+            let (pkt_sizes, buf_off) = pack_planned_pcm_urb(
+                &self.pending_pcm,
+                self.pending_read_off,
+                &pkt_frames,
+                ch,
+                subslot,
+                &mut self.out_urbs[slot_idx].data_buf,
+            );
 
             let slot = &mut self.out_urbs[slot_idx];
             let data_ptr = slot.data_buf.as_mut_ptr() as *mut c_void;
             let descs = slot.descs_mut();
-            for p in 0..pkts_built {
+            for p in 0..n_pkts {
                 descs[p].length = pkt_sizes[p] as u32;
                 descs[p].actual_length = 0;
                 descs[p].status = 0;
@@ -1100,7 +1194,7 @@ impl AudioSink for UsbExclusiveSink {
             urb.buffer_length = buf_off as i32;
             urb.actual_length = 0;
             urb.start_frame = 0;
-            urb.number_of_packets = pkts_built as i32;
+            urb.number_of_packets = n_pkts as i32;
             urb.error_count = 0;
             urb.signr = 0;
             urb.usercontext = slot_idx as *mut c_void;
@@ -1108,6 +1202,8 @@ impl AudioSink for UsbExclusiveSink {
 
             match self.ioctl_raw(USBDEVFS_SUBMITURB, urb_ptr) {
                 Ok(_) => {
+                    self.feedback_tracker = next_tracker;
+                    self.pending_read_off += total_urb_frames * ch;
                     self.out_urbs[slot_idx].in_flight = true;
                     if !self.stream_started {
                         self.stream_started = true;
@@ -1122,12 +1218,14 @@ impl AudioSink for UsbExclusiveSink {
                         self.usb_dead = true;
                         self.detached = true;
                     }
+                    compact_pending_vec(&mut self.pending_pcm, &mut self.pending_read_off, 4096 * ch);
                     return Err(e);
                 }
             }
         }
 
-        Ok(frames_consumed)
+        compact_pending_vec(&mut self.pending_pcm, &mut self.pending_read_off, 4096 * ch);
+        Ok(total_frames)
     }
 
     fn write_raw_dsd(&mut self, interleaved_msb: &[u8]) -> Result<usize, String> {
@@ -1150,40 +1248,40 @@ impl AudioSink for UsbExclusiveSink {
         }
         self.reap_completed_urbs();
         self.note_entry_underrun();
-        let out_ep = alt.out_endpoint.as_ref().unwrap();
-        let n_pkts = self.packets_per_urb.max(1);
-        let max_pkt = (out_ep.max_packet_size as usize).max(1);
-        let mut consumed = 0usize;
+        if interleaved_msb.is_empty() {
+            return Ok(0);
+        }
+        self.pending_dsd.extend_from_slice(interleaved_msb);
 
-        while consumed < interleaved_msb.len() {
+        let out_ep = alt.out_endpoint.as_ref().unwrap();
+        let ch = alt.channels.max(1) as usize;
+        let n_pkts = self.packets_per_urb.max(1);
+        let max_pkt = (out_ep.max_packet_size as usize).max(ch);
+        let slot_cap = self.out_urbs[0].data_buf.len();
+        let max_pkt_for_buf = (slot_cap / n_pkts).min(max_pkt);
+        let pkt_bytes = (max_pkt_for_buf / ch) * ch;
+        if pkt_bytes == 0 {
+            return Err("USB URB has no packet capacity".to_string());
+        }
+        let urb_bytes = n_pkts * pkt_bytes;
+
+        while self.pending_dsd.len().saturating_sub(self.pending_dsd_read_off) >= urb_bytes {
             let slot_idx = self.next_urb_idx % self.out_urbs.len();
-            self.await_free_out_slot(slot_idx)?;
-            let cap = self.out_urbs[slot_idx]
-                .data_buf
-                .len()
-                .min(n_pkts.saturating_mul(max_pkt));
-            let copy_len = (interleaved_msb.len() - consumed).min(cap);
-            if copy_len == 0 {
-                return Err("USB URB has no packet capacity".to_string());
+            if let Err(e) = self.await_free_out_slot(slot_idx) {
+                compact_pending_vec(&mut self.pending_dsd, &mut self.pending_dsd_read_off, 65_536);
+                return Err(e);
             }
-            self.out_urbs[slot_idx].data_buf[..copy_len]
-                .copy_from_slice(&interleaved_msb[consumed..consumed + copy_len]);
+            let src_start = self.pending_dsd_read_off;
+            self.out_urbs[slot_idx].data_buf[..urb_bytes]
+                .copy_from_slice(&self.pending_dsd[src_start..src_start + urb_bytes]);
 
             let slot = &mut self.out_urbs[slot_idx];
             let data_ptr = slot.data_buf.as_mut_ptr() as *mut c_void;
             let descs = slot.descs_mut();
-            let mut remaining = copy_len;
-            let mut pkts = 0usize;
             for d in descs.iter_mut().take(n_pkts) {
-                if remaining == 0 {
-                    break;
-                }
-                let sz = max_pkt.min(remaining);
-                d.length = sz as u32;
+                d.length = pkt_bytes as u32;
                 d.actual_length = 0;
                 d.status = 0;
-                remaining -= sz;
-                pkts += 1;
             }
             let urb = slot.urb_mut();
             urb.urb_type = USBDEVFS_URB_TYPE_ISO;
@@ -1191,10 +1289,10 @@ impl AudioSink for UsbExclusiveSink {
             urb.status = 0;
             urb.flags = USBDEVFS_URB_ISO_ASAP;
             urb.buffer = data_ptr;
-            urb.buffer_length = (copy_len - remaining) as i32;
+            urb.buffer_length = urb_bytes as i32;
             urb.actual_length = 0;
             urb.start_frame = 0;
-            urb.number_of_packets = pkts as i32;
+            urb.number_of_packets = n_pkts as i32;
             urb.error_count = 0;
             urb.signr = 0;
             urb.usercontext = slot_idx as *mut c_void;
@@ -1202,13 +1300,13 @@ impl AudioSink for UsbExclusiveSink {
 
             match self.ioctl_raw(USBDEVFS_SUBMITURB, urb_ptr) {
                 Ok(_) => {
+                    self.pending_dsd_read_off += urb_bytes;
                     self.out_urbs[slot_idx].in_flight = true;
                     if !self.stream_started {
                         self.stream_started = true;
                         self.stream_started_instant = Some(std::time::Instant::now());
                     }
                     self.next_urb_idx = self.next_urb_idx.wrapping_add(1);
-                    consumed += copy_len - remaining;
                 }
                 Err(e) => {
                     self.urb_errors += 1;
@@ -1217,11 +1315,13 @@ impl AudioSink for UsbExclusiveSink {
                         self.usb_dead = true;
                         self.detached = true;
                     }
+                    compact_pending_vec(&mut self.pending_dsd, &mut self.pending_dsd_read_off, 65_536);
                     return Err(e);
                 }
             }
         }
-        Ok(consumed)
+        compact_pending_vec(&mut self.pending_dsd, &mut self.pending_dsd_read_off, 65_536);
+        Ok(interleaved_msb.len())
     }
 
     fn set_hardware_volume_db(&mut self, db: f32) -> Result<(), String> {
@@ -1270,11 +1370,13 @@ impl AudioSink for UsbExclusiveSink {
         let _ = self.set_mute(true);
         self.muted = true;
         self.stream_started = false;
+        self.clear_pending_buffers();
         self.discard_all_urbs();
     }
 
     fn close(&mut self) {
         let _ = self.set_mute(true);
+        self.clear_pending_buffers();
         self.discard_all_urbs();
         if let Some(alt) = self.active_alt.take() {
             if !self.detached {
@@ -1387,5 +1489,129 @@ mod tests {
         let max_frames = (max_pkt / (ch * subslot)).max(1);
         assert_eq!(max_frames, 32);
         assert!(max_frames * ch * subslot <= max_pkt);
+    }
+
+    #[test]
+    fn no_runt_iso_packets_across_4096_frame_flac_blocks() {
+        let ch = 2usize;
+        let subslot = 4u8;
+        let bpf = ch * subslot as usize;
+        let max_frames = 24usize;
+        let blocks = 20usize;
+        let block_frames = 4096usize;
+
+        let cases = [
+            (96_000u32, 64usize, 12usize, 12usize),
+            (48_000u32, 48usize, 6usize, 6usize),
+            (44_100u32, 64usize, 5usize, 6usize),
+        ];
+
+        for (rate_hz, n_pkts, min_expected, max_expected) in cases {
+            let mut tracker = Some(FeedbackTracker::new(rate_hz, 8_000.0));
+            let mut pending: Vec<i32> = Vec::new();
+            let mut read_off = 0usize;
+            let mut out_buf = vec![0u8; n_pkts * max_frames * bpf];
+            let mut emitted_samples: Vec<i32> = Vec::new();
+            let mut expected_samples: Vec<i32> = Vec::with_capacity(blocks * block_frames * ch);
+            let mut urbs_emitted = 0usize;
+
+            for blk in 0..blocks {
+                let mut chunk = Vec::with_capacity(block_frames * ch);
+                for f in 0..block_frames {
+                    let base = (blk * block_frames + f) as i32;
+                    let l = base.wrapping_mul(17).wrapping_add(3);
+                    let r = base.wrapping_mul(-13).wrapping_sub(7);
+                    chunk.push(l);
+                    chunk.push(r);
+                }
+                expected_samples.extend_from_slice(&chunk);
+                pending.extend_from_slice(&chunk);
+
+                loop {
+                    let avail_frames = pending.len().saturating_sub(read_off) / ch;
+                    let buf_cap_frames = out_buf.len() / bpf;
+                    let Some((pkt_frames, total_urb_frames, next_tracker)) =
+                        plan_pcm_urb_packets(
+                            tracker.as_ref(),
+                            n_pkts,
+                            max_frames,
+                            buf_cap_frames,
+                            avail_frames,
+                        )
+                    else {
+                        break;
+                    };
+                    assert_eq!(
+                        pkt_frames.len(),
+                        n_pkts,
+                        "partial URB emitted at {rate_hz} Hz"
+                    );
+                    for &pf in &pkt_frames {
+                        assert!(
+                            (min_expected..=max_expected).contains(&pf),
+                            "runt/oversized ISO packet ({pf} frames) at {rate_hz} Hz"
+                        );
+                    }
+                    let (pkt_sizes, total_bytes) =
+                        pack_planned_pcm_urb(&pending, read_off, &pkt_frames, ch, subslot, &mut out_buf);
+                    assert_eq!(pkt_sizes.len(), n_pkts);
+                    assert_eq!(total_bytes, total_urb_frames * bpf);
+
+                    for bytes in out_buf[..total_bytes].chunks_exact(4) {
+                        emitted_samples.push(i32::from_le_bytes([
+                            bytes[0], bytes[1], bytes[2], bytes[3],
+                        ]));
+                    }
+                    tracker = next_tracker;
+                    read_off += total_urb_frames * ch;
+                    urbs_emitted += 1;
+                }
+                compact_pending_vec(&mut pending, &mut read_off, 4096 * ch);
+            }
+
+            assert!(urbs_emitted > 0, "expected URBs to be emitted at {rate_hz} Hz");
+            let mut reconstructed = emitted_samples;
+            reconstructed.extend_from_slice(&pending[read_off..]);
+            assert_eq!(
+                reconstructed, expected_samples,
+                "sample stream mismatch at {rate_hz} Hz"
+            );
+        }
+    }
+
+    #[test]
+    fn dsd_pending_buffer_emits_only_full_urbs_without_runt_packets() {
+        let ch = 2usize;
+        let n_pkts = 48usize;
+        let max_pkt = 192usize;
+        let pkt_bytes = (max_pkt / ch) * ch;
+        let urb_bytes = n_pkts * pkt_bytes;
+        assert_eq!(urb_bytes, 9216);
+
+        let mut pending: Vec<u8> = Vec::new();
+        let mut read_off = 0usize;
+        let mut emitted: Vec<u8> = Vec::new();
+        let mut expected: Vec<u8> = Vec::new();
+        let mut urbs = 0usize;
+
+        for blk in 0..20usize {
+            let chunk: Vec<u8> = (0..4096usize)
+                .map(|i| ((blk * 31 + i * 7) & 0xFF) as u8)
+                .collect();
+            expected.extend_from_slice(&chunk);
+            pending.extend_from_slice(&chunk);
+
+            while pending.len().saturating_sub(read_off) >= urb_bytes {
+                emitted.extend_from_slice(&pending[read_off..read_off + urb_bytes]);
+                read_off += urb_bytes;
+                urbs += 1;
+            }
+            compact_pending_vec(&mut pending, &mut read_off, 65_536);
+        }
+
+        assert_eq!(urbs, (20 * 4096) / urb_bytes);
+        let mut reconstructed = emitted;
+        reconstructed.extend_from_slice(&pending[read_off..]);
+        assert_eq!(reconstructed, expected);
     }
 }
