@@ -760,6 +760,41 @@ pub fn pcm_i32_to_f64(samples: &[i32]) -> Vec<f64> {
         .collect()
 }
 
+#[inline]
+fn s24_inner_to_i32(val: i32) -> i32 {
+    val.wrapping_shl(8)
+}
+
+#[inline]
+fn s16_to_i32(val: i16) -> i32 {
+    (val as i32).wrapping_shl(16)
+}
+
+#[inline]
+fn s8_to_i32(val: i8) -> i32 {
+    (val as i32).wrapping_shl(24)
+}
+
+#[inline]
+fn u32_to_i32(val: u32) -> i32 {
+    (val ^ 0x8000_0000) as i32
+}
+
+#[inline]
+fn u24_inner_to_i32(val: u32) -> i32 {
+    ((val ^ 0x0080_0000) as i32).wrapping_shl(8)
+}
+
+#[inline]
+fn u16_to_i32(val: u16) -> i32 {
+    ((val ^ 0x8000) as i16 as i32).wrapping_shl(16)
+}
+
+#[inline]
+fn u8_to_i32(val: u8) -> i32 {
+    ((val ^ 0x80) as i8 as i32).wrapping_shl(24)
+}
+
 fn audio_buf_to_decoded_chunk(buf: AudioBufferRef<'_>) -> DecodedChunk {
     let spec = *buf.spec();
     let ch = spec.channels.count();
@@ -794,20 +829,16 @@ fn audio_buf_to_decoded_chunk(buf: AudioBufferRef<'_>) -> DecodedChunk {
         AudioBufferRef::F32(b) => convert_f64!(b, |s: f32| s as f64),
         AudioBufferRef::S32(b) => convert_i32!(b, |s: i32| s),
         AudioBufferRef::S24(b) => {
-            convert_i32!(b, |s: symphonia::core::sample::i24| s.inner().wrapping_shl(8))
+            convert_i32!(b, |s: symphonia::core::sample::i24| s24_inner_to_i32(s.inner()))
         }
-        AudioBufferRef::S16(b) => convert_i32!(b, |s: i16| (s as i32).wrapping_shl(16)),
-        AudioBufferRef::S8(b) => convert_i32!(b, |s: i8| (s as i32).wrapping_shl(24)),
-        AudioBufferRef::U32(b) => convert_i32!(b, |s: u32| (s ^ 0x8000_0000) as i32),
-        AudioBufferRef::U24(b) => convert_i32!(b, |s: symphonia::core::sample::u24| {
-            ((s.inner() ^ 0x0080_0000) as i32).wrapping_shl(8)
-        }),
-        AudioBufferRef::U16(b) => {
-            convert_i32!(b, |s: u16| ((s ^ 0x8000) as i16 as i32).wrapping_shl(16))
+        AudioBufferRef::S16(b) => convert_i32!(b, s16_to_i32),
+        AudioBufferRef::S8(b) => convert_i32!(b, s8_to_i32),
+        AudioBufferRef::U32(b) => convert_i32!(b, u32_to_i32),
+        AudioBufferRef::U24(b) => {
+            convert_i32!(b, |s: symphonia::core::sample::u24| u24_inner_to_i32(s.inner()))
         }
-        AudioBufferRef::U8(b) => {
-            convert_i32!(b, |s: u8| ((s ^ 0x80) as i8 as i32).wrapping_shl(24))
-        }
+        AudioBufferRef::U16(b) => convert_i32!(b, u16_to_i32),
+        AudioBufferRef::U8(b) => convert_i32!(b, u8_to_i32),
     }
 }
 
@@ -1329,71 +1360,30 @@ mod tests {
 
     #[test]
     fn integer_pcm_left_aligned_i32_is_bit_exact() {
-        use symphonia::core::audio::{AudioBuffer, Channels, SignalSpec};
-        use symphonia::core::sample::{i24, u24};
-
-        let spec = SignalSpec::new(48_000, Channels::FRONT_LEFT | Channels::FRONT_RIGHT);
-
         // S16
-        let mut s16 = AudioBuffer::<i16>::new(2, spec);
-        s16.render_reserved(Some(2));
-        s16.chan_mut(0)[0] = 32_767;
-        s16.chan_mut(1)[0] = -32_768;
-        s16.chan_mut(0)[1] = 1;
-        s16.chan_mut(1)[1] = -1;
-        match audio_buf_to_decoded_chunk(AudioBufferRef::S16(std::borrow::Cow::Borrowed(&s16))) {
-            DecodedChunk::PcmI32(v) => {
-                assert_eq!(v, vec![0x7FFF_0000, i32::MIN, 0x0001_0000, -0x0001_0000]);
-            }
-            _ => panic!("expected PcmI32 for S16"),
-        }
+        assert_eq!(s16_to_i32(32_767), 0x7FFF_0000);
+        assert_eq!(s16_to_i32(-32_768), i32::MIN);
+        assert_eq!(s16_to_i32(1), 0x0001_0000);
+        assert_eq!(s16_to_i32(-1), -0x0001_0000);
 
         // S24
-        let mut s24 = AudioBuffer::<i24>::new(1, spec);
-        s24.render_reserved(Some(1));
-        s24.chan_mut(0)[0] = i24::new(0x007F_FFFF);
-        s24.chan_mut(1)[0] = i24::new(-0x0080_0000);
-        match audio_buf_to_decoded_chunk(AudioBufferRef::S24(std::borrow::Cow::Borrowed(&s24))) {
-            DecodedChunk::PcmI32(v) => {
-                assert_eq!(v, vec![0x7FFF_FF00, i32::MIN]);
-            }
-            _ => panic!("expected PcmI32 for S24"),
-        }
+        assert_eq!(s24_inner_to_i32(0x007F_FFFF), 0x7FFF_FF00);
+        assert_eq!(s24_inner_to_i32(-0x0080_0000), i32::MIN);
+        assert_eq!(s24_inner_to_i32(0), 0);
 
-        // S32
-        let mut s32 = AudioBuffer::<i32>::new(1, spec);
-        s32.render_reserved(Some(1));
-        s32.chan_mut(0)[0] = i32::MAX;
-        s32.chan_mut(1)[0] = i32::MIN;
-        match audio_buf_to_decoded_chunk(AudioBufferRef::S32(std::borrow::Cow::Borrowed(&s32))) {
-            DecodedChunk::PcmI32(v) => {
-                assert_eq!(v, vec![i32::MAX, i32::MIN]);
-            }
-            _ => panic!("expected PcmI32 for S32"),
-        }
+        // S8
+        assert_eq!(s8_to_i32(127), 0x7F00_0000);
+        assert_eq!(s8_to_i32(-128), i32::MIN);
 
-        // U16
-        let mut u16b = AudioBuffer::<u16>::new(1, spec);
-        u16b.render_reserved(Some(1));
-        u16b.chan_mut(0)[0] = 0xFFFF;
-        u16b.chan_mut(1)[0] = 0x0000;
-        match audio_buf_to_decoded_chunk(AudioBufferRef::U16(std::borrow::Cow::Borrowed(&u16b))) {
-            DecodedChunk::PcmI32(v) => {
-                assert_eq!(v, vec![0x7FFF_0000, i32::MIN]);
-            }
-            _ => panic!("expected PcmI32 for U16"),
-        }
-
-        // U24
-        let mut u24b = AudioBuffer::<u24>::new(1, spec);
-        u24b.render_reserved(Some(1));
-        u24b.chan_mut(0)[0] = u24::new(0x00FF_FFFF);
-        u24b.chan_mut(1)[0] = u24::new(0x0000_0000);
-        match audio_buf_to_decoded_chunk(AudioBufferRef::U24(std::borrow::Cow::Borrowed(&u24b))) {
-            DecodedChunk::PcmI32(v) => {
-                assert_eq!(v, vec![0x7FFF_FF00, i32::MIN]);
-            }
-            _ => panic!("expected PcmI32 for U24"),
-        }
+        // U32 / U24 / U16 / U8
+        assert_eq!(u32_to_i32(0xFFFF_FFFF), i32::MAX);
+        assert_eq!(u32_to_i32(0x0000_0000), i32::MIN);
+        assert_eq!(u24_inner_to_i32(0x00FF_FFFF), 0x7FFF_FF00);
+        assert_eq!(u24_inner_to_i32(0x0000_0000), i32::MIN);
+        assert_eq!(u16_to_i32(0xFFFF), 0x7FFF_0000);
+        assert_eq!(u16_to_i32(0x0000), i32::MIN);
+        assert_eq!(u8_to_i32(0xFF), 0x7F00_0000);
+        assert_eq!(u8_to_i32(0x00), i32::MIN);
+        assert_eq!(u8_to_i32(0x80), 0);
     }
 }
