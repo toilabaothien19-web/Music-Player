@@ -225,7 +225,23 @@ export const SETTINGS_INDEX: SettingEntry[] = [
     ]
   },
   {
+    "label": "Browse AutoEQ headphones",
+    "screen": "audio-engine",
+    "root": "audio-engine",
+    "path": [
+      "Audio Engine & USB DAC"
+    ]
+  },
+  {
     "label": "Import AutoEQ preset",
+    "screen": "audio-engine",
+    "root": "audio-engine",
+    "path": [
+      "Audio Engine & USB DAC"
+    ]
+  },
+  {
+    "label": "Save for connected device",
     "screen": "audio-engine",
     "root": "audio-engine",
     "path": [

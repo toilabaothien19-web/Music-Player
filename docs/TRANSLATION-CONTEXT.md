@@ -5,7 +5,7 @@
      `src/i18n/context.jsonc`, and where a string shows up is read off the
      code, so both are fixed at the source and this page follows. -->
 
-Every string the app can show, under the screen it shows up on. 1442 of them.
+Every string the app can show, under the screen it shows up on. 1460 of them.
 The second column is only filled in where the English is ambiguous on its own.
 If one tripped you up and the column is empty, that is worth telling us, and
 the answer goes into `src/i18n/context.jsonc` where the next translator of the
@@ -1012,6 +1012,7 @@ you are actually typing into, which is easier than reading it here.
 | `Auto-switch to USB DAC` |  |
 | `Bit-Perfect mode` |  |
 | `Bit-Perfect mode bypasses 100% of DSP, EQ, ReplayGain, and resampling so original audio bits reach the DAC untouched.` |  |
+| `Browse AutoEQ headphones` |  |
 | `BS2B Crossfeed & FIR Convolver` |  |
 | `BS2B Crossfeed preset` |  |
 | `Center balance` |  |
@@ -1021,10 +1022,14 @@ you are actually typing into, which is easier than reading it here.
 | `Connect USB DAC` |  |
 | `Connected to {name}` |  |
 | `Copy diagnostics log` |  |
+| `Could not download this preset` |  |
+| `Could not read that file` |  |
 | `Crossfade duration` |  |
 | `Crossfeed cutoff` |  |
 | `Crossfeed level` |  |
 | `Crossfeed, Convolver, Skip Silence, Crossfade, and Speed are automatically bypassed 100% when Bit-Perfect mode is on.` |  |
+| `Custom EQ source URL` |  |
+| `Custom source saved` |  |
 | `Disconnect USB DAC` |  |
 | `Engine playback speed` |  |
 | `Failed to load impulse response file` |  |
@@ -1032,11 +1037,14 @@ you are actually typing into, which is easier than reading it here.
 | `Frequency` |  |
 | `Gain` |  |
 | `Hardware volume` |  |
+| `Headphone index unavailable. Bundled presets still work.` |  |
 | `Import` | Button that confirms replacing the settings with the ones in the file |
+| `Import .txt file` |  |
 | `Import AutoEQ preset` |  |
 | `Imported {n} PEQ filters` |  |
 | `Impulse response cleared` |  |
 | `Includes signal path and UAC descriptor tree` | The line under “Copy diagnostics log”, explaining it |
+| `INDEX.md or a community JSON preset` |  |
 | `Initial safe level` |  |
 | `Invalid AutoEQ preset` |  |
 | `IR file: {name}` |  |
@@ -1044,9 +1052,12 @@ you are actually typing into, which is easier than reading it here.
 | `Loaded IR: {name}` |  |
 | `Minimum silence duration` |  |
 | `Mono or stereo .wav (FFT overlap-add)` | The line under “FIR Convolver”, explaining it |
+| `No headphones match` |  |
 | `No playback events logged yet.` |  |
 | `No USB DAC connected` |  |
 | `No USB DAC found or permission denied` |  |
+| `Open AutoEQ.app` |  |
+| `Open Squiglink` |  |
 | `Output mode` |  |
 | `Parametric EQ` |  |
 | `Paste EqualizerAPO or AutoEQ text` | The line under “Import AutoEQ preset”, explaining it |
@@ -1061,14 +1072,21 @@ you are actually typing into, which is easier than reading it here.
 | `Rust audio core binary is not loaded on this build. Settings are saved and will activate automatically on Android arm64-v8a builds.` |  |
 | `Safe volume on new DAC` |  |
 | `Save current EQ for {device}` |  |
+| `Save for connected device` |  |
+| `Save source` |  |
 | `Saved EQ preset for {device}` |  |
+| `Search by brand or model` |  |
 | `Signal path & diagnostics` |  |
 | `Silence threshold` |  |
 | `Skip silence` |  |
+| `Sony, Moondrop, Sennheiser, Truthear and the full AutoEq index` | The line under “Browse AutoEQ headphones”, explaining it |
+| `Squiglink or EqualizerAPO preset` |  |
 | `Stop 440 Hz test tone` |  |
 | `Target sample rate` |  |
+| `Type to search the full AutoEq index` |  |
 | `UAC descriptor tree` |  |
 | `UAC1/UAC2 status, buffers, dither, signal monitor` | The line under “USB Exclusive Mode”, explaining it |
+| `Unrecognized EQ source` |  |
 | `USB DAC` |  |
 | `Volume button step` |  |
 | `Volume buttons control DAC gain` |  |

@@ -10,8 +10,20 @@
 import * as DocumentPicker from 'expo-document-picker';
 import * as FileSystem from 'expo-file-system/legacy';
 import { router } from 'expo-router';
-import { useEffect, useState } from 'react';
-import { Modal, Pressable, ScrollView, Text, TextInput, View } from 'react-native';
+import { useEffect, useMemo, useState } from 'react';
+import {
+  ActivityIndicator,
+  FlatList,
+  Linking,
+  Modal,
+  Platform,
+  Pressable,
+  ScrollView,
+  Text,
+  TextInput,
+  View,
+} from 'react-native';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
 import Icon from '@/components/Icon';
 import {
@@ -25,6 +37,16 @@ import {
   SwitchList,
 } from '@/components/SettingsUI';
 import { useT } from '@/i18n';
+import {
+  AUTOEQ_APP_URL,
+  fetchPresetText,
+  loadAutoEqCatalog,
+  readCustomSourceUrl,
+  searchCatalog,
+  SQUIGLINK_URL,
+  writeCustomSourceUrl,
+  type CatalogEntry,
+} from '@/lib/autoeqCatalog';
 import { getPlaybackLogs, mergeSanitizedLogs, subscribePlaybackLogs } from '@/lib/playbackLog';
 import {
   useAudiophile,
@@ -100,6 +122,7 @@ export default function AudioEngineSettings() {
   useTheme();
   const t = useT();
   const toast = useToast((s) => s.show);
+  const insets = useSafeAreaInsets();
 
   const nativeAvailable = useAudiophile((s) => s.nativeAvailable);
   const outputMode = useAudiophile((s) => s.outputMode);
@@ -168,6 +191,14 @@ export default function AudioEngineSettings() {
 
   const [importOpen, setImportOpen] = useState(false);
   const [presetText, setPresetText] = useState('');
+  const [browseOpen, setBrowseOpen] = useState(false);
+  const [catalog, setCatalog] = useState<CatalogEntry[]>([]);
+  const [catalogLoading, setCatalogLoading] = useState(false);
+  const [catalogOffline, setCatalogOffline] = useState(false);
+  const [query, setQuery] = useState('');
+  const [busyId, setBusyId] = useState<string | null>(null);
+  const [customUrl, setCustomUrl] = useState('');
+  const [eqReadyToSave, setEqReadyToSave] = useState(false);
   const [jsLogs, setJsLogs] = useState<string[]>(() => getPlaybackLogs());
 
   useEffect(() => {
@@ -182,15 +213,90 @@ export default function AudioEngineSettings() {
 
   const recentLogs = mergeSanitizedLogs(jsLogs, diagnostics.recentLogs ?? []);
 
-  const handleImport = async () => {
-    const res = await importAutoEq(presetText);
+  const visibleHeadphones = useMemo(() => searchCatalog(catalog, query), [catalog, query]);
+
+  useEffect(() => {
+    if (!browseOpen) return;
+    let cancel = false;
+    void (async () => {
+      const saved = await readCustomSourceUrl();
+      if (cancel) return;
+      setCustomUrl(saved);
+      const snap = await loadAutoEqCatalog();
+      if (cancel) return;
+      setCatalog(snap.entries);
+      setCatalogOffline(!!snap.error && snap.remoteCount === 0);
+      setCatalogLoading(false);
+    })();
+    return () => {
+      cancel = true;
+    };
+  }, [browseOpen]);
+
+  const applyPresetText = async (text: string) => {
+    const res = await importAutoEq(text);
     if (res.ok) {
       setImportOpen(false);
+      setBrowseOpen(false);
       setPresetText('');
+      setEqReadyToSave(true);
       toast(t('Imported {n} PEQ filters', { n: res.count }));
-    } else {
-      toast(res.error ?? t('Invalid AutoEQ preset'));
+      return true;
     }
+    toast(res.error ?? t('Invalid AutoEQ preset'));
+    return false;
+  };
+
+  const handleImport = async () => {
+    await applyPresetText(presetText);
+  };
+
+  const handlePickPresetFile = async () => {
+    try {
+      const picked = await DocumentPicker.getDocumentAsync({
+        type: ['text/plain', 'text/*', '*/*'],
+        copyToCacheDirectory: true,
+      });
+      if (picked.canceled || !picked.assets?.[0]) return;
+      const text = await FileSystem.readAsStringAsync(picked.assets[0].uri);
+      await applyPresetText(text);
+    } catch {
+      toast(t('Could not read that file'));
+    }
+  };
+
+  const handlePickHeadphone = async (entry: CatalogEntry) => {
+    setBusyId(entry.id);
+    try {
+      const text = await fetchPresetText(entry);
+      await applyPresetText(text);
+    } catch {
+      toast(t('Could not download this preset'));
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const handleSaveCustomSource = async () => {
+    const next = customUrl.trim();
+    if (next && !/^https?:\/\//i.test(next)) {
+      toast(t('Unrecognized EQ source'));
+      return;
+    }
+    await writeCustomSourceUrl(next);
+    setCatalogLoading(true);
+    const snap = await loadAutoEqCatalog({ force: true });
+    setCatalog(snap.entries);
+    setCatalogOffline(!!snap.error && snap.remoteCount === 0);
+    setCatalogLoading(false);
+    if (next && snap.error && snap.customCount === 0) toast(t('Unrecognized EQ source'));
+    else toast(t('Custom source saved'));
+  };
+
+  const saveForConnectedDevice = () => {
+    saveCurrentPresetForDevice();
+    toast(t('Saved EQ preset for {device}', { device: activeDeviceLabel }));
+    setEqReadyToSave(false);
   };
 
   const handlePickIr = async () => {
@@ -376,11 +482,28 @@ export default function AudioEngineSettings() {
             onChange={setPeqPreampDb}
           />
           <SettingRow
+            icon="headset-outline"
+            label={t('Browse AutoEQ headphones')}
+            description={t('Sony, Moondrop, Sennheiser, Truthear and the full AutoEq index')}
+            onPress={() => {
+              setCatalogLoading(true);
+              setBrowseOpen(true);
+            }}
+          />
+          <SettingRow
             icon="duplicate"
             label={t('Import AutoEQ preset')}
             description={t('Paste EqualizerAPO or AutoEQ text')}
             onPress={() => setImportOpen(true)}
           />
+          {eqReadyToSave ? (
+            <SettingRow
+              icon="save-outline"
+              label={t('Save for connected device')}
+              description={activeDeviceLabel}
+              onPress={saveForConnectedDevice}
+            />
+          ) : null}
         </SettingsGroup>
 
         {peqEnabled && !bitPerfect ? (
@@ -678,6 +801,102 @@ export default function AudioEngineSettings() {
           </View>
         </View>
       </Modal>
+
+      <Modal
+        visible={browseOpen}
+        animationType="slide"
+        statusBarTranslucent
+        onRequestClose={() => setBrowseOpen(false)}
+      >
+        <View
+          style={[
+            styles.browser,
+            { paddingTop: insets.top + spacing.md, paddingBottom: insets.bottom + spacing.md },
+          ]}
+        >
+          <View style={styles.browserHeader}>
+            <Text style={styles.modalTitle}>{t('Browse AutoEQ headphones')}</Text>
+            <Pressable onPress={() => setBrowseOpen(false)} hitSlop={8}>
+              <Icon name="close" size={22} color="#9CA3AF" />
+            </Pressable>
+          </View>
+          <TextInput
+            style={styles.searchInput}
+            value={query}
+            onChangeText={setQuery}
+            autoCapitalize="none"
+            autoCorrect={false}
+            placeholder={t('Search by brand or model')}
+            placeholderTextColor="#6B7280"
+            clearButtonMode="while-editing"
+          />
+          <Pressable style={styles.quickBtn} onPress={() => void handlePickPresetFile()}>
+            <Text style={styles.quickTitle}>{t('Import .txt file')}</Text>
+            <Text style={styles.quickHint}>{t('Squiglink or EqualizerAPO preset')}</Text>
+          </Pressable>
+          <View style={styles.quickRow}>
+            <Pressable style={styles.quickHalf} onPress={() => void Linking.openURL(SQUIGLINK_URL)}>
+              <Text style={styles.quickTitle}>{t('Open Squiglink')}</Text>
+            </Pressable>
+            <Pressable style={styles.quickHalf} onPress={() => void Linking.openURL(AUTOEQ_APP_URL)}>
+              <Text style={styles.quickTitle}>{t('Open AutoEQ.app')}</Text>
+            </Pressable>
+          </View>
+          <TextInput
+            style={styles.searchInput}
+            value={customUrl}
+            onChangeText={setCustomUrl}
+            autoCapitalize="none"
+            autoCorrect={false}
+            placeholder={t('Custom EQ source URL')}
+            placeholderTextColor="#6B7280"
+          />
+          <Text style={styles.quickHint}>{t('INDEX.md or a community JSON preset')}</Text>
+          <Pressable style={styles.quickBtn} onPress={() => void handleSaveCustomSource()}>
+            <Text style={styles.quickTitle}>{t('Save source')}</Text>
+          </Pressable>
+          {catalogLoading ? (
+            <ActivityIndicator color="#9CA3AF" style={styles.catalogSpinner} />
+          ) : catalogOffline ? (
+            <Text style={styles.quickHint}>
+              {t('Headphone index unavailable. Bundled presets still work.')}
+            </Text>
+          ) : !query.trim() ? (
+            <Text style={styles.quickHint}>{t('Type to search the full AutoEq index')}</Text>
+          ) : null}
+          <FlatList
+            data={visibleHeadphones}
+            keyExtractor={(item) => `${item.origin}:${item.id}`}
+            keyboardShouldPersistTaps="handled"
+            style={styles.browserList}
+            contentContainerStyle={styles.browserListContent}
+            ListEmptyComponent={
+              catalogLoading ? null : <Text style={styles.quickHint}>{t('No headphones match')}</Text>
+            }
+            renderItem={({ item }) => (
+              <Pressable
+                style={styles.headphoneRow}
+                disabled={!!busyId}
+                onPress={() => void handlePickHeadphone(item)}
+              >
+                <View style={styles.flex}>
+                  <Text style={styles.headphoneName} numberOfLines={1}>
+                    {item.name}
+                  </Text>
+                  <Text style={styles.quickHint} numberOfLines={1}>
+                    {item.source}
+                  </Text>
+                </View>
+                {busyId === item.id ? (
+                  <ActivityIndicator color="#9CA3AF" />
+                ) : (
+                  <Icon name="chevron-forward" size={18} color="#6B7280" />
+                )}
+              </Pressable>
+            )}
+          />
+        </View>
+      </Modal>
     </SettingsPage>
   );
 }
@@ -809,5 +1028,70 @@ const styles = themed((colors) => ({
     color: colors.text,
     fontSize: fontSize.sm,
     fontWeight: '600',
+  },
+  browser: {
+    flex: 1,
+    backgroundColor: colors.background,
+    paddingHorizontal: spacing.lg,
+    gap: spacing.sm,
+  },
+  browserHeader: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: spacing.md,
+  },
+  searchInput: {
+    backgroundColor: colors.cardHighlight,
+    borderRadius: radius.md,
+    paddingHorizontal: spacing.md,
+    paddingVertical: Platform.OS === 'ios' ? spacing.md : spacing.sm,
+    color: colors.text,
+    fontSize: fontSize.sm,
+  },
+  quickBtn: {
+    backgroundColor: colors.card,
+    borderRadius: radius.md,
+    paddingHorizontal: spacing.md,
+    paddingVertical: spacing.sm,
+  },
+  quickRow: {
+    flexDirection: 'row',
+    gap: spacing.sm,
+  },
+  quickHalf: {
+    flex: 1,
+    backgroundColor: colors.card,
+    borderRadius: radius.md,
+    paddingHorizontal: spacing.md,
+    paddingVertical: spacing.sm,
+    alignItems: 'center',
+  },
+  quickTitle: {
+    color: colors.text,
+    fontSize: fontSize.sm,
+    fontWeight: '600',
+  },
+  quickHint: {
+    color: colors.textMuted,
+    fontSize: fontSize.xs,
+    marginTop: 2,
+  },
+  catalogSpinner: { marginVertical: spacing.sm },
+  browserList: { flex: 1 },
+  browserListContent: { paddingBottom: spacing.xl },
+  headphoneRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: spacing.md,
+    paddingVertical: spacing.sm,
+    borderBottomWidth: 0.5,
+    borderBottomColor: colors.highlight,
+  },
+  flex: { flex: 1, minWidth: 0 },
+  headphoneName: {
+    color: colors.text,
+    fontSize: fontSize.md,
+    fontWeight: '500',
   },
 }));
