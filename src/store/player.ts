@@ -157,11 +157,13 @@ import {
   syncUpnpRemoteQueue,
 } from './upnpRemoteSync';
 
-/** Credentials for this song when several servers are on; otherwise the signed-in one. */
+/** Credentials for the server that owns this song, read now.
+ *  A multi-server queue must not reuse the signed-in account, and a retry
+ *  must not reuse the URL from before autoUrl moved that server. */
 function playbackAuth(song?: { _serverKey?: string } | null): SubsonicAuth | null {
   const store = useAuthStore.getState();
-  if (!song?._serverKey || store.getActiveServerAuths().length <= 1) return store.auth;
-  return store.resolveAuthFor(song._serverKey);
+  if (!song?._serverKey) return store.auth;
+  return store.resolveAuthFor(song._serverKey) ?? store.auth;
 }
 
 export type { RepeatMode };
@@ -3351,6 +3353,15 @@ let errorAttempts = 0;
  *  about to send. */
 const ERROR_RETRY_MS = [1200, 2500, 5000];
 const MAX_ERROR_ATTEMPTS = ERROR_RETRY_MS.length;
+
+/** A drop in the middle of a stream, not a file the decoder refused.
+ *  expo-audio reports these as "Source error" or "Unexpected runtime error";
+ *  anything else that classifies as a network failure is the same case. */
+function isStreamDrop(message: string): boolean {
+  if (/unexpected runtime error|source error|network[_\s-]?error/i.test(message)) return true;
+  const code = classifyPlaybackError(undefined, message).code;
+  return code === 'NETWORK_ERROR' || code === 'TIMEOUT' || code === 'DNS_ERROR' || code === 'TLS_ERROR' || code === 'HTTP_5XX';
+}
 /** Waiting out one of those delays. A second error in the meantime must not
  *  schedule another, or the ladder collapses into a burst. */
 let errorRetryTimer: ReturnType<typeof setTimeout> | null = null;
@@ -3481,6 +3492,7 @@ function onPlaybackError(message: string, wasPlaying: boolean): void {
   );
   appendPlaybackLog(`[default-player] Attempt ${errorAttempts + 1} error: ${message}`);
   if (errorRetryTimer) return;
+  const resumePos = Math.max(0, st.positionSec);
   if (errorAttempts >= MAX_ERROR_ATTEMPTS) {
     bump('player · gave up on the track');
     awaitingSource = false;
@@ -3491,7 +3503,7 @@ function onPlaybackError(message: string, wasPlaying: boolean): void {
     saveQueueLocal(true);
     // And the door is left open for the network coming back (see
     // `tryResumeAfterOutage`): a tunnel is not a dead server.
-    gaveUp = { songId: song.id, at: Date.now(), positionSec: st.positionSec };
+    gaveUp = { songId: song.id, at: Date.now(), positionSec: resumePos };
     // Backgrounded, the stop is not final: nobody is watching, and killing
     // the intent kills the session iOS keeps the app alive for. Wait it out
     // with retries instead; the foreground return finalizes. Foreground, or
@@ -3503,9 +3515,19 @@ function onPlaybackError(message: string, wasPlaying: boolean): void {
     reportPlaybackFailure(undefined, message, 'default-player');
     return;
   }
-  const resumeAt = st.positionSec;
   const delay = ERROR_RETRY_MS[errorAttempts] ?? ERROR_RETRY_MS[ERROR_RETRY_MS.length - 1];
   errorAttempts++;
+  // A stream died and the phone already has the song: play that file now.
+  // Retrying the network is what walks the tunnel again and drops the position.
+  const onDisk = copyOnPhone(song);
+  const playingStream = !localSourceFor(song);
+  if (isStreamDrop(message) && playingStream && onDisk) {
+    failedSource.set(song.id, 'stream');
+    void reloadCurrent(resumePos, wasPlaying).then((loaded) => {
+      if (!loaded) waitForNetwork(song.id);
+    });
+    return;
+  }
   // The other copy, and only the first time round: once it is marked, what just
   // failed IS the other copy, and swapping back would be a loop.
   // Episodes are in too: their two copies are the file and the enclosure.
@@ -3535,7 +3557,7 @@ function onPlaybackError(message: string, wasPlaying: boolean): void {
     if (!playerFailed) return;
     const now = usePlayerStore.getState();
     if (now.queue[now.index]?.id !== songId) return;
-    void reloadCurrent(resumeAt, wasPlaying).then((loaded) => {
+    void reloadCurrent(resumePos, wasPlaying).then((loaded) => {
       if (!loaded) waitForNetwork(songId);
     });
   }, delay);
@@ -3558,9 +3580,15 @@ function waitForNetwork(songId: string): void {
 /** Installs the current track again, at the second it had got to. False when
  *  nothing was installed. */
 async function reloadCurrent(atSec: number, autoplay: boolean): Promise<boolean> {
+  const resumePos = Math.max(0, atSec);
   const { index, queue } = usePlayerStore.getState();
   const song = queue[index];
   if (!song) return false;
+  // Fresh auth for the server that holds this song, before the new source is
+  // built. `sourceFor` reads it again through `playbackAuth` → `resolveAuthFor`,
+  // so the URL and token are the current ones, not the request that just died
+  // and not the primary server's when the song belongs to another.
+  if (song._serverKey) useAuthStore.getState().resolveAuthFor(song._serverKey);
   if (!(await loadIndex(index, autoplay))) return false;
   // `loadIndex` starts the song at zero, which is right for everything else
   // that calls it: what failed here was in the middle of one. And only if it is
@@ -3568,9 +3596,9 @@ async function reloadCurrent(atSec: number, autoplay: boolean): Promise<boolean>
   // the player now.
   const now = usePlayerStore.getState();
   if (now.queue[now.index]?.id !== song.id) return true;
-  if (atSec > 0) {
-    seekActive(atSec);
-    usePlayerStore.setState({ positionSec: atSec });
+  if (resumePos > 0) {
+    seekActive(resumePos);
+    usePlayerStore.setState({ positionSec: resumePos });
   }
   return true;
 }
