@@ -35,7 +35,7 @@ class HardwareVolumeController(
   var currentDb: Float = DacVolumeStore.DEFAULT_SAFE_DB
 
   @Volatile
-  var volumeControlMode: String = "auto"
+  private var volumeControlModeVal: String = "auto"
 
   @Volatile
   private var isPlaying: Boolean = false
@@ -47,7 +47,7 @@ class HardwareVolumeController(
   }
 
   fun setVolumeControlMode(mode: String) {
-    volumeControlMode = mode
+    volumeControlModeVal = mode
     refreshState()
   }
 
@@ -80,7 +80,7 @@ class HardwareVolumeController(
     val mgr = usbManager()
     val hasDac = mgr?.activeVidPid() != null
     val hasHw = mgr?.activeHasVolumeControl() == true
-    return when (volumeControlMode) {
+    return when (volumeControlModeVal) {
       "fixed_100", "digital" -> false
       "dac_hardware" -> hasDac
       else -> hasDac && hasHw
@@ -88,8 +88,8 @@ class HardwareVolumeController(
   }
 
   private fun shouldIntercept(): Boolean {
-    if (!enabled || !isPlaying || volumeControlMode == "fixed_100") return false
-    if (volumeControlMode == "digital") return true
+    if (!enabled || !isPlaying || volumeControlModeVal == "fixed_100") return false
+    if (volumeControlModeVal == "digital") return true
     return usbManager()?.activeVidPid() != null
   }
 

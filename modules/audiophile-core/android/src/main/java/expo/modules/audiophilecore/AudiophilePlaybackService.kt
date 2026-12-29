@@ -67,7 +67,7 @@ class AudiophilePlaybackService : Service() {
         MediaSessionCompat.FLAG_HANDLES_TRANSPORT_CONTROLS,
     )
     s.setCallback(SessionCallback())
-    volumeProvider?.let { s.setPlaybackToRemote(it) }
+    activeVolumeProvider?.let { s.setPlaybackToRemote(it) }
     s.isActive = true
     session = s
   }
@@ -416,11 +416,11 @@ class AudiophilePlaybackService : Service() {
     var onTransport: ((action: String, value: Long?) -> Unit)? = null
 
     @Volatile
-    var volumeProvider: VolumeProviderCompat? = null
+    var activeVolumeProvider: VolumeProviderCompat? = null
       private set
 
     fun setVolumeProvider(provider: VolumeProviderCompat?) {
-      volumeProvider = provider
+      activeVolumeProvider = provider
       instance?.updateVolumeProvider(provider)
     }
 
