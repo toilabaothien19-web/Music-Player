@@ -423,6 +423,30 @@ export function activeDefaultAudioSessionId(): number | null {
   }
 }
 
+function publishAudiophileSession(song: Song | null | undefined, isPlaying: boolean): void {
+  if (!song || !audiophileNative) return;
+  const art = coverArtUrl(song.coverArt ?? (song.url ? undefined : song.albumId), 512, song._serverKey);
+  const artworkUrl = art && /^https?:\/\//i.test(art) ? art : undefined;
+  const durationSec = song.duration || usePlayerStore.getState().durationSec;
+  const meta = {
+    title: song.title || 'Reresonus',
+    artist: song.artist ?? '',
+    album: song.album ?? '',
+    isPlaying,
+    durationMs: Math.max(0, Math.round(durationSec * 1000)),
+    positionMs: Math.max(0, Math.round(usePlayerStore.getState().positionSec * 1000)),
+    ...(artworkUrl ? { artworkUrl } : {}),
+  };
+  try {
+    if (audiophileNative.updateMediaMetadata) audiophileNative.updateMediaMetadata(meta);
+    else audiophileNative.updateNotificationMetadata(meta.title, meta.artist, isPlaying);
+  } catch {
+    // Notification is optional. Playback must not depend on it.
+  }
+}
+
+let lastTransport = { action: '', at: 0 };
+
 registerAudiophilePlayerHandlers({
   onState: (e) => {
     if (!audiophileActive) return;
@@ -475,7 +499,7 @@ registerAudiophilePlayerHandlers({
     syncAudiophileReplayGain(song);
     onTrackChanged(song);
     scheduleNextSource();
-    audiophileNative?.updateNotificationMetadata(song.title, song.artist ?? '', true);
+    publishAudiophileSession(song, true);
   },
   onError: (e) => {
     if (!audiophileActive) return;
@@ -488,6 +512,36 @@ registerAudiophilePlayerHandlers({
     audiophileQueuedNext = null;
     usePlayerStore.setState({ isPlaying: false, isBuffering: false, playbackEngine: 'default' });
     useToast.getState().show(tg('USB DAC disconnected. Playback paused.'));
+  },
+  onTransport: (e) => {
+    if (!audiophileActive) return;
+    const action = e.action || '';
+    const now = Date.now();
+    if (action !== 'seek' && action === lastTransport.action && now - lastTransport.at < 350) return;
+    lastTransport = { action, at: now };
+    const player = usePlayerStore.getState();
+    if (action === 'play') {
+      if (!player.isPlaying) player.toggle();
+    } else if (action === 'pause') {
+      if (player.isPlaying) player.toggle();
+    } else if (action === 'next') {
+      player.next();
+    } else if (action === 'previous') {
+      player.previous();
+    } else if (action === 'seek') {
+      player.seekTo(Math.max(0, (e.value ?? 0) / 1000));
+    } else if (action === 'stop') {
+      // The service has already released its MediaSession. Pausing through
+      // `toggle` would publish metadata and start that session again.
+      if (player.isPlaying) {
+        try {
+          audiophileNative?.pause();
+        } catch {
+          // ignore
+        }
+        usePlayerStore.setState({ isPlaying: false });
+      }
+    }
   },
 });
 
@@ -1497,7 +1551,7 @@ async function loadIndex(index: number, autoplay: boolean): Promise<boolean> {
       audiophileQueuedNext = null;
       audiophileActive = true;
       syncAudiophileReplayGain(song);
-      audiophileNative.updateNotificationMetadata(song.title, song.artist ?? '', autoplay);
+      publishAudiophileSession(song, autoplay);
       appendPlaybackLog(`[audiophile-core] Play: ${sanitizeLogUrl(raw.uri)}`);
       usePlayerStore.setState({
         index,
@@ -5449,11 +5503,11 @@ export const usePlayerStore = create<PlayerState>((set, get) => ({
       if (get().isPlaying) {
         audiophileNative.pause();
         set({ isPlaying: false });
-        if (song) audiophileNative.updateNotificationMetadata(song.title, song.artist ?? '', false);
+        if (song) publishAudiophileSession(song, false);
       } else {
         audiophileNative.resume();
         set({ isPlaying: true });
-        if (song) audiophileNative.updateNotificationMetadata(song.title, song.artist ?? '', true);
+        if (song) publishAudiophileSession(song, true);
       }
       scheduleSync();
       return;

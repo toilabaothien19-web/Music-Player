@@ -7,7 +7,7 @@
 //! Features:
 //! - Parses `rawDescriptors` via `crate::usb_uac` for Clock Source, Feature Unit, AltSettings,
 //!   Isochronous OUT EP, and Asynchronous Feedback IN EP.
-//! - Maintains 8 overlapping Isochronous OUT URBs + Feedback IN URB tracking (16.16 UAC2 / 10.14 UAC1).
+//! - Maintains an overlapping Isochronous OUT ring (UAC2 ~96–128 ms, UAC1 8–12 × 8) plus feedback IN URBs.
 //! - Hardware Volume (dB → UAC 8.8 signed fixed-point) and Mute via Feature Unit.
 //! - Immediate `USBDEVFS_DISCARDURB` on pause/detach for pop-free safe teardown.
 
@@ -30,6 +30,35 @@ use crate::usb_uac::{
 pub const NUM_OUT_URBS: usize = 8;
 pub const PACKETS_PER_URB: usize = 8;
 pub const FEEDBACK_URBS: usize = 2;
+
+/// How many OUT URBs and packets to keep in flight.
+///
+/// UAC2 `bInterval = 1` is 125 µs, so 8×8 is only ~8 ms and Samsung's
+/// background cgroup underruns it the moment the app leaves the foreground.
+/// 16 URBs × 48 or 64 packets is 96–128 ms. UAC1 stays at 8–12 × 8 (1 ms)
+/// packets. `fg_buffer_ms` / `bg_buffer_ms` pick the point inside that window.
+fn iso_ring(version: UacVersion, b_interval: u8, fg_ms: u32, bg_ms: u32) -> (usize, usize) {
+    match version {
+        UacVersion::Uac2 => {
+            let shift = b_interval.saturating_sub(1).min(6);
+            let us_per_packet = 125u32 << shift;
+            let target_ms = bg_ms.max(fg_ms).clamp(96, 128);
+            let packets = if b_interval <= 1 {
+                if target_ms >= 112 { 64 } else { 48 }
+            } else {
+                ((4_000u32 / us_per_packet.max(1)) as usize).clamp(8, 64)
+            };
+            let urb_us = (packets as u32) * us_per_packet;
+            let urbs = ((target_ms * 1000) / urb_us.max(1)).clamp(8, 16) as usize;
+            (urbs, packets)
+        }
+        UacVersion::Uac1 => {
+            let target_ms = bg_ms.max(fg_ms).clamp(64, 96);
+            let urbs = (target_ms / 8).clamp(8, 12) as usize;
+            (urbs, PACKETS_PER_URB)
+        }
+    }
+}
 
 struct IsoUrbSlot {
     /// Backing memory storing `UsbDevFsUrb` followed immediately by `UsbDevFsIsoPacketDesc[N]`.
@@ -103,6 +132,7 @@ pub struct UsbExclusiveSink {
     out_urbs: Vec<IsoUrbSlot>,
     fb_urbs: Vec<IsoUrbSlot>,
     next_urb_idx: usize,
+    packets_per_urb: usize,
     urb_errors: u64,
     underruns: u64,
     volume_db: f32,
@@ -141,6 +171,7 @@ impl UsbExclusiveSink {
             out_urbs: Vec::new(),
             fb_urbs: Vec::new(),
             next_urb_idx: 0,
+            packets_per_urb: PACKETS_PER_URB,
             urb_errors: 0,
             underruns: 0,
             volume_db: -20.0,
@@ -568,8 +599,15 @@ impl AudioSink for UsbExclusiveSink {
         self.feedback_tracker = Some(FeedbackTracker::new(cfg.sample_rate, packets_per_sec));
 
         let mps = (out_ep.max_packet_size as usize).max(64);
-        self.out_urbs = (0..NUM_OUT_URBS)
-            .map(|_| IsoUrbSlot::new(PACKETS_PER_URB, mps))
+        let (urbs, packets) = iso_ring(
+            self.descriptor.version,
+            out_ep.interval,
+            self.config.fg_buffer_ms,
+            self.config.bg_buffer_ms,
+        );
+        self.packets_per_urb = packets;
+        self.out_urbs = (0..urbs)
+            .map(|_| IsoUrbSlot::new(packets, mps))
             .collect();
         self.fb_urbs = if alt.feedback_endpoint.is_some() {
             (0..FEEDBACK_URBS)
@@ -615,9 +653,16 @@ impl AudioSink for UsbExclusiveSink {
         let subslot = alt.subslot_size.max(2);
         let total_frames = interleaved.len() / ch;
         let mut frames_consumed = 0usize;
+        let n_pkts = self.packets_per_urb.max(1);
+        let max_pkt = (out_ep.max_packet_size as usize).max(1);
+        let bpf = (ch * subslot as usize).max(1);
+        let max_frames = (max_pkt / bpf).max(1);
 
         while frames_consumed < total_frames {
-            let slot_idx = self.next_urb_idx % self.out_urbs.len();
+            let slot_idx = self.next_urb_idx % self.out_urbs.len().max(1);
+            if self.out_urbs.is_empty() {
+                return Err("USB sink not opened".to_string());
+            }
             if self.out_urbs[slot_idx].in_flight {
                 self.reap_completed_urbs();
                 if self.out_urbs[slot_idx].in_flight {
@@ -627,15 +672,16 @@ impl AudioSink for UsbExclusiveSink {
             }
 
             let mut buf_off = 0usize;
-            let mut pkt_sizes = [0usize; PACKETS_PER_URB];
+            let mut pkt_sizes = vec![0usize; n_pkts];
             let mut pkts_built = 0usize;
 
-            for p in 0..PACKETS_PER_URB {
+            for p in 0..n_pkts {
                 let want_frames = self
                     .feedback_tracker
                     .as_mut()
                     .map(|t| t.next_packet_frames())
-                    .unwrap_or(6);
+                    .unwrap_or(max_frames)
+                    .clamp(1, max_frames);
                 let take_frames = want_frames.min(total_frames - frames_consumed);
                 if take_frames == 0 {
                     break;
@@ -716,16 +762,17 @@ impl AudioSink for UsbExclusiveSink {
         }
         let copy_len = interleaved_msb.len().min(slot.data_buf.len());
         slot.data_buf[..copy_len].copy_from_slice(&interleaved_msb[..copy_len]);
-        let per_pkt = (copy_len / PACKETS_PER_URB).max(1);
+        let per_pkt = (copy_len / self.packets_per_urb.max(1)).max(1);
+        let max_pkt = (out_ep.max_packet_size as usize).max(1);
         let data_ptr = slot.data_buf.as_mut_ptr() as *mut c_void;
         let descs = slot.descs_mut();
         let mut remaining = copy_len;
         let mut pkts = 0usize;
-        for d in descs.iter_mut().take(PACKETS_PER_URB) {
+        for d in descs.iter_mut().take(self.packets_per_urb.max(1)) {
             if remaining == 0 {
                 break;
             }
-            let sz = per_pkt.min(remaining);
+            let sz = per_pkt.min(remaining).min(max_pkt);
             d.length = sz as u32;
             d.actual_length = 0;
             d.status = 0;
@@ -843,5 +890,29 @@ impl AudioSink for UsbExclusiveSink {
 impl Drop for UsbExclusiveSink {
     fn drop(&mut self) {
         self.close();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn uac2_background_ring_is_96_to_128ms() {
+        let (urbs, packets) = iso_ring(UacVersion::Uac2, 1, 200, 1500);
+        assert_eq!(packets, 64);
+        assert_eq!(urbs, 16);
+        let us = urbs as u32 * packets as u32 * 125;
+        assert!((96_000..=128_000).contains(&us));
+        let (urbs_lo, packets_lo) = iso_ring(UacVersion::Uac2, 1, 96, 96);
+        assert_eq!(packets_lo, 48);
+        assert_eq!(urbs_lo, 16);
+    }
+
+    #[test]
+    fn uac1_ring_stays_8_to_12_urbs() {
+        let (urbs, packets) = iso_ring(UacVersion::Uac1, 1, 200, 1500);
+        assert_eq!(packets, 8);
+        assert!((8..=12).contains(&urbs));
     }
 }

@@ -11,7 +11,7 @@ import Icon from '@/components/Icon';
 import { SheetModal } from '@/components/SheetModal';
 import { useAudioRoute } from '@/hooks/useAudioRoute';
 import { useT } from '@/i18n';
-import { transcodeTarget } from '@/lib/audioQuality';
+import { transcodeTarget, usbContainerFormat } from '@/lib/audioQuality';
 import { routeLook } from '@/lib/audioRouteTypes';
 import { useAudiophile } from '@/store/audiophile';
 import { useAuthStore } from '@/store/auth';
@@ -358,7 +358,13 @@ export function SignalPathSheet({
               label={t('Output format')}
               value={
                 isAudiophile && signalPath.outputSampleRate > 0
-                  ? `${fmtHz(signalPath.outputSampleRate)}${signalPath.outputBitDepth > 0 ? ` · ${signalPath.outputBitDepth}-bit` : ''}`
+                  ? usbContainerFormat(
+                      t,
+                      signalPath.outputSampleRate,
+                      srcBits,
+                      signalPath.outputBitDepth,
+                      bitPerfectReal,
+                    ) || t('Managed by Android mixer')
                   : t('Managed by Android mixer')
               }
               accent={bitPerfectReal ? 'green' : isWarning ? 'amber' : undefined}

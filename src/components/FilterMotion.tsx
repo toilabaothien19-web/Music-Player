@@ -95,12 +95,14 @@ export function FilterChip({
       accessibilityRole="button"
       accessibilityState={{ selected: active }}
       collapsable={false}
+      hitSlop={8}
       onPress={onPress}
       onPressIn={() => pressScale(scale, true, reduce)}
       onPressOut={() => pressScale(scale, false, reduce)}
       onLayout={(e) => onLayoutX?.(e.nativeEvent.layout.x)}
     >
       <Animated.View
+        pointerEvents="none"
         style={[
           {
             flexDirection: 'row',
@@ -116,6 +118,7 @@ export function FilterChip({
       >
         {leading}
         <Animated.Text
+          pointerEvents="none"
           numberOfLines={1}
           style={[
             {

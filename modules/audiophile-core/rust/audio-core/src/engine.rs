@@ -130,6 +130,24 @@ struct EngineInner {
     recent_logs: VecDeque<String>,
 }
 
+/// Nice the calling thread so a background cgroup does not starve USB URB
+/// submission or FLAC decode. `who = 0` is the whole process, which would let
+/// the decoder's -10 wipe the playback thread's -19, so the tid is used.
+/// Permission errors are ignored.
+fn elevate_thread_priority(nice: i32) {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    unsafe {
+        let tid = libc::syscall(libc::SYS_gettid) as libc::id_t;
+        if libc::setpriority(libc::PRIO_PROCESS, tid, nice) != 0 {
+            let _ = libc::setpriority(libc::PRIO_PROCESS, 0, nice);
+        }
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    {
+        let _ = nice;
+    }
+}
+
 fn push_log(g: &mut EngineInner, line: impl Into<String>) {
     let clean = sanitize_url_for_log(&line.into());
     if g.recent_logs.len() >= MAX_RECENT_LOGS {
@@ -540,6 +558,7 @@ impl AudioEngine {
         let pb_handle = thread::Builder::new()
             .name("audiophile-output".to_string())
             .spawn(move || {
+                elevate_thread_priority(-19);
                 let mut current_fmt = info;
                 let mut dsp = {
                     let g = engine_ref.lock().unwrap();
@@ -981,6 +1000,7 @@ impl AudioEngine {
         let handle = thread::Builder::new()
             .name("audiophile-test-tone".to_string())
             .spawn(move || {
+                elevate_thread_priority(-19);
                 let cfg = StreamConfig {
                     sample_rate: 48_000,
                     bit_depth: 24,

@@ -49,6 +49,7 @@ import { systemAccentAvailable } from '@/lib/materialYou';
 import { loadPastEvents, startPerfLog } from '@/lib/perfLog';
 import { queryClient } from '@/lib/query';
 import { primaryUrl } from '@/lib/serverUrls';
+import { useLibraryAutoSync } from '@/hooks/useLibraryAutoSync';
 import { useLocalAutoRefresh } from '@/hooks/useLocalAutoRefresh';
 import { usePodcastAutoRefresh } from '@/hooks/usePodcastAutoRefresh';
 import { useAuthStore } from '@/store/auth';
@@ -165,6 +166,7 @@ export default function RootLayout() {
   // flag: settings hydrate after the first render, and a flag already set by
   // then would apply a family that isn't loaded yet.
   const [loadedCustom, setLoadedCustom] = useState<string | null>(null);
+  useLibraryAutoSync();
   useLocalAutoRefresh();
   usePodcastAutoRefresh();
 

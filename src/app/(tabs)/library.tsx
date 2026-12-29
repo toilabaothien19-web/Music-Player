@@ -54,6 +54,7 @@ import { FilterFade } from '@/components/FilterMotion';
 import { SourceFilterBar } from '@/components/SourceFilterBar';
 import { collectSmartPlaylistPool, useSmartPlaylists } from '@/store/smartPlaylists';
 import { matchesSourceFilter, useSourceFilter } from '@/store/sourceFilter';
+import { useLibraryMirror } from '@/store/libraryMirror';
 import { serverProfileKey } from '@/lib/profileIdentity';
 import type { Song } from '@/api/subsonic';
 import { usePressFeedback } from '@/hooks/usePressFeedback';
@@ -236,6 +237,7 @@ function usePullRefresh(...queries: { refetch: () => Promise<{ isError: boolean 
   const [refreshing, setRefreshing] = useState(false);
   const onRefresh = async () => {
     setRefreshing(true);
+    void useLibraryMirror.getState().syncAllActiveServers();
     const results = await Promise.all(queries.map((q) => q.refetch()));
     setRefreshing(false);
     if (results.some((r) => r.isError)) toast(t("Couldn't refresh your library."));

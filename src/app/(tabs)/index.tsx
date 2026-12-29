@@ -74,6 +74,7 @@ import { profileScopeId, useAuthStore } from '@/store/auth';
 import { serverProfileKey } from '@/lib/profileIdentity';
 import { matchesSourceFilter, useSourceFilter } from '@/store/sourceFilter';
 import { checkAutoUrlNow } from '@/store/autoUrl';
+import { useLibraryMirror } from '@/store/libraryMirror';
 import { useLastPlayed } from '@/store/lastPlayed';
 import { usePlayHistory } from '@/store/playHistory';
 import { usePlayerStore } from '@/store/player';
@@ -1298,6 +1299,7 @@ export default function HomeScreen() {
 
   async function onRefresh() {
     setRefreshing(true);
+    void useLibraryMirror.getState().syncAllActiveServers();
     await queryClient.invalidateQueries();
     setReshuffleKey((k) => k + 1);
     setRefreshing(false);

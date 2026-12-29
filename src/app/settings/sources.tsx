@@ -18,7 +18,7 @@ import {
 } from '@/components/SettingsUI';
 import { useT, type TFunction } from '@/i18n';
 import { requestAddProfile } from '@/lib/loginIntent';
-import { isActiveProfile, serverProfileKey } from '@/lib/profileIdentity';
+import { isActiveProfile, serverKeyListed, serverProfileKey } from '@/lib/profileIdentity';
 import { accountLabel } from '@/lib/serverLogo';
 import {
   type OfflineProfile,
@@ -82,7 +82,7 @@ export default function MusicSourcesScreen() {
     const st = useAuthStore.getState();
     const primary = st.auth ? serverProfileKey(st.auth) : null;
     try {
-      if (primary && primary !== key && !st.activeServerKeys.includes(key)) {
+      if (primary && primary !== key && !serverKeyListed(st.activeServerKeys, key)) {
         await st.toggleActiveServer(profile);
       }
       const mode = await switchProfile(profile);
@@ -95,10 +95,11 @@ export default function MusicSourcesScreen() {
   async function toggleServer(profile: ServerProfile, next: boolean) {
     const key = serverProfileKey(profile);
     const primary = auth ? serverProfileKey(auth) : null;
-    const on = primary === key || activeServerKeys.includes(key);
+    const on = primary === key || serverKeyListed(activeServerKeys, key);
     if (next === on) return;
     if (!next && primary === key) return;
     await toggleActiveServer(profile);
+    if (next) void useLibraryMirror.getState().syncAllActiveServers();
   }
 
   return (
@@ -113,7 +114,7 @@ export default function MusicSourcesScreen() {
           {servers.map((p) => {
             const key = serverProfileKey(p);
             const primary = !!auth && isActiveProfile(p, session);
-            const on = primary || activeServerKeys.includes(key);
+            const on = primary || serverKeyListed(activeServerKeys, key);
             const status = serverStatus[key];
             return (
               <View key={key} style={styles.row}>

@@ -50,6 +50,7 @@ class AudiophileCoreModule : Module() {
       "onDacStateChange",
       "onHardwareVolumeChange",
       "onError",
+      "onTransportCommand",
     )
 
     OnCreate {
@@ -87,8 +88,18 @@ class AudiophileCoreModule : Module() {
           )
         }.also { it.register() }
 
+        // Lock screen / notification / headset. Not an AppState hook: leaving
+        // the app must not pause or reopen the USB stream.
+        AudiophilePlaybackService.onTransport = { action, value ->
+          safeSendEvent(
+            "onTransportCommand",
+            mapOf("action" to action, "value" to (value?.toDouble() ?: 0.0)),
+          )
+        }
+
         NativeAudioCore.playbackStateListener = { playing, posMs, durMs, ended ->
           volumeController?.onPlaybackChanged(playing)
+          AudiophilePlaybackService.noteProgress(playing, posMs, durMs)
           safeSendEvent(
             "onPlaybackStateChange",
             mapOf(
@@ -145,6 +156,7 @@ class AudiophileCoreModule : Module() {
       NativeAudioCore.playbackStateListener = null
       NativeAudioCore.trackTransitionListener = null
       NativeAudioCore.playbackErrorListener = null
+      AudiophilePlaybackService.onTransport = null
       try {
         ioExecutor.shutdownNow()
       } catch (_: Throwable) {
@@ -271,8 +283,11 @@ class AudiophileCoreModule : Module() {
       if (NativeAudioCore.isLoaded) {
         NativeAudioCore.nativePause()
       }
-      appContext.reactContext?.let {
-        AudiophilePlaybackService.startOrUpdate(it, lastTitle, lastArtist, false)
+      val ctx = appContext.reactContext ?: return@Function
+      // Stop already released the session. Starting the service again would
+      // put it back in front of the default player's MediaSession.
+      if (AudiophilePlaybackService.isServiceRunning) {
+        AudiophilePlaybackService.startOrUpdate(ctx, lastTitle, lastArtist, false)
       }
     }
 
@@ -680,6 +695,23 @@ class AudiophileCoreModule : Module() {
       lastArtist = artist
       appContext.reactContext?.let {
         AudiophilePlaybackService.startOrUpdate(it, title, artist, isPlaying)
+      }
+    }
+
+    Function("updateMediaMetadata") { meta: Map<String, Any?> ->
+      val title = meta["title"] as? String ?: lastTitle
+      val artist = meta["artist"] as? String ?: lastArtist
+      val album = meta["album"] as? String ?: ""
+      val playing = meta["isPlaying"] as? Boolean ?: true
+      val duration = (meta["durationMs"] as? Number)?.toLong() ?: -1L
+      val position = (meta["positionMs"] as? Number)?.toLong() ?: -1L
+      val artwork = meta["artworkUrl"] as? String
+      lastTitle = title
+      lastArtist = artist
+      appContext.reactContext?.let {
+        AudiophilePlaybackService.startOrUpdate(
+          it, title, artist, playing, album, duration, position, artwork,
+        )
       }
     }
   }

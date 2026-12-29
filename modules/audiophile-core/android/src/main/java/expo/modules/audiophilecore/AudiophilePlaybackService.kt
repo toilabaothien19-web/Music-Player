@@ -3,47 +3,114 @@ package expo.modules.audiophilecore
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
+import android.app.PendingIntent
 import android.app.Service
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.net.wifi.WifiManager
 import android.os.Build
+import android.os.Handler
 import android.os.IBinder
+import android.os.Looper
 import android.os.PowerManager
+import android.os.SystemClock
+import android.support.v4.media.MediaMetadataCompat
+import android.support.v4.media.session.MediaSessionCompat
+import android.support.v4.media.session.PlaybackStateCompat
 import androidx.core.app.NotificationCompat
+import androidx.media.app.NotificationCompat.MediaStyle
+import java.net.HttpURLConnection
+import java.net.URL
+import java.util.concurrent.Executors
 
 /**
- * ForegroundService (`mediaPlayback`) holding a `PARTIAL_WAKE_LOCK` while USB DAC or
- * native audiophile playback is active so Android Doze cannot starve USB Isochronous URBs.
+ * ForegroundService (`mediaPlayback`) holding a `PARTIAL_WAKE_LOCK` and a Wi-Fi
+ * lock while USB DAC or native audiophile playback is active, plus the
+ * MediaSession Android's media controls and lock screen actually read.
+ * Released on stop so it does not fight the default player's session.
  */
 class AudiophilePlaybackService : Service() {
   private var wakeLock: PowerManager.WakeLock? = null
+  private var wifiLock: WifiManager.WifiLock? = null
+  private var session: MediaSessionCompat? = null
+  private val artExecutor = Executors.newSingleThreadExecutor()
+  private val mainHandler = Handler(Looper.getMainLooper())
+  private var artBitmap: Bitmap? = null
+  private var artUrl: String? = null
+
+  private var title: String = "Reresonus"
+  private var artist: String = "Bit-Perfect USB Audio"
+  private var album: String = ""
+  private var playing: Boolean = true
+  private var durationMs: Long = 0L
+  private var positionMs: Long = 0L
 
   override fun onCreate() {
     super.onCreate()
     isServiceRunning = true
+    instance = this
     createNotificationChannel()
     val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager
     wakeLock = pm?.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, WAKE_LOCK_TAG)?.apply {
       setReferenceCounted(false)
     }
+    val wifi = applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
+    val mode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+      WifiManager.WIFI_MODE_FULL_LOW_LATENCY
+    } else {
+      @Suppress("DEPRECATION")
+      WifiManager.WIFI_MODE_FULL_HIGH_PERF
+    }
+    wifiLock = wifi?.createWifiLock(mode, WIFI_LOCK_TAG)?.apply { setReferenceCounted(false) }
+    val s = MediaSessionCompat(this, "ReresonusAudiophile")
+    s.setFlags(
+      MediaSessionCompat.FLAG_HANDLES_MEDIA_BUTTONS or
+        MediaSessionCompat.FLAG_HANDLES_TRANSPORT_CONTROLS,
+    )
+    s.setCallback(SessionCallback())
+    s.isActive = true
+    session = s
   }
 
   override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
     when (intent?.action) {
       ACTION_STOP -> {
-        releaseWakeLock()
+        releaseLocks()
+        releaseSession()
         isServiceRunning = false
         stopForeground(STOP_FOREGROUND_REMOVE)
         stopSelf()
         return START_NOT_STICKY
       }
-      ACTION_START, ACTION_UPDATE -> {
+      ACTION_PLAY -> {
+        emitTransport("play", null)
+        playing = true
+        applyPlaybackState()
+        renotify()
+        acquireLocks()
+      }
+      ACTION_PAUSE -> {
+        emitTransport("pause", null)
+        playing = false
+        applyPlaybackState()
+        renotify()
+        releaseLocks()
+      }
+      ACTION_NEXT -> emitTransport("next", null)
+      ACTION_PREV -> emitTransport("previous", null)
+      ACTION_SEEK -> {
+        val ms = intent.getLongExtra(EXTRA_POSITION, 0L)
+        positionMs = ms
+        applyPlaybackState()
+        emitTransport("seek", ms)
+      }
+      ACTION_START, ACTION_UPDATE, null -> {
         isServiceRunning = true
-        val title = intent.getStringExtra(EXTRA_TITLE) ?: "Reresonus"
-        val artist = intent.getStringExtra(EXTRA_ARTIST) ?: "Bit-Perfect USB Audio"
-        val playing = intent.getBooleanExtra(EXTRA_PLAYING, true)
-        val notification = buildNotification(title, artist, playing)
+        if (intent != null) applyIntent(intent)
+        val notification = buildNotification()
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
           startForeground(
             NOTIFICATION_ID,
@@ -53,40 +120,167 @@ class AudiophilePlaybackService : Service() {
         } else {
           startForeground(NOTIFICATION_ID, notification)
         }
-        if (playing) acquireWakeLock() else releaseWakeLock()
+        applyMetadata()
+        applyPlaybackState()
+        if (playing) acquireLocks() else releaseLocks()
       }
     }
     return START_STICKY
   }
 
   override fun onDestroy() {
-    releaseWakeLock()
+    releaseLocks()
+    releaseSession()
+    artExecutor.shutdownNow()
     isServiceRunning = false
+    if (instance === this) instance = null
     super.onDestroy()
   }
 
   override fun onBind(intent: Intent?): IBinder? = null
 
-  private fun acquireWakeLock() {
+  private fun applyIntent(intent: Intent) {
+    title = intent.getStringExtra(EXTRA_TITLE) ?: title
+    artist = intent.getStringExtra(EXTRA_ARTIST) ?: artist
+    if (intent.hasExtra(EXTRA_ALBUM)) album = intent.getStringExtra(EXTRA_ALBUM) ?: ""
+    playing = intent.getBooleanExtra(EXTRA_PLAYING, playing)
+    if (intent.hasExtra(EXTRA_DURATION)) {
+      durationMs = intent.getLongExtra(EXTRA_DURATION, durationMs).coerceAtLeast(0L)
+    }
+    if (intent.hasExtra(EXTRA_POSITION)) {
+      positionMs = intent.getLongExtra(EXTRA_POSITION, positionMs).coerceAtLeast(0L)
+    }
+    val nextArt = intent.getStringExtra(EXTRA_ARTWORK)
+    if (nextArt != artUrl) {
+      artUrl = nextArt
+      artBitmap = null
+      if (!nextArt.isNullOrBlank()) loadArtwork(nextArt)
+    }
+  }
+
+  fun noteProgress(isPlaying: Boolean, posMs: Long, durMs: Long) {
+    if (Looper.myLooper() != Looper.getMainLooper()) {
+      mainHandler.post { noteProgress(isPlaying, posMs, durMs) }
+      return
+    }
+    val buttonChanged = isPlaying != playing
+    playing = isPlaying
+    positionMs = posMs.coerceAtLeast(0L)
+    if (durMs > 0) durationMs = durMs
+    applyPlaybackState()
+    if (buttonChanged) renotify()
+    if (playing) acquireLocks() else releaseLocks()
+  }
+
+  private fun emitTransport(action: String, value: Long?) {
+    try {
+      onTransport?.invoke(action, value)
+    } catch (_: Throwable) {
+      // JS runtime may already be gone.
+    }
+  }
+
+  private fun acquireLocks() {
     try {
       if (wakeLock?.isHeld == false) {
-        wakeLock?.acquire(6 * 60 * 60 * 1000L) // 6h safety ceiling
+        wakeLock?.acquire(6 * 60 * 60 * 1000L)
       }
       isWakeLockHeld = wakeLock?.isHeld == true
     } catch (_: Throwable) {
       isWakeLockHeld = false
     }
+    try {
+      if (wifiLock?.isHeld == false) wifiLock?.acquire()
+    } catch (_: Throwable) {
+      // Wi-Fi lock is best-effort; USB playback must still run without it.
+    }
   }
 
-  private fun releaseWakeLock() {
+  private fun releaseLocks() {
     try {
-      if (wakeLock?.isHeld == true) {
-        wakeLock?.release()
-      }
+      if (wakeLock?.isHeld == true) wakeLock?.release()
       isWakeLockHeld = false
     } catch (_: Throwable) {
       isWakeLockHeld = false
     }
+    try {
+      if (wifiLock?.isHeld == true) wifiLock?.release()
+    } catch (_: Throwable) {
+      // ignore
+    }
+  }
+
+  private fun releaseSession() {
+    session?.run {
+      isActive = false
+      release()
+    }
+    session = null
+  }
+
+  private fun applyMetadata() {
+    val meta = MediaMetadataCompat.Builder()
+      .putString(MediaMetadataCompat.METADATA_KEY_TITLE, title)
+      .putString(MediaMetadataCompat.METADATA_KEY_ARTIST, artist)
+      .putString(MediaMetadataCompat.METADATA_KEY_ALBUM, album)
+      .putLong(MediaMetadataCompat.METADATA_KEY_DURATION, durationMs.coerceAtLeast(0L))
+    artBitmap?.let {
+      meta.putBitmap(MediaMetadataCompat.METADATA_KEY_ALBUM_ART, it)
+      meta.putBitmap(MediaMetadataCompat.METADATA_KEY_ART, it)
+    }
+    session?.setMetadata(meta.build())
+  }
+
+  private fun applyPlaybackState() {
+    val state = when {
+      !isServiceRunning -> PlaybackStateCompat.STATE_STOPPED
+      playing -> PlaybackStateCompat.STATE_PLAYING
+      else -> PlaybackStateCompat.STATE_PAUSED
+    }
+    val speed = if (playing) 1f else 0f
+    val ps = PlaybackStateCompat.Builder()
+      .setActions(
+        PlaybackStateCompat.ACTION_PLAY or
+          PlaybackStateCompat.ACTION_PAUSE or
+          PlaybackStateCompat.ACTION_PLAY_PAUSE or
+          PlaybackStateCompat.ACTION_SKIP_TO_NEXT or
+          PlaybackStateCompat.ACTION_SKIP_TO_PREVIOUS or
+          PlaybackStateCompat.ACTION_SEEK_TO or
+          PlaybackStateCompat.ACTION_STOP,
+      )
+      .setState(state, positionMs, speed, SystemClock.elapsedRealtime())
+      .build()
+    session?.setPlaybackState(ps)
+  }
+
+  private fun loadArtwork(url: String) {
+    artExecutor.execute {
+      val bmp = fetchBitmap(url) ?: return@execute
+      mainHandler.post {
+        if (url != artUrl) return@post
+        artBitmap = bmp
+        applyMetadata()
+        renotify()
+      }
+    }
+  }
+
+  private fun fetchBitmap(url: String): Bitmap? {
+    return try {
+      val conn = (URL(url).openConnection() as HttpURLConnection).apply {
+        connectTimeout = 4000
+        readTimeout = 4000
+        instanceFollowRedirects = true
+      }
+      conn.inputStream.use { BitmapFactory.decodeStream(it) }
+    } catch (_: Throwable) {
+      null
+    }
+  }
+
+  private fun renotify() {
+    val nm = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return
+    nm.notify(NOTIFICATION_ID, buildNotification())
   }
 
   private fun createNotificationChannel() {
@@ -99,22 +293,91 @@ class AudiophilePlaybackService : Service() {
       ).apply {
         description = "Keeps USB DAC playback active in the background"
         setShowBadge(false)
+        lockscreenVisibility = Notification.VISIBILITY_PUBLIC
       }
       mgr.createNotificationChannel(ch)
     }
   }
 
-  private fun buildNotification(title: String, artist: String, playing: Boolean): Notification {
+  private fun contentIntent(): PendingIntent? {
+    val launch = packageManager.getLaunchIntentForPackage(packageName) ?: return null
+    launch.flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+    val flags = PendingIntent.FLAG_UPDATE_CURRENT or pendingImmutable()
+    return PendingIntent.getActivity(this, 0, launch, flags)
+  }
+
+  private fun actionIntent(action: String): PendingIntent {
+    val intent = Intent(this, AudiophilePlaybackService::class.java).apply { this.action = action }
+    val flags = PendingIntent.FLAG_UPDATE_CURRENT or pendingImmutable()
+    return PendingIntent.getService(this, action.hashCode(), intent, flags)
+  }
+
+  private fun pendingImmutable(): Int {
+    return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) PendingIntent.FLAG_IMMUTABLE else 0
+  }
+
+  private fun buildNotification(): Notification {
     val statusText = if (playing) artist else "$artist · Paused"
-    return NotificationCompat.Builder(this, CHANNEL_ID)
+    val playPause = if (playing) {
+      action(android.R.drawable.ic_media_pause, "Pause", ACTION_PAUSE)
+    } else {
+      action(android.R.drawable.ic_media_play, "Play", ACTION_PLAY)
+    }
+    val style = MediaStyle()
+      .setShowActionsInCompactView(0, 1, 2)
+    session?.sessionToken?.let { style.setMediaSession(it) }
+    val builder = NotificationCompat.Builder(this, CHANNEL_ID)
       .setContentTitle(title)
       .setContentText(statusText)
       .setSmallIcon(android.R.drawable.ic_media_play)
       .setOngoing(playing)
       .setOnlyAlertOnce(true)
+      .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
       .setCategory(NotificationCompat.CATEGORY_TRANSPORT)
       .setPriority(NotificationCompat.PRIORITY_LOW)
-      .build()
+      .setContentIntent(contentIntent())
+      .addAction(action(android.R.drawable.ic_media_previous, "Previous", ACTION_PREV))
+      .addAction(playPause)
+      .addAction(action(android.R.drawable.ic_media_next, "Next", ACTION_NEXT))
+      .setStyle(style)
+    artBitmap?.let { builder.setLargeIcon(it) }
+    return builder.build()
+  }
+
+  private fun action(icon: Int, label: String, action: String): NotificationCompat.Action {
+    return NotificationCompat.Action(icon, label, actionIntent(action))
+  }
+
+  private inner class SessionCallback : MediaSessionCompat.Callback() {
+    override fun onPlay() {
+      emitTransport("play", null)
+    }
+
+    override fun onPause() {
+      emitTransport("pause", null)
+    }
+
+    override fun onSkipToNext() {
+      emitTransport("next", null)
+    }
+
+    override fun onSkipToPrevious() {
+      emitTransport("previous", null)
+    }
+
+    override fun onSeekTo(pos: Long) {
+      positionMs = pos.coerceAtLeast(0L)
+      applyPlaybackState()
+      emitTransport("seek", positionMs)
+    }
+
+    override fun onStop() {
+      emitTransport("stop", null)
+      releaseLocks()
+      releaseSession()
+      stopForeground(STOP_FOREGROUND_REMOVE)
+      stopSelf()
+    }
   }
 
   companion object {
@@ -124,23 +387,52 @@ class AudiophilePlaybackService : Service() {
     @Volatile
     var isWakeLockHeld: Boolean = false
 
+    @Volatile
+    var instance: AudiophilePlaybackService? = null
+
+    @Volatile
+    var onTransport: ((action: String, value: Long?) -> Unit)? = null
+
     private const val CHANNEL_ID = "audiophile_engine_playback"
     private const val NOTIFICATION_ID = 4401
     private const val WAKE_LOCK_TAG = "Reresonus:AudiophileUsbPlayback"
+    private const val WIFI_LOCK_TAG = "Reresonus:AudiophileWifi"
 
     const val ACTION_START = "expo.modules.audiophilecore.ACTION_START"
     const val ACTION_UPDATE = "expo.modules.audiophilecore.ACTION_UPDATE"
     const val ACTION_STOP = "expo.modules.audiophilecore.ACTION_STOP"
+    const val ACTION_PLAY = "expo.modules.audiophilecore.ACTION_PLAY"
+    const val ACTION_PAUSE = "expo.modules.audiophilecore.ACTION_PAUSE"
+    const val ACTION_NEXT = "expo.modules.audiophilecore.ACTION_NEXT"
+    const val ACTION_PREV = "expo.modules.audiophilecore.ACTION_PREV"
+    const val ACTION_SEEK = "expo.modules.audiophilecore.ACTION_SEEK"
     const val EXTRA_TITLE = "title"
     const val EXTRA_ARTIST = "artist"
+    const val EXTRA_ALBUM = "album"
     const val EXTRA_PLAYING = "playing"
+    const val EXTRA_DURATION = "durationMs"
+    const val EXTRA_POSITION = "positionMs"
+    const val EXTRA_ARTWORK = "artworkUrl"
 
-    fun startOrUpdate(context: Context, title: String, artist: String, playing: Boolean) {
+    fun startOrUpdate(
+      context: Context,
+      title: String,
+      artist: String,
+      playing: Boolean,
+      album: String? = null,
+      durationMs: Long = -1L,
+      positionMs: Long = -1L,
+      artworkUrl: String? = null,
+    ) {
       val intent = Intent(context, AudiophilePlaybackService::class.java).apply {
         action = ACTION_UPDATE
         putExtra(EXTRA_TITLE, title)
         putExtra(EXTRA_ARTIST, artist)
+        if (album != null) putExtra(EXTRA_ALBUM, album)
         putExtra(EXTRA_PLAYING, playing)
+        if (durationMs >= 0) putExtra(EXTRA_DURATION, durationMs)
+        if (positionMs >= 0) putExtra(EXTRA_POSITION, positionMs)
+        if (artworkUrl != null) putExtra(EXTRA_ARTWORK, artworkUrl)
       }
       try {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && playing) {
@@ -151,6 +443,10 @@ class AudiophilePlaybackService : Service() {
       } catch (_: Throwable) {
         // Ignore background start restriction if app is not foregrounded
       }
+    }
+
+    fun noteProgress(playing: Boolean, positionMs: Long, durationMs: Long) {
+      instance?.noteProgress(playing, positionMs, durationMs)
     }
 
     fun stop(context: Context) {

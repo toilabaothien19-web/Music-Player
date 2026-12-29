@@ -12,7 +12,7 @@ import { type Song } from '@/api/subsonic';
 import Icon from '@/components/Icon';
 import { useAudioRoute } from '@/hooks/useAudioRoute';
 import { useT } from '@/i18n';
-import { transcodeTarget } from '@/lib/audioQuality';
+import { transcodeTarget, usbContainerFormat } from '@/lib/audioQuality';
 import { useAudiophile } from '@/store/audiophile';
 import { useAuthStore } from '@/store/auth';
 import { useNetworkType } from '@/store/networkType';
@@ -121,9 +121,16 @@ export function AudioSignalBar({
   }
 
   const outSpecParts: string[] = [];
-  if (outRate > 0) outSpecParts.push(fmtKhz(outRate));
-  if (outBits > 0 && outLabel.includes('USB')) outSpecParts.push(`${outBits}-bit`);
-  const outText = outSpecParts.length > 0 ? `${outLabel}: ${outSpecParts.join(' ')}` : outLabel;
+  if (outRate > 0 && !outLabel.includes('USB')) outSpecParts.push(fmtKhz(outRate));
+  const usbSpec =
+    isAudiophile && outLabel.includes('USB') && outRate > 0
+      ? usbContainerFormat(t, outRate, srcBits, outBits, bitPerfectReal)
+      : '';
+  const outText = usbSpec
+    ? `${outLabel}: ${usbSpec}`
+    : outSpecParts.length > 0
+      ? `${outLabel}: ${outSpecParts.join(' ')}`
+      : outLabel;
 
   const dotColor = bitPerfectReal
     ? '#22C55E'

@@ -151,6 +151,11 @@ export interface DacStateEvent {
   reason?: string;
 }
 
+export interface TransportCommandEvent {
+  action: string;
+  value?: number;
+}
+
 export interface NativeAudiophileCore {
   isNativeAvailable: () => boolean;
   detectDac: () => UsbDacInfo[];
@@ -269,6 +274,15 @@ export interface NativeAudiophileCore {
   saveLocalLrc: (audioPath: string, lrcText: string) => Promise<{ ok: boolean; path?: string; error?: string }>;
   copyToClipboard: (text: string) => void;
   updateNotificationMetadata: (title: string, artist: string, isPlaying: boolean) => void;
+  updateMediaMetadata: (meta: {
+    title: string;
+    artist: string;
+    album?: string;
+    isPlaying: boolean;
+    durationMs?: number;
+    positionMs?: number;
+    artworkUrl?: string;
+  }) => void;
   addListener: <T>(eventName: string, listener: (event: T) => void) => { remove: () => void };
 }
 
@@ -512,6 +526,7 @@ let playbackBridgeHandlers: {
   onTransition?: (e: TrackTransitionEvent) => void;
   onError?: (e: PlaybackErrorEvent) => void;
   onDacDetached?: () => void;
+  onTransport?: (e: TransportCommandEvent) => void;
 } = {};
 
 export function registerAudiophilePlayerHandlers(handlers: typeof playbackBridgeHandlers) {
@@ -818,6 +833,9 @@ export const useAudiophile = create<AudiophileState>((set, get) => ({
           const msg = e.message ?? 'Unknown engine error';
           set({ lastError: msg });
           appendPlaybackLog(`[engine] ${e.code ? `[${e.code}] ` : ''}${msg}`);
+        });
+        audiophileNative.addListener<TransportCommandEvent>('onTransportCommand', (e) => {
+          playbackBridgeHandlers.onTransport?.(e);
         });
       } catch {
         eventsWired = false;
