@@ -26,6 +26,8 @@ import { EmptyState } from '@/components/EmptyState';
 import { Message } from '@/components/Message';
 import { OfflineIndicator } from '@/components/OfflineIndicator';
 import { SearchBox } from '@/components/SearchBox';
+import { FilterFade } from '@/components/FilterMotion';
+import { SourceFilterBar } from '@/components/SourceFilterBar';
 import { TrackRow } from '@/components/TrackRow';
 import { useDebounce } from '@/hooks/useDebounce';
 import { songsLabel, episodesLabel, useT } from '@/i18n';
@@ -36,8 +38,10 @@ import { loadStations } from '@/lib/stations';
 import { playRadio } from '@/lib/playRadio';
 import { haptic } from '@/lib/haptics';
 import { onTabReselect, takeSearchFocus } from '@/lib/tabOrigin';
+import { serverProfileKey } from '@/lib/profileIdentity';
 import { bump } from '@/lib/perfLog';
 import { useAuthStore } from '@/store/auth';
+import { matchesSourceFilter, useSourceFilter } from '@/store/sourceFilter';
 import { useMediaMenu } from '@/store/mediaMenu';
 import { currentSong, usePlayerStore } from '@/store/player';
 import { useRecentSearches, type RecentItem } from '@/store/recentSearches';
@@ -216,6 +220,11 @@ export default function SearchScreen() {
     enabled: canSearch && searchable,
   });
   const data = searchable ? found : undefined;
+  const source = useSourceFilter((s) => s.source);
+  const primaryKey = useAuthStore((s) => (s.auth ? serverProfileKey(s.auth) : ''));
+  const artists = (data?.artists ?? []).filter((a) => matchesSourceFilter(a, source, primaryKey));
+  const albums = (data?.albums ?? []).filter((a) => matchesSourceFilter(a, source, primaryKey));
+  const songs = (data?.songs ?? []).filter((s) => matchesSourceFilter(s, source, primaryKey));
 
   const openMediaMenu = useMediaMenu((s) => s.open);
   // Playlists: Subsonic's search3 doesn't return them, so they're filtered by
@@ -227,7 +236,9 @@ export default function SearchScreen() {
   });
   const playlistMatches =
     searchable
-      ? (playlists ?? []).filter((p) => matches(debouncedQuery, p.name))
+      ? (playlists ?? []).filter(
+          (p) => matches(debouncedQuery, p.name) && matchesSourceFilter(p, source, primaryKey),
+        )
       : [];
   // Stations, filtered the same way and for the same reason. Server only:
   // offline there's nothing to stream. Jellyfin's are its Live TV radio
@@ -275,9 +286,9 @@ export default function SearchScreen() {
    * and matches of another kind sitting behind it.
    */
   const shownCount =
-    (shows('artists') ? (data?.artists.length ?? 0) : 0) +
-    (shows('albums') ? (data?.albums.length ?? 0) : 0) +
-    (shows('songs') ? (data?.songs.length ?? 0) : 0) +
+    (shows('artists') ? artists.length : 0) +
+    (shows('albums') ? albums.length : 0) +
+    (shows('songs') ? songs.length : 0) +
     (shows('playlists') ? playlistMatches.length : 0) +
     (shows('podcasts') ? podcastMatches.length : 0) +
     (shows('radio') ? stationMatches.length : 0);
@@ -381,6 +392,8 @@ export default function SearchScreen() {
         onChangeText={setQuery}
       />
 
+      <SourceFilterBar stylePaddingHorizontal={pagePad} />
+
       {/* Only while something is being searched for. With the box empty this
           screen is the recent searches, and a filter over those narrows
           nothing: a chip is worth drawing where
@@ -414,7 +427,9 @@ export default function SearchScreen() {
           { paddingBottom: bottomPad, paddingHorizontal: pagePad },
         ]}
         keyboardShouldPersistTaps="handled"
+        nestedScrollEnabled
       >
+        <FilterFade filterKey={`${source}|${filter}`}>
         {showRecent ? (
           <View style={styles.section}>
             <View style={styles.recentHeader}>
@@ -524,14 +539,15 @@ export default function SearchScreen() {
           />
         ) : null}
 
-        {shows('artists') && data && data.artists.length > 0 ? (
+        {shows('artists') && artists.length > 0 ? (
           <View style={styles.section}>
             <Text style={styles.sectionTitle}>{t('Artists')}</Text>
             {artistGrid ? (
-              <View style={styles.grid}>{data.artists.map(renderArtist)}</View>
+              <View style={styles.grid}>{artists.map(renderArtist)}</View>
             ) : (
               <ScrollView
                 horizontal
+                nestedScrollEnabled
                 showsHorizontalScrollIndicator={false}
                 contentContainerStyle={styles.albumRow}
                 // Its own, and not the page's: a nested scroll view does not
@@ -540,35 +556,36 @@ export default function SearchScreen() {
                 // opened the artist.
                 keyboardShouldPersistTaps="handled"
               >
-                {data.artists.map(renderArtist)}
+                {artists.map(renderArtist)}
               </ScrollView>
             )}
           </View>
         ) : null}
 
-        {shows('albums') && data && data.albums.length > 0 ? (
+        {shows('albums') && albums.length > 0 ? (
           <View style={styles.section}>
             <Text style={styles.sectionTitle}>{t('Albums')}</Text>
             {albumGrid ? (
-              <View style={styles.grid}>{data.albums.map(renderAlbum)}</View>
+              <View style={styles.grid}>{albums.map(renderAlbum)}</View>
             ) : (
               <ScrollView
                 horizontal
+                nestedScrollEnabled
                 showsHorizontalScrollIndicator={false}
                 contentContainerStyle={styles.albumRow}
                 // Its own, like the row of artists above it.
                 keyboardShouldPersistTaps="handled"
               >
-                {data.albums.map(renderAlbum)}
+                {albums.map(renderAlbum)}
               </ScrollView>
             )}
           </View>
         ) : null}
 
-        {shows('songs') && data && data.songs.length > 0 ? (
+        {shows('songs') && songs.length > 0 ? (
           <View style={styles.section}>
             <Text style={styles.sectionTitle}>{t('Songs')}</Text>
-            {data.songs.map((song, i) => (
+            {songs.map((song, i) => (
               <TrackRow
                 key={song.id}
                 song={song}
@@ -585,7 +602,7 @@ export default function SearchScreen() {
                       href: `/album/${song.albumId}`,
                     });
                   }
-                  playQueue(data.songs, i);
+                  playQueue(songs, i);
                 }}
               />
             ))}
@@ -690,6 +707,7 @@ export default function SearchScreen() {
             ))}
           </View>
         ) : null}
+        </FilterFade>
       </ScrollView>
     </View>
   );

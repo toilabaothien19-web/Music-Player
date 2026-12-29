@@ -52,6 +52,7 @@ import { NextEpisodeCard } from '@/components/NextEpisodeCard';
 import { PodcastEpisodeCard } from '@/components/PodcastEpisodeCard';
 import { RadioCard } from '@/components/RadioCard';
 import { SavedQueueCard } from '@/components/SavedQueueCard';
+import { FilterChip, FilterFade, useReduceMotion } from '@/components/FilterMotion';
 import { SourceFilterBar } from '@/components/SourceFilterBar';
 import { WrappedCard } from '@/components/WrappedCard';
 import { TrackRow } from '@/components/TrackRow';
@@ -1233,6 +1234,10 @@ export default function HomeScreen() {
   // and Discover) bring a new selection even if the library hasn't changed.
   const [reshuffleKey, setReshuffleKey] = useState(0);
   const [homeFilter, setHomeFilter] = useState<'all' | 'music' | 'albums' | 'playlists'>('all');
+  const sourceKey = useSourceFilter((s) => s.source);
+  const reduceMotion = useReduceMotion();
+  const categoryScroll = useRef<ScrollView>(null);
+  const categoryX = useRef<Record<string, number>>({});
   const homeButtons = useSettings((s) => s.homeButtons);
   const showQuickGrid = useSettings((s) => s.showQuickGrid);
   const showPlayingElsewhere = useSettings((s) => s.showPlayingElsewhere);
@@ -1302,6 +1307,8 @@ export default function HomeScreen() {
     <SafeAreaView style={styles.safe} edges={['top']}>
       <ScrollView
         ref={scrollRef}
+        nestedScrollEnabled
+        keyboardShouldPersistTaps="handled"
         contentContainerStyle={[styles.content, { paddingBottom: bottomPad }]}
         refreshControl={
           <RefreshControl
@@ -1352,10 +1359,14 @@ export default function HomeScreen() {
         {showPlayingElsewhere ? <PlayingElsewhereCard /> : null}
         <WrappedCard />
         <ScrollView
+          ref={categoryScroll}
           horizontal
+          nestedScrollEnabled
+          keyboardShouldPersistTaps="handled"
           showsHorizontalScrollIndicator={false}
           style={styles.spotifyFilterRow}
           contentContainerStyle={styles.spotifyFilters}
+          pointerEvents="auto"
         >
           <DrawerAvatarButton size={34} />
           {(
@@ -1368,25 +1379,31 @@ export default function HomeScreen() {
           ).map((f) => {
             const active = homeFilter === f.key;
             return (
-              <Pressable
+              <FilterChip
                 key={f.key}
-                accessibilityRole="button"
-                accessibilityState={{ selected: active }}
+                label={t(f.label)}
+                active={active}
+                onLayoutX={(x) => {
+                  categoryX.current[f.key] = x;
+                }}
                 onPress={() => {
                   haptic('light');
                   setHomeFilter(f.key);
+                  const x = categoryX.current[f.key];
+                  if (x != null) {
+                    categoryScroll.current?.scrollTo({
+                      x: Math.max(0, x - 48),
+                      animated: !reduceMotion,
+                    });
+                  }
                 }}
-                style={[styles.spotifyChip, active && styles.spotifyChipActive]}
-              >
-                <Text style={[styles.spotifyChipText, active && styles.spotifyChipTextActive]}>
-                  {t(f.label)}
-                </Text>
-              </Pressable>
+              />
             );
           })}
         </ScrollView>
         <SourceFilterBar />
         <HomeChips offline={offline} />
+        <FilterFade filterKey={`${homeFilter}|${sourceKey}`} style={{ flexGrow: 1 }}>
         {!offline && serverUnreachable ? (
           <Message
             text={t("Couldn't reach the server. Check your connection.")}
@@ -1479,6 +1496,7 @@ export default function HomeScreen() {
             })}
           </>
         )}
+        </FilterFade>
       </ScrollView>
     </SafeAreaView>
   );

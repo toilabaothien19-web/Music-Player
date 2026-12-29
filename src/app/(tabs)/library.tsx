@@ -50,6 +50,7 @@ import { Message } from '@/components/Message';
 import { OfflineIndicator } from '@/components/OfflineIndicator';
 import { SearchBox } from '@/components/SearchBox';
 import { SmartPlaylistEditorModal } from '@/components/SmartPlaylistEditorModal';
+import { FilterFade } from '@/components/FilterMotion';
 import { SourceFilterBar } from '@/components/SourceFilterBar';
 import { collectSmartPlaylistPool, useSmartPlaylists } from '@/store/smartPlaylists';
 import { matchesSourceFilter, useSourceFilter } from '@/store/sourceFilter';
@@ -1408,6 +1409,7 @@ export default function LibraryScreen() {
   );
   /** A chip turned off in Settings takes its filter with it. */
   const segment = picked && segments.some((x) => x.key === picked) ? picked : null;
+  const sourceKey = useSourceFilter((s) => s.source);
   const showsPlaylists = useSettings((s) => s.libraryShowsPlaylists);
   /** And which playlists, once that chip is the one pressed. */
   const [owner, setOwner] = useState<Owner | null>(null);
@@ -1686,6 +1688,8 @@ export default function LibraryScreen() {
       {segments.length > 0 ? (
         <ScrollView
           horizontal
+          nestedScrollEnabled
+          keyboardShouldPersistTaps="handled"
           showsHorizontalScrollIndicator={false}
           style={styles.segments}
           contentContainerStyle={[styles.segmentsContent, { paddingHorizontal: headerPad }]}
@@ -1739,6 +1743,7 @@ export default function LibraryScreen() {
       </View>
       <SortSheet visible={sortOpen} onClose={() => setSortOpen(false)} />
 
+      <FilterFade filterKey={`${segment ?? 'all'}|${shownOwner ?? ''}|${sourceKey}`} style={{ flex: 1 }}>
       <View style={{ flex: 1 }}>
         {segment === null && !showsPlaylists ? (
           <AllTab query={filter} onNew={() => setCreating(true)} />
@@ -1752,6 +1757,7 @@ export default function LibraryScreen() {
           <ArtistsTab query={filter} />
         )}
       </View>
+      </FilterFade>
     </View>
   );
 }
