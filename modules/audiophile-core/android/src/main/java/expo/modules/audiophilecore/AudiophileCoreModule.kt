@@ -118,7 +118,9 @@ class AudiophileCoreModule : Module() {
         usbManager = UsbDacManager(ctx, store) { attached, connected, dacInfo, reason ->
           if (connected && dacInfo != null) {
             val initDb = (dacInfo["initialVolumeDb"] as? Number)?.toFloat()
-            if (initDb != null) volumeController?.syncCurrentDb(initDb)
+            volumeController?.onDacConnectionChanged(true, initDb)
+          } else {
+            volumeController?.onDacConnectionChanged(false, null)
           }
           safeSendEvent(
             "onDacStateChange",
@@ -561,6 +563,7 @@ class AudiophileCoreModule : Module() {
       delayedUsbLink: Boolean,
       smoothVolumeHandoff: Boolean,
       volumeControlMode: String ->
+      volumeController?.setVolumeControlMode(volumeControlMode)
       if (NativeAudioCore.isLoaded) {
         NativeAudioCore.nativeSetUsbExclusiveOptions(
           outputBitDepth,
@@ -860,6 +863,11 @@ class AudiophileCoreModule : Module() {
     "dspStatus" to "Bit-Perfect Bypass (100% DSP Off)",
     "bitPerfect" to true,
     "bitPerfectActive" to false,
+    "decodingPrecision" to "Integer PCM",
+    "bitPerfectBlockers" to emptyList<String>(),
+    "volumeMappingMode" to "digital",
+    "systemMixerBypassed" to false,
+    "formatNegotiationStatus" to "waiting",
     "activePeqBands" to 0,
     "activeDspList" to emptyList<String>(),
     "resampled" to false,
@@ -868,6 +876,7 @@ class AudiophileCoreModule : Module() {
     "outputBackend" to "—",
     "outputSampleRate" to 0,
     "outputBitDepth" to 0,
+    "outputChannels" to 0,
     "isDop" to false,
     "isRawDsd" to false,
     "feedbackHz" to 0.0,

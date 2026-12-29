@@ -160,6 +160,24 @@ object NativeAudioCore {
   }
 
   @JvmStatic
+  fun directBitDepth(): Int {
+    return try {
+      directBridge?.actualBitDepth() ?: 0
+    } catch (_: Throwable) {
+      0
+    }
+  }
+
+  @JvmStatic
+  fun directDeviceName(): String {
+    return try {
+      directBridge?.actualDeviceName() ?: ""
+    } catch (_: Throwable) {
+      ""
+    }
+  }
+
+  @JvmStatic
   fun compatSessionId(): Int {
     return try {
       compatBridge.audioSessionId()

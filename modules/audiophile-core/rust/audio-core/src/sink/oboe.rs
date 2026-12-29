@@ -220,6 +220,7 @@ impl OboeSink {
                 is_dop: false,
                 is_bit_perfect: cfg.bit_perfect && self.sample_rate == cfg.sample_rate,
                 backend_label: "AAudio (Oboe)".to_string(),
+                device_name: None,
             })
         }
         #[cfg(not(target_os = "android"))]
@@ -257,6 +258,7 @@ impl OboeSink {
                 is_dop: false,
                 is_bit_perfect: false,
                 backend_label: "OpenSL ES (Oboe)".to_string(),
+                device_name: None,
             })
         }
         #[cfg(not(target_os = "android"))]

@@ -17,6 +17,7 @@ import Icon from '@/components/Icon';
 import { useT } from '@/i18n';
 import { haptic } from '@/lib/haptics';
 import {
+  dbToVolumePercent,
   useAudiophile,
   type BatteryDiagnosticsInfo,
   type DigitalHeadroomDb,
@@ -56,11 +57,6 @@ const HEADROOM_OPTIONS: DigitalHeadroomDb[] = [0, -1, -2, -3, -6];
 
 const FG_BUFFER_STEPS = [50, 100, 150, 200, 250, 300, 400, 500];
 const BG_BUFFER_STEPS = [500, 800, 1000, 1500, 2000, 2500, 3000];
-
-function dbToPercent(db: number): number {
-  const clamped = Math.max(-60, Math.min(0, db));
-  return Math.round(((clamped + 60) / 60) * 100);
-}
 
 function fmtRateKhz(hz: number): string {
   if (!hz || hz <= 0) return '—';
@@ -368,6 +364,29 @@ export default function UsbExclusiveScreen() {
               </Text>
             </View>
             <View style={styles.kvRow}>
+              <Text style={styles.kvKey}>{t('Decoding precision')}</Text>
+              <Text
+                style={[
+                  styles.kvVal,
+                  (signalPath.decodingPrecision === 'Integer PCM' ||
+                    signalPath.decodingPrecision === '1-bit DSD') &&
+                    styles.textGreen,
+                ]}
+              >
+                {signalPath.decodingPrecision === 'Integer PCM'
+                  ? t('Integer PCM')
+                  : signalPath.decodingPrecision === '1-bit DSD'
+                    ? t('1-bit DSD')
+                    : t('64-bit Float')}
+              </Text>
+            </View>
+            <View style={styles.kvRow}>
+              <Text style={styles.kvKey}>{t('System mixer')}</Text>
+              <Text style={[styles.kvVal, signalPath.systemMixerBypassed && styles.textGreen]}>
+                {signalPath.systemMixerBypassed ? t('Bypassed') : t('Android mixer')}
+              </Text>
+            </View>
+            <View style={styles.kvRow}>
               <Text style={styles.kvKey}>{t('DAC endpoint')}</Text>
               <Text style={styles.kvVal}>
                 {signalPath.outputDeviceName} · {fmtRateKhz(signalPath.outputSampleRate)}
@@ -375,7 +394,9 @@ export default function UsbExclusiveScreen() {
             </View>
           </View>
           <Text style={styles.footnote}>
-            {t('64-bit float internal pipeline · 100% bypassed when Bit-Perfect is active.')}
+            {signalPath.decodingPrecision === 'Integer PCM' && signalPath.bitPerfectActive
+              ? t('Pure Integer PCM bypass active · 0 DSP processing.')
+              : t('64-bit float internal pipeline · 100% bypassed when Bit-Perfect is active.')}
           </Text>
         </View>
 
@@ -384,7 +405,7 @@ export default function UsbExclusiveScreen() {
           <View style={styles.rowBetween}>
             <Text style={styles.cardTitle}>{t('Volume')}</Text>
             <Text style={styles.metricInline}>
-              {dbToPercent(hardwareVolumeDb)}% · {hardwareVolumeDb.toFixed(1)} dB
+              {dbToVolumePercent(hardwareVolumeDb)}% · {hardwareVolumeDb.toFixed(1)} dB
             </Text>
           </View>
           <View style={styles.stepperRow}>
@@ -395,7 +416,7 @@ export default function UsbExclusiveScreen() {
               <Icon name="remove" size={18} color={colors.text} />
             </Pressable>
             <View style={styles.volTrack}>
-              <View style={[styles.volFill, { width: `${dbToPercent(hardwareVolumeDb)}%` }]} />
+              <View style={[styles.volFill, { width: `${dbToVolumePercent(hardwareVolumeDb)}%` }]} />
             </View>
             <Pressable
               style={styles.stepBtn}

@@ -229,6 +229,34 @@ mod android {
         })
     }
 
+    pub fn direct_audio_track_bit_depth() -> i32 {
+        with_bridge(0, |env, cls| {
+            let local = env.new_local_ref(cls.as_obj())?;
+            let cls_obj = JClass::from(local);
+            let res = env.call_static_method(cls_obj, "directBitDepth", "()I", &[])?;
+            Ok(res.i().unwrap_or(0))
+        })
+    }
+
+    pub fn direct_audio_track_device_name() -> String {
+        with_bridge(String::new(), |env, cls| {
+            let local = env.new_local_ref(cls.as_obj())?;
+            let cls_obj = JClass::from(local);
+            let res = env.call_static_method(
+                cls_obj,
+                "directDeviceName",
+                "()Ljava/lang/String;",
+                &[],
+            )?;
+            let obj = res.l()?;
+            if obj.is_null() {
+                return Ok(String::new());
+            }
+            let jstr = jni::objects::JString::from(obj);
+            Ok(env.get_string(&jstr).map(|s| s.into()).unwrap_or_default())
+        })
+    }
+
     pub fn compat_audio_track_session_id() -> i32 {
         with_bridge(-1, |env, cls| {
             let local = env.new_local_ref(cls.as_obj())?;

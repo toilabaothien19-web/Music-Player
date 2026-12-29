@@ -28,16 +28,43 @@ class DirectAudioTrackBridge(private val context: Context) {
   private var activeAttrs: AudioAttributes? = null
   private var activeDevice: AudioDeviceInfo? = null
   private var usedPreferredMixer = false
+  @Volatile private var actualBitDepthVal: Int = 16
+  @Volatile private var actualDeviceNameVal: String = ""
+
+  fun actualBitDepth(): Int = actualBitDepthVal
+
+  fun actualDeviceName(): String = actualDeviceNameVal
+
+  private fun encodingBits(encoding: Int): Int {
+    return when {
+      encoding == AudioFormat.ENCODING_PCM_16BIT -> 16
+      encoding == AudioFormat.ENCODING_PCM_FLOAT -> 32
+      Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+        encoding == AudioFormat.ENCODING_PCM_24BIT_PACKED -> 24
+      Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+        encoding == AudioFormat.ENCODING_PCM_32BIT -> 32
+      else -> 0
+    }
+  }
+
+  private fun isIntegerEncoding(encoding: Int): Boolean {
+    return when {
+      encoding == AudioFormat.ENCODING_PCM_16BIT -> true
+      Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+        encoding == AudioFormat.ENCODING_PCM_24BIT_PACKED -> true
+      Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+        encoding == AudioFormat.ENCODING_PCM_32BIT -> true
+      else -> false
+    }
+  }
 
   private fun pickPreferredOutputDevice(audioManager: AudioManager): AudioDeviceInfo? {
     val outputs = audioManager.getDevices(AudioManager.GET_DEVICES_OUTPUTS)
-    val preferredTypes = setOf(
-      AudioDeviceInfo.TYPE_USB_DEVICE,
-      AudioDeviceInfo.TYPE_USB_HEADSET,
-      AudioDeviceInfo.TYPE_WIRED_HEADPHONES,
-      AudioDeviceInfo.TYPE_WIRED_HEADSET,
-    )
-    return outputs.firstOrNull { it.type in preferredTypes } ?: outputs.firstOrNull()
+    return outputs.firstOrNull {
+      it.type == AudioDeviceInfo.TYPE_USB_DEVICE || it.type == AudioDeviceInfo.TYPE_USB_HEADSET
+    } ?: outputs.firstOrNull {
+      it.type == AudioDeviceInfo.TYPE_WIRED_HEADPHONES || it.type == AudioDeviceInfo.TYPE_WIRED_HEADSET
+    } ?: outputs.firstOrNull()
   }
 
   fun open(sampleRate: Int, channels: Int, bitDepth: Int, requestBitPerfect: Boolean): Int {
@@ -49,11 +76,11 @@ class DirectAudioTrackBridge(private val context: Context) {
         AudioFormat.CHANNEL_OUT_STEREO
       }
       val encoding = when {
-        bitDepth >= 32 -> AudioFormat.ENCODING_PCM_32BIT
+        bitDepth >= 32 && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S -> AudioFormat.ENCODING_PCM_32BIT
         bitDepth >= 24 && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S -> AudioFormat.ENCODING_PCM_24BIT_PACKED
         else -> AudioFormat.ENCODING_PCM_16BIT
       }
-      val format = AudioFormat.Builder()
+      var chosenFormat = AudioFormat.Builder()
         .setSampleRate(sampleRate)
         .setChannelMask(channelMask)
         .setEncoding(encoding)
@@ -66,32 +93,51 @@ class DirectAudioTrackBridge(private val context: Context) {
 
       var mode = 0
       val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+      val preferredDevice = audioManager?.let { pickPreferredOutputDevice(it) }
 
-      if (requestBitPerfect && Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE && audioManager != null) {
+      if (requestBitPerfect && Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE && audioManager != null && preferredDevice != null) {
         try {
-          val dev = pickPreferredOutputDevice(audioManager)
-            ?: throw IllegalStateException("No output device")
-          val supported = audioManager.getSupportedMixerAttributes(dev)
-          val bpAttr = supported.firstOrNull {
-            it.mixerBehavior == AudioMixerAttributes.MIXER_BEHAVIOR_BIT_PERFECT &&
-              it.format.sampleRate == sampleRate
-          } ?: supported.firstOrNull {
-            it.mixerBehavior == AudioMixerAttributes.MIXER_BEHAVIOR_BIT_PERFECT
-          }
-          if (bpAttr != null && audioManager.setPreferredMixerAttributes(attrs, dev, bpAttr)) {
-            usedPreferredMixer = true
-            activeAttrs = attrs
-            activeDevice = dev
-            mode = 2
+          val isUsbDevice =
+            preferredDevice.type == AudioDeviceInfo.TYPE_USB_DEVICE ||
+              preferredDevice.type == AudioDeviceInfo.TYPE_USB_HEADSET
+          if (isUsbDevice) {
+            val supported = audioManager.getSupportedMixerAttributes(preferredDevice)
+            val candidates = supported.filter { attr ->
+              val f = attr.format
+              val bits = encodingBits(f.encoding)
+              val chMatch = f.channelCount == channels || f.channelMask == channelMask
+              attr.mixerBehavior == AudioMixerAttributes.MIXER_BEHAVIOR_BIT_PERFECT &&
+                f.sampleRate == sampleRate &&
+                chMatch &&
+                bits >= bitDepth
+            }
+            val bpAttr = candidates.firstOrNull { encodingBits(it.format.encoding) == bitDepth }
+              ?: candidates
+                .filter { isIntegerEncoding(it.format.encoding) }
+                .minByOrNull { encodingBits(it.format.encoding) }
+              ?: candidates.firstOrNull()
+
+            if (bpAttr != null && audioManager.setPreferredMixerAttributes(attrs, preferredDevice, bpAttr)) {
+              val active = audioManager.getPreferredMixerAttributes(attrs, preferredDevice)
+              if (active?.mixerBehavior == AudioMixerAttributes.MIXER_BEHAVIOR_BIT_PERFECT) {
+                usedPreferredMixer = true
+                activeAttrs = attrs
+                activeDevice = preferredDevice
+                chosenFormat = bpAttr.format
+                mode = 2
+              } else {
+                audioManager.clearPreferredMixerAttributes(attrs, preferredDevice)
+              }
+            }
           }
         } catch (_: Throwable) {
-          // Device or route does not expose bit-perfect mixer attributes; fall through.
+          // Device or ROM does not expose valid bit-perfect USB HAL mixer attributes; fall through.
         }
       }
 
       if (mode == 0 && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
         try {
-          if (AudioTrack.isDirectPlaybackSupported(format, attrs)) {
+          if (AudioTrack.isDirectPlaybackSupported(chosenFormat, attrs)) {
             mode = 1
           }
         } catch (_: Throwable) {
@@ -99,19 +145,36 @@ class DirectAudioTrackBridge(private val context: Context) {
         }
       }
 
-      val minBuf = AudioTrack.getMinBufferSize(sampleRate, channelMask, encoding).coerceAtLeast(16_384)
+      val minBuf = AudioTrack.getMinBufferSize(
+        chosenFormat.sampleRate,
+        chosenFormat.channelMask,
+        chosenFormat.encoding,
+      ).coerceAtLeast(16_384)
       val bufferSize = minBuf * 4
 
       val built = AudioTrack.Builder()
         .setAudioAttributes(attrs)
-        .setAudioFormat(format)
+        .setAudioFormat(chosenFormat)
         .setBufferSizeInBytes(bufferSize)
         .setTransferMode(AudioTrack.MODE_STREAM)
         .build()
 
+      if (preferredDevice != null && (mode == 2 ||
+          preferredDevice.type == AudioDeviceInfo.TYPE_USB_DEVICE ||
+          preferredDevice.type == AudioDeviceInfo.TYPE_USB_HEADSET)
+      ) {
+        try {
+          built.setPreferredDevice(preferredDevice)
+        } catch (_: Throwable) {
+          // ignore
+        }
+      }
+
       built.play()
       track = built
-      activeFormat = format
+      activeFormat = chosenFormat
+      actualBitDepthVal = encodingBits(chosenFormat.encoding).takeIf { it > 0 } ?: bitDepth
+      actualDeviceNameVal = preferredDevice?.productName?.toString()?.takeIf { it.isNotBlank() } ?: ""
       mode
     } catch (_: Throwable) {
       -1
@@ -121,8 +184,13 @@ class DirectAudioTrackBridge(private val context: Context) {
   fun write(interleavedI32: IntArray): Int {
     val t = track ?: return -1
     val fmt = activeFormat ?: return -1
-    return when (fmt.encoding) {
-      AudioFormat.ENCODING_PCM_32BIT -> {
+    return when {
+      fmt.encoding == AudioFormat.ENCODING_PCM_FLOAT -> {
+        val floats = FloatArray(interleavedI32.size) { interleavedI32[it] / 2_147_483_648f }
+        t.write(floats, 0, floats.size, AudioTrack.WRITE_BLOCKING)
+      }
+      Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+        fmt.encoding == AudioFormat.ENCODING_PCM_32BIT -> {
         val bytes = ByteArray(interleavedI32.size * 4)
         var off = 0
         for (s in interleavedI32) {
@@ -133,7 +201,8 @@ class DirectAudioTrackBridge(private val context: Context) {
         }
         t.write(bytes, 0, bytes.size) / 4
       }
-      AudioFormat.ENCODING_PCM_24BIT_PACKED -> {
+      Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+        fmt.encoding == AudioFormat.ENCODING_PCM_24BIT_PACKED -> {
         val bytes = ByteArray(interleavedI32.size * 3)
         var off = 0
         for (s in interleavedI32) {

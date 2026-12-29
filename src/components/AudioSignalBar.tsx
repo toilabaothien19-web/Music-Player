@@ -37,6 +37,7 @@ function shortOutputLabel(mode: string, bitPerfectActive: boolean, routeTag: str
   const upper = mode.toUpperCase();
   let base = 'Default';
   if (upper.includes('USB EXCLUSIVE')) base = 'USB Exclusive';
+  else if (upper.includes('ANDROID 14+ BIT-PERFECT')) base = 'Android 14+ USB HAL';
   else if (upper.includes('DIRECT')) base = 'Direct';
   else if (upper.includes('AAUDIO')) base = 'AAudio';
   else if (upper.includes('OPENSL')) base = 'OpenSL ES';

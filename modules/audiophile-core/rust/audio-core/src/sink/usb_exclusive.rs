@@ -78,6 +78,7 @@ fn negotiated_from(
         is_dop: cfg.is_dsd && !alt.is_raw_dsd,
         is_bit_perfect: cfg.bit_perfect,
         backend_label: format!("{} · {}", sink.device_name, sink.descriptor.version.label()),
+        device_name: Some(sink.device_name.clone()),
     }
 }
 
@@ -1059,13 +1060,9 @@ impl AudioSink for UsbExclusiveSink {
     }
 
     fn set_hardware_volume_db(&mut self, db: f32) -> Result<(), String> {
-        if self.config.volume_control_mode == "digital" {
-            return Ok(());
-        }
-        self.volume_db = if self.config.volume_control_mode == "fixed_100" {
-            0.0
-        } else {
-            db.clamp(-127.0, 0.0)
+        self.volume_db = match self.config.volume_control_mode.as_str() {
+            "fixed_100" | "digital" => 0.0,
+            _ => db.clamp(-127.0, 0.0),
         };
         if self.detached {
             return Ok(());

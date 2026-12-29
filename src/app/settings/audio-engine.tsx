@@ -340,7 +340,17 @@ export default function AudioEngineSettings() {
         <SettingsGroup>
           <SelectList
             label={t('Audio output')}
-            options={OUTPUT_MODES.map((m) => ({ value: m.value, label: m.label }))}
+            options={OUTPUT_MODES.map((m) => ({
+              value: m.value,
+              label:
+                m.value === 'android_direct'
+                  ? t('Android 14+ Bit-Perfect (USB HAL)')
+                  : m.value === 'usb_exclusive'
+                    ? t('USB Exclusive (usbdevfs)')
+                    : m.value === 'auto'
+                      ? t('Auto')
+                      : m.label,
+            }))}
             value={outputMode}
             onChange={setOutputMode}
           />
@@ -360,7 +370,7 @@ export default function AudioEngineSettings() {
           />
         </SettingsGroup>
         <Text style={settingsStyles.sectionDescription}>
-          {t('Bit-Perfect mode bypasses 100% of DSP, EQ, ReplayGain, and resampling so original audio bits reach the DAC untouched.')}
+          {t('USB Exclusive (usbdevfs) is the primary mode for all Android versions and Native DSD. Android 14+ Bit-Perfect (USB HAL) is an alternative fallback for DACs that reject usbdevfs.')}
         </Text>
 
         <Text style={settingsStyles.sectionTitle}>{t('USB DAC')}</Text>

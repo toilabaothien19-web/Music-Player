@@ -5,7 +5,7 @@
      `src/i18n/context.jsonc`, and where a string shows up is read off the
      code, so both are fixed at the source and this page follows. -->
 
-Every string the app can show, under the screen it shows up on. 1504 of them.
+Every string the app can show, under the screen it shows up on. 1543 of them.
 The second column is only filled in where the English is ambiguous on its own.
 If one tripped you up and the column is empty, that is worth telling us, and
 the answer goes into `src/i18n/context.jsonc` where the next translator of the
@@ -53,16 +53,21 @@ you are actually typing into, which is easier than reading it here.
 | `{n} more` | Under a heading of the update prompt: how many more lines of that kind the release notes have |
 | `{n} songs, {size}, copied into a folder of their own.` | The line under that title |
 | `{name} is in` | In the invite sheet, when somebody has just joined |
+| `{rate} Hz · {ch} ch · {bits}-bit` |  |
 | `1 day` | How long a shared link lasts, counted from the moment it is made |
 | `1 hour` | How long a shared link lasts, counted from the moment it is made. Not a time of day |
 | `1 month` | How long a shared link lasts, counted from the moment it is made |
 | `1 week` | How long a shared link lasts, counted from the moment it is made |
+| `1-bit DSD` |  |
+| `64-bit Float` |  |
 | `A code has {count} letters and numbers` | Error: the code typed is not whole. {count} is 4, letters and numbers together |
+| `Active (100% bypassed)` |  |
 | `Add account or server` |  |
 | `Add songs and vote without playing them on this phone.` | Under "Remote only" in a Jam |
 | `After {n} songs` | Sleep timer: stop once that many songs have played |
 | `Allow downloads` | Whether whoever gets the link can download the music, not only listen to it |
 | `Android may stop playback in the background, interrupt downloads or delay the sleep timer. Allowing unrestricted battery use fixes it.` |  |
+| `Android mixer` |  |
 | `Animated cover` | Album menu: the moving version of the cover some albums have, and the screen to set its address |
 | `Ask for the code, or open the link you were sent. It has to be on the same server as you.` | In the sheet to join; "it" is the Jam |
 | `Audio core & DSP` |  |
@@ -74,17 +79,25 @@ you are actually typing into, which is easier than reading it here.
 | `Back in your library` | The playlist was taken out of its folder and is listed by itself again |
 | `Back online` | The toast shown when the server answers again and the app comes out of offline mode |
 | `Battery optimization is on` | Title of the card warning that Android may cut playback off |
+| `Bit depth match` |  |
+| `Bit depth truncation` |  |
 | `Bit-Perfect` |  |
 | `Bit-Perfect Bypass` |  |
+| `Bit-Perfect disabled` |  |
+| `Bit-Perfect requirements` |  |
 | `Bitrate` |  |
 | `Bluetooth speakers sound a little late. If this phone is behind the others, add until they match.` | In the Jam's speaker delay page |
 | `BPM` | A property of the audio: beats per minute |
+| `BS2B Crossfeed` |  |
+| `Bypassed` |  |
 | `Changes` | Heading in the update prompt over what a release changes |
+| `Channel balance` |  |
 | `Channels` | A property of the audio: mono, stereo |
 | `Choose playlists` |  |
 | `Clean` | A value of `Content`: the edited version, with the explicit language taken out. Not "tidy" and not "free of noise" |
 | `Code` | Accessibility name of the field for a Jam's code |
 | `Comment` | The file's comment tag, where people keep notes about a recording |
+| `Container padded: {src}-bit source / {dac}-bit DAC` |  |
 | `Content` | Label of the parental advisory row: whether the recording is explicit. Not the song's lyrics, not what it is about |
 | `Continue listening` | Shortcut on the app's launcher icon (long press): resumes the last queue. Short: launchers cut long labels |
 | `Continue queue` | Plays a saved queue from where it was left |
@@ -95,11 +108,17 @@ you are actually typing into, which is easier than reading it here.
 | `Couldn't save the file` | Toast: writing to the chosen folder failed |
 | `Couldn't send the file` | Toast: handing it to another app failed |
 | `Cover art` | Three places, one word: a section header in Settings › Player, a line of the storage bar in Settings › Downloads, and what the screen reader calls the picture in the song information sheet |
+| `Crossfade` | One song fading into the next |
 | `Custom` | Settings › Equalizer, the first option of the preset list: none of the presets below it, the bands left wherever you dragged them. Also `Custom::color`, the heading over your own accent colour in Settings › Appearance (add it to your file if the word needs another form for a colour) |
+| `DAC format` |  |
+| `Decoding precision` |  |
 | `Default Android Player` |  |
 | `Delete folder` |  |
 | `Devices` | The audio output devices to cast to |
+| `Digital headroom` |  |
 | `Digital signal output` |  |
+| `Digital volume` |  |
+| `Direct DSD` |  |
 | `Direct URL stream` |  |
 | `DirectPlay / Original` |  |
 | `Disc {n}` | Heading over the songs of one disc of a multi-disc album. `{n}` is its number |
@@ -115,16 +134,22 @@ you are actually typing into, which is easier than reading it here.
 | `End the Jam?` | Title of the sheet asked before ending a Jam with people in it |
 | `Engine` |  |
 | `Episode information` |  |
+| `EQ/DSP` |  |
+| `Established` |  |
 | `Everyone` | Choice under "Who can add songs" and "Who can skip and pause" |
 | `Everyone hears the same song at the same time, each on their own phone.` | What a Jam is, in the sheet that starts one |
 | `Explicit` | A value of `Content`: the recording carries a parental advisory (strong language). Also read out for the E badge next to a title |
 | `Export “{name}”?` | Confirms getting the files of an album or playlist out of the app |
 | `Export as M3U` |  |
+| `Fallback` |  |
 | `Feedback clock` |  |
+| `FIR Convolver` |  |
+| `Fixed 100% (bypassed)` |  |
 | `Fixes` | Heading in the update prompt over the bugs a release fixes |
 | `Folder deleted. Its playlists are in your library.` |  |
 | `Folder name` |  |
 | `Format` | The file format (FLAC, MP3…), written as the player writes it |
+| `Format negotiation` |  |
 | `Go to album` | Leave this sheet and open the album the song is on |
 | `Go to artist` | Leave this sheet and open the artist |
 | `Go to artist radio` |  |
@@ -133,6 +158,8 @@ you are actually typing into, which is easier than reading it here.
 | `I approve them` | Choice under "Who can add songs": anybody can ask, the leader says yes or no |
 | `Image for stories` | Song menu, after Share: make a picture of the song to post in Instagram/WhatsApp stories |
 | `In “{name}”` | Under a playlist: the folder it is in now |
+| `Inactive` |  |
+| `Integer PCM` |  |
 | `Invite` | Button |
 | `Invite to the Jam` | Title of the sheet with the QR |
 | `Jam settings` | Title and row |
@@ -153,8 +180,11 @@ you are actually typing into, which is easier than reading it here.
 | `Local file` |  |
 | `Local profile` | The on-device profile, with no server account. Its library screen is `Local music` |
 | `Managed by Android mixer` |  |
+| `Mapped to DAC hardware volume` |  |
 | `Mark as played` |  |
 | `Mark as unplayed` |  |
+| `Matched: {bits}-bit` |  |
+| `Matched: {rate} Hz` |  |
 | `Minutes` | Sleep timer: heading over the 15/30/45/60 min buttons. |
 | `Mix of “{name}”` | What the player calls the queue once it has grown past its album into songs the app picked itself. `{name}` is the song it was grown from |
 | `Mix started` | The toast that says the app is now picking the songs |
@@ -203,13 +233,17 @@ you are actually typing into, which is easier than reading it here.
 | `Removed from playlist` | Toast, with an undo button next to it |
 | `Rename` |  |
 | `Rename folder` |  |
+| `ReplayGain` |  |
 | `Resampled` |  |
+| `Resampled: {src} Hz → {out} Hz` |  |
+| `Resampling` |  |
 | `Resonus {new} is out. You have {old}.` |  |
 | `Resonus {new} is out. You have {old}. The download is about {mb} MB.` |  |
 | `Resonus {version}` | What's new screen, under its title: the version the news is about. {version} is a number such as 0.9.0. |
 | `Resonus is free and has no ads. If you enjoy it, you can support its development on Ko-fi.` | The notice after an update: a gentle donation request. Ko-fi is a tip site; keep the name. |
 | `Rust Audio Core` |  |
 | `Rust Core` |  |
+| `Sample rate match` |  |
 | `Save as playlist` | Radio menu: keeps the radio's songs as a playlist on the server |
 | `Save to a folder` | A value of `Export`: write the file somewhere on the phone |
 | `Saved as “{name}”` | Where the exported file ended up. `{name}` is the file's name |
@@ -223,6 +257,7 @@ you are actually typing into, which is easier than reading it here.
 | `Show it on this server` | Switch: the Jam shows on Home to others on the same server |
 | `Shuffle favorites` | Shortcut on the app's launcher icon (long press). Short: launchers cut long labels |
 | `Size` | The size of the quick grid tiles |
+| `Skip silence` |  |
 | `Sleep timer` | Stop playing after a while, for falling asleep to |
 | `Sleep timer ({n} min left)` | The menu row while it is counting down. `{n}` is minutes still to go |
 | `Sleep timer ({n} songs left)` | The song menu's row while the timer is counting songs |
@@ -237,16 +272,21 @@ you are actually typing into, which is easier than reading it here.
 | `Start Jam` | Button |
 | `Start mix` | Start an auto-generated radio mix from this song |
 | `Start timer` | Sleep timer: the button that starts it with the number just chosen. |
+| `Status` |  |
 | `Stream mode` |  |
 | `Support Resonus` | The row for whoever wants to give something. The app needs nothing to work |
 | `System / Default pipeline` |  |
+| `System mixer` |  |
+| `System volume` |  |
 | `Take out of “{name}”` |  |
 | `The link expires in` | Heading over the choices below. They are spans from the moment the link is made, not times of day |
 | `This download is a {n} kbps copy, not the original file.` | Shown before exporting: the file on the phone was transcoded when it was downloaded. `{n}` is a bitrate |
 | `This song carries no information.` | Empty state: the file and the server had nothing to say |
+| `TPDF dither` |  |
 | `Track` | The track number on its album. Not the song itself |
 | `Transcoded` |  |
 | `Transcoded ({rate} kbps)` |  |
+| `Truncated: {src}-bit → {dac}-bit` |  |
 | `Turn off` | Turn off the sleep timer |
 | `Unknown title` | Fallback when the file and the server have no title |
 | `Unpin` | Stop keeping it at the top of its list |
@@ -256,6 +296,7 @@ you are actually typing into, which is easier than reading it here.
 | `USB Exclusive FD (usbdevfs)` |  |
 | `View profile` |  |
 | `View queue` | Read out by the screen reader for the button that opens the queue |
+| `Waiting` |  |
 | `What's new` | Opens what changed in this version |
 | `When the song ends` | A value of the sleep timer: stop when this song finishes, however long that is |
 | `Who can add songs` | Jam setting |
@@ -653,43 +694,73 @@ you are actually typing into, which is easier than reading it here.
 | `{count} listening` | How many people are in the Jam, from 1 |
 | `{n} Channels` |  |
 | `{n} selected` | How many songs are ticked right now |
+| `{rate} Hz · {ch} ch · {bits}-bit` |  |
+| `1-bit DSD` |  |
+| `64-bit Float` |  |
+| `Active (100% bypassed)` |  |
 | `Add song` | Button in the player, while in somebody else's Jam |
 | `Add to the group` | Read out by the screen reader, never shown: the + beside a Sonos room in the output sheet, which sets that room playing along with the one already playing. Sonos only, and `group` is a group of SPEAKERS in the sense Sonos itself uses — rooms playing the same thing together. Whatever word Sonos uses in your language is the one |
 | `AirPlay` | Where the sound is playing. Apple's name, left as is |
 | `Album artist` | Sort option for albums: by the name of the artist the album is by |
+| `Android mixer` |  |
 | `Audio core & DSP` |  |
 | `Audio Engine & USB DAC` |  |
 | `Audio output mode` |  |
 | `Audio session` |  |
 | `Audio signal path` |  |
 | `Back {count}` | Read out by the screen reader for the seek button. `{count}` is the seconds it is set to, already with its word: '30 seconds' |
+| `Bit depth match` |  |
+| `Bit depth truncation` |  |
 | `Bit-Perfect` |  |
 | `Bit-Perfect Bypass` |  |
+| `Bit-Perfect disabled` |  |
+| `Bit-Perfect requirements` |  |
 | `Bitrate` |  |
 | `BPM` | A property of the audio: beats per minute |
+| `BS2B Crossfeed` |  |
+| `Bypassed` |  |
 | `Car` | Fallback label for the car stereo the phone is playing through, beside the devices button, when the system gives no name |
 | `Catch up` | Button: jump to where the Jam is now |
+| `Channel balance` |  |
 | `Channels` | A property of the audio: mono, stereo |
+| `Container padded: {src}-bit source / {dac}-bit DAC` |  |
 | `Copy log` |  |
 | `Credits` |  |
+| `Crossfade` | One song fading into the next |
 | `Currently playing on` | Heading above the output the music is coming out of right now, at the top of the output sheet |
+| `DAC format` |  |
+| `Decoding precision` |  |
 | `Default Android Player` |  |
 | `Devices` | The audio output devices to cast to |
+| `Digital headroom` |  |
 | `Digital signal output` |  |
+| `Digital volume` |  |
+| `Direct DSD` |  |
 | `Direct URL stream` |  |
 | `DirectPlay / Original` |  |
 | `DSP mode` |  |
 | `Engine` |  |
+| `EQ/DSP` |  |
+| `Established` |  |
 | `Explicit` | A value of `Content`: the recording carries a parental advisory (strong language). Also read out for the E badge next to a title |
+| `Fallback` |  |
 | `Faster` | Button that raises the playback speed by 0.01. Read by screen readers only |
 | `Feedback clock` |  |
+| `FIR Convolver` |  |
+| `Fixed 100% (bypassed)` |  |
+| `Format negotiation` |  |
 | `Forward {count}` | Read out by the screen reader for the seek button. `{count}` is the seconds it is set to, already with its word: '30 seconds' |
 | `Hardware volume` |  |
 | `Headphones` | Fallback label for wired headphones the phone is playing through, beside the devices button, when the system gives no name |
+| `Inactive` |  |
+| `Integer PCM` |  |
 | `Jam` | Name of listening together, from Spotify. Keep it as Jam in every language |
 | `Local file` |  |
 | `Main artist` |  |
 | `Managed by Android mixer` |  |
+| `Mapped to DAC hardware volume` |  |
+| `Matched: {bits}-bit` |  |
+| `Matched: {rate} Hz` |  |
 | `Mix of “{name}”` | What the player calls the queue once it has grown past its album into songs the app picked itself. `{name}` is the song it was grown from |
 | `Native direct stream` |  |
 | `No devices found` |  |
@@ -713,34 +784,45 @@ you are actually typing into, which is easier than reading it here.
 | `Remote Renderer` |  |
 | `Remove from the group` | The − beside `Add to the group`, and the same in reverse: it takes that room out of the group so it stops playing along. Read out by the screen reader, never shown, and Sonos only |
 | `Repeat` | Start again at the end |
+| `ReplayGain` |  |
 | `Resampled` |  |
+| `Resampled: {src} Hz → {out} Hz` |  |
+| `Resampling` |  |
 | `Resuming…` | In a Jam, while the play that was asked for arrives |
 | `Rust Audio Core` |  |
 | `Rust Core` |  |
+| `Sample rate match` |  |
 | `Search again` | Looks for speakers and devices again. Not a text search |
 | `Searching for devices…` | In the output sheet: looking for speakers and TVs to cast to |
 | `Server speakers (Jukebox)` | Playing out of the speakers attached to the server itself, rather than the phone. Subsonic calls this jukebox mode |
 | `Show cover` | Lyrics screen: the button that goes back to the cover art |
 | `Show remaining time` | What a screen reader says for a tap on the time at the end of the progress bar: what is left of the song |
 | `Show total time` | What a screen reader says for a tap on the time at the end of the progress bar: the song's whole length |
+| `Skip silence` |  |
 | `Skipping…` | In a Jam, while the leader's phone gets to the skip that was asked for |
 | `Sleep timer` | Stop playing after a while, for falling asleep to |
 | `Slower` | Button that lowers the playback speed by 0.01. Read by screen readers only |
 | `Source` | The music source (which server, or local). Not source code |
 | `Source audio information` |  |
 | `Stations` | Internet radio stations, as a section and a filter. Not the artist radios on Home, which are called Radio(s) |
+| `Status` |  |
 | `Stream mode` |  |
 | `System / Default pipeline` |  |
+| `System mixer` |  |
+| `System volume` |  |
 | `The Jam goes on without you` | Under "You paused", when the Jam is already on another song |
 | `The Jam is {time} ahead` | Under "You paused"; {time} is like 0:42 |
 | `This phone` | The on-device profile, with no server account |
+| `TPDF dither` |  |
 | `Transcoded` |  |
 | `Transcoded ({rate} kbps)` |  |
+| `Truncated: {src}-bit → {dac}-bit` |  |
 | `Up next` |  |
 | `URB errors` |  |
 | `USB Exclusive FD (usbdevfs)` |  |
 | `View queue` | Read out by the screen reader for the button that opens the queue |
 | `Vote` | Button: vote for a song to play sooner in the Jam |
+| `Waiting` |  |
 | `You paused` | Over the cover, when the user paused but the Jam goes on |
 | `Your Jam` | Above the player, while the user leads a Jam |
 
@@ -1027,12 +1109,13 @@ you are actually typing into, which is easier than reading it here.
 | `{n} saved device profiles` | The line under “Save current EQ for {device}”, explaining it |
 | `64-bit DSP & Parametric EQ` |  |
 | `Add PEQ band` |  |
+| `Android 14+ Bit-Perfect (USB HAL)` |  |
 | `Audio Engine & USB DAC` |  |
 | `Audio output` |  |
+| `Auto` |  |
 | `Auto-switch EQ by output device` |  |
 | `Auto-switch to USB DAC` |  |
 | `Bit-Perfect mode` |  |
-| `Bit-Perfect mode bypasses 100% of DSP, EQ, ReplayGain, and resampling so original audio bits reach the DAC untouched.` |  |
 | `Browse AutoEQ headphones` |  |
 | `BS2B Crossfeed & FIR Convolver` |  |
 | `BS2B Crossfeed preset` |  |
@@ -1109,6 +1192,8 @@ you are actually typing into, which is easier than reading it here.
 | `UAC1/UAC2 status, buffers, dither, signal monitor` | The line under “USB Exclusive Mode”, explaining it |
 | `Unrecognized EQ source` |  |
 | `USB DAC` |  |
+| `USB Exclusive (usbdevfs)` |  |
+| `USB Exclusive (usbdevfs) is the primary mode for all Android versions and Native DSD. Android 14+ Bit-Perfect (USB HAL) is an alternative fallback for DACs that reject usbdevfs.` |  |
 | `Volume button step` |  |
 | `Volume buttons control DAC gain` |  |
 
@@ -1747,10 +1832,13 @@ you are actually typing into, which is easier than reading it here.
 
 | String | What it is |
 | --- | --- |
+| `1-bit DSD` |  |
 | `440 Hz Tone` |  |
+| `64-bit Float` |  |
 | `64-bit float internal pipeline · 100% bypassed when Bit-Perfect is active.` |  |
 | `Active` | Label showing which custom font is currently applied |
 | `Adaptive` |  |
+| `Android mixer` |  |
 | `Audio is currently playing without USB Exclusive routing. Connect a USB DAC to engage direct output.` |  |
 | `Background buffer` |  |
 | `Background playback diagnostics` |  |
@@ -1759,6 +1847,7 @@ you are actually typing into, which is easier than reading it here.
 | `Bit-Perfect mode` |  |
 | `Buffer waterline` |  |
 | `Bypass headroom, dither, EQ, and resampling` |  |
+| `Bypassed` |  |
 | `Channel compatibility` |  |
 | `Clipped` |  |
 | `Compatibility` |  |
@@ -1767,6 +1856,7 @@ you are actually typing into, which is easier than reading it here.
 | `Copy log` |  |
 | `DAC endpoint` |  |
 | `DAC hardware volume` |  |
+| `Decoding precision` |  |
 | `Delayed USB output link` |  |
 | `Digital headroom` |  |
 | `Digital processing` |  |
@@ -1775,6 +1865,7 @@ you are actually typing into, which is easier than reading it here.
 | `Foreground buffer` |  |
 | `Foreground service` |  |
 | `Idle` |  |
+| `Integer PCM` |  |
 | `Invalid` |  |
 | `No USB device recognized` |  |
 | `Not routed` |  |
@@ -1785,6 +1876,7 @@ you are actually typing into, which is easier than reading it here.
 | `Peak hold` |  |
 | `PEQ, AutoEQ, Crossfeed, Convolver & Balance` |  |
 | `Playback stream` |  |
+| `Pure Integer PCM bypass active · 0 DSP processing.` |  |
 | `Released` |  |
 | `Reset statistics` |  |
 | `Restores last saved volume per DAC` |  |
@@ -1799,6 +1891,7 @@ you are actually typing into, which is easier than reading it here.
 | `Stop 440 Hz` |  |
 | `Streaming` | Section header: everything about music coming from the server as it plays |
 | `Supported` |  |
+| `System mixer` |  |
 | `TPDF dither` |  |
 | `Transfer buffer` |  |
 | `Transfer status` |  |

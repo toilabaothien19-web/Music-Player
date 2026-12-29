@@ -10,6 +10,7 @@ import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.media.AudioManager
 import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.Handler
@@ -21,6 +22,7 @@ import android.support.v4.media.MediaMetadataCompat
 import android.support.v4.media.session.MediaSessionCompat
 import android.support.v4.media.session.PlaybackStateCompat
 import androidx.core.app.NotificationCompat
+import androidx.media.VolumeProviderCompat
 import androidx.media.app.NotificationCompat.MediaStyle
 import java.net.HttpURLConnection
 import java.net.URL
@@ -65,6 +67,7 @@ class AudiophilePlaybackService : Service() {
         MediaSessionCompat.FLAG_HANDLES_TRANSPORT_CONTROLS,
     )
     s.setCallback(SessionCallback())
+    volumeProvider?.let { s.setPlaybackToRemote(it) }
     s.isActive = true
     session = s
   }
@@ -173,6 +176,22 @@ class AudiophilePlaybackService : Service() {
     applyPlaybackState()
     if (buttonChanged) renotify()
     if (playing) acquireLocks() else releaseLocks()
+  }
+
+  fun updateVolumeProvider(provider: VolumeProviderCompat?) {
+    if (Looper.myLooper() != Looper.getMainLooper()) {
+      mainHandler.post { updateVolumeProvider(provider) }
+      return
+    }
+    try {
+      if (provider != null) {
+        session?.setPlaybackToRemote(provider)
+      } else {
+        session?.setPlaybackToLocal(AudioManager.STREAM_MUSIC)
+      }
+    } catch (_: Throwable) {
+      // ignore if session already released
+    }
   }
 
   private fun emitTransport(action: String, value: Long?) {
@@ -395,6 +414,15 @@ class AudiophilePlaybackService : Service() {
 
     @Volatile
     var onTransport: ((action: String, value: Long?) -> Unit)? = null
+
+    @Volatile
+    var volumeProvider: VolumeProviderCompat? = null
+      private set
+
+    fun setVolumeProvider(provider: VolumeProviderCompat?) {
+      volumeProvider = provider
+      instance?.updateVolumeProvider(provider)
+    }
 
     private const val CHANNEL_ID = "audiophile_engine_playback"
     private const val NOTIFICATION_ID = 4401

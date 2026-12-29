@@ -6,12 +6,14 @@ import android.os.Looper
 import android.support.v4.media.session.MediaSessionCompat
 import android.support.v4.media.session.PlaybackStateCompat
 import androidx.media.VolumeProviderCompat
+import kotlin.math.roundToInt
 
 /**
  * Intercepts physical hardware volume buttons while audiophile playback is active
- * using `MediaSessionCompat` + `VolumeProviderCompat`, adjusting USB DAC Hardware Volume
- * in fine dB steps (`0.5`, `1.0`, `2.0 dB`) persisted per `VID:PID`, with seamless
- * fallback to Rust 64-bit digital volume when no hardware volume unit is present.
+ * using `VolumeProviderCompat` attached to `AudiophilePlaybackService`'s active
+ * `MediaSessionCompat` (with a fallback session only when the service is stopped),
+ * mapping system volume (`0..100`) to USB DAC Hardware Volume (`-60..0 dB`) in fine
+ * steps (`0.5`, `1.0`, `2.0 dB`) persisted per `VID:PID`.
  */
 class HardwareVolumeController(
   private val context: Context,
@@ -20,7 +22,8 @@ class HardwareVolumeController(
   private val onVolumeChanged: (db: Float, isHardware: Boolean) -> Unit,
 ) {
   private val mainHandler = Handler(Looper.getMainLooper())
-  private var session: MediaSessionCompat? = null
+  private var fallbackSession: MediaSessionCompat? = null
+  private var activeProvider: VolumeProviderCompat? = null
 
   @Volatile
   var enabled: Boolean = true
@@ -29,7 +32,10 @@ class HardwareVolumeController(
   var stepDb: Float = 1.0f
 
   @Volatile
-  var currentDb: Float = -20.0f
+  var currentDb: Float = DacVolumeStore.DEFAULT_SAFE_DB
+
+  @Volatile
+  var volumeControlMode: String = "auto"
 
   @Volatile
   private var isPlaying: Boolean = false
@@ -37,70 +43,143 @@ class HardwareVolumeController(
   fun configure(enabled: Boolean, stepDb: Float) {
     this.enabled = enabled
     this.stepDb = stepDb.coerceIn(0.5f, 4.0f)
-    if (enabled && isPlaying) {
-      activate()
-    } else {
-      deactivate()
+    refreshState()
+  }
+
+  fun setVolumeControlMode(mode: String) {
+    volumeControlMode = mode
+    refreshState()
+  }
+
+  fun onDacConnectionChanged(connected: Boolean, initialDb: Float?) {
+    if (connected && initialDb != null) {
+      syncCurrentDb(initialDb)
     }
+    refreshState()
   }
 
   fun syncCurrentDb(db: Float) {
-    currentDb = db.coerceIn(-96f, 0f)
+    val clamped = db.coerceIn(-96f, 0f)
+    currentDb = clamped
+    val pct = dbToVolumePercent(clamped)
+    mainHandler.post {
+      try {
+        activeProvider?.currentVolume = pct
+      } catch (_: Throwable) {
+        // ignore
+      }
+    }
   }
 
   fun onPlaybackChanged(playing: Boolean) {
     isPlaying = playing
-    if (playing && enabled) {
+    refreshState()
+  }
+
+  private fun shouldUseHardware(): Boolean {
+    val mgr = usbManager()
+    val hasDac = mgr?.activeVidPid() != null
+    val hasHw = mgr?.activeHasVolumeControl() == true
+    return when (volumeControlMode) {
+      "fixed_100", "digital" -> false
+      "dac_hardware" -> hasDac
+      else -> hasDac && hasHw
+    }
+  }
+
+  private fun shouldIntercept(): Boolean {
+    if (!enabled || !isPlaying || volumeControlMode == "fixed_100") return false
+    if (volumeControlMode == "digital") return true
+    return usbManager()?.activeVidPid() != null
+  }
+
+  private fun refreshState() {
+    if (shouldIntercept()) {
       activate()
     } else {
       deactivate()
     }
+  }
+
+  private fun applyVolumeDb(nextDb: Float) {
+    val clamped = nextDb.coerceIn(-96f, 0f)
+    currentDb = clamped
+    val pct = dbToVolumePercent(clamped)
+    mainHandler.post {
+      try {
+        activeProvider?.currentVolume = pct
+      } catch (_: Throwable) {
+        // ignore
+      }
+    }
+
+    val mgr = usbManager()
+    val vidPid = mgr?.activeVidPid()
+    val useHw = shouldUseHardware()
+
+    if (useHw && vidPid != null) {
+      volumeStore.saveVolume(vidPid, clamped)
+      if (NativeAudioCore.isLoaded) {
+        NativeAudioCore.nativeSetHardwareVolumeDb(clamped)
+      }
+    } else if (NativeAudioCore.isLoaded) {
+      NativeAudioCore.nativeSetDigitalVolumeDb(clamped.toDouble())
+    }
+    onVolumeChanged(clamped, useHw)
   }
 
   private fun adjust(direction: Int) {
     if (direction == 0) return
     val step = if (direction > 0) stepDb else -stepDb
-    val nextDb = (currentDb + step).coerceIn(-96f, 0f)
-    currentDb = nextDb
+    applyVolumeDb(currentDb + step)
+  }
 
-    val mgr = usbManager()
-    val vidPid = mgr?.activeVidPid()
-    val useHw = vidPid != null && mgr.activeHasVolumeControl()
-
-    if (useHw && vidPid != null) {
-      volumeStore.saveVolume(vidPid, nextDb)
-      if (NativeAudioCore.isLoaded) {
-        NativeAudioCore.nativeSetHardwareVolumeDb(nextDb)
-      }
-    } else if (NativeAudioCore.isLoaded) {
-      NativeAudioCore.nativeSetDigitalVolumeDb(nextDb.toDouble())
+  private fun ensureProvider(): VolumeProviderCompat {
+    val existing = activeProvider
+    if (existing != null) {
+      existing.currentVolume = dbToVolumePercent(currentDb)
+      return existing
     }
-    onVolumeChanged(nextDb, useHw)
+    val provider = object : VolumeProviderCompat(
+      VOLUME_CONTROL_ABSOLUTE,
+      100,
+      dbToVolumePercent(currentDb),
+    ) {
+      override fun onAdjustVolume(direction: Int) {
+        adjust(direction)
+      }
+
+      override fun onSetVolumeTo(volume: Int) {
+        applyVolumeDb(volumePercentToDb(volume))
+      }
+    }
+    activeProvider = provider
+    return provider
   }
 
   fun activate() {
     mainHandler.post {
       try {
-        if (session == null) {
+        val provider = ensureProvider()
+        if (AudiophilePlaybackService.isServiceRunning) {
+          AudiophilePlaybackService.setVolumeProvider(provider)
+          fallbackSession?.isActive = false
+          return@post
+        }
+        AudiophilePlaybackService.setVolumeProvider(provider)
+        if (fallbackSession == null) {
           val s = MediaSessionCompat(context.applicationContext, "ReresonusVolumeSession")
-          val provider = object : VolumeProviderCompat(
-            VOLUME_CONTROL_RELATIVE,
-            200,
-            100,
-          ) {
-            override fun onAdjustVolume(direction: Int) {
-              adjust(direction)
-            }
-          }
           s.setPlaybackToRemote(provider)
-          session = s
+          fallbackSession = s
+        } else {
+          fallbackSession?.setPlaybackToRemote(provider)
         }
         val state = PlaybackStateCompat.Builder()
           .setActions(PlaybackStateCompat.ACTION_PLAY or PlaybackStateCompat.ACTION_PAUSE)
           .setState(PlaybackStateCompat.STATE_PLAYING, 0L, 1.0f)
           .build()
-        session?.setPlaybackState(state)
-        session?.isActive = true
+        fallbackSession?.setPlaybackState(state)
+        fallbackSession?.isActive = true
       } catch (_: Throwable) {
         // Ignore if MediaSession cannot be created on restricted devices.
       }
@@ -110,7 +189,8 @@ class HardwareVolumeController(
   fun deactivate() {
     mainHandler.post {
       try {
-        session?.isActive = false
+        AudiophilePlaybackService.setVolumeProvider(null)
+        fallbackSession?.isActive = false
       } catch (_: Throwable) {
         // ignore
       }
@@ -120,12 +200,26 @@ class HardwareVolumeController(
   fun release() {
     mainHandler.post {
       try {
-        session?.isActive = false
-        session?.release()
+        AudiophilePlaybackService.setVolumeProvider(null)
+        fallbackSession?.isActive = false
+        fallbackSession?.release()
       } catch (_: Throwable) {
         // ignore
       }
-      session = null
+      fallbackSession = null
+      activeProvider = null
+    }
+  }
+
+  companion object {
+    fun dbToVolumePercent(db: Float): Int {
+      val clamped = db.coerceIn(-60f, 0f)
+      return (((clamped + 60f) / 60f) * 100f).roundToInt().coerceIn(0, 100)
+    }
+
+    fun volumePercentToDb(pct: Int): Float {
+      val clamped = pct.coerceIn(0, 100)
+      return ((clamped / 100f) * 60f - 60f).coerceIn(-60f, 0f)
     }
   }
 }
