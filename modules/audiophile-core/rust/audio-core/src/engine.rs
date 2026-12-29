@@ -33,6 +33,26 @@ use crate::usb_uac::parse_usb_descriptors;
 const MAX_RECENT_LOGS: usize = 30;
 const STALL_TIMEOUT: Duration = Duration::from_secs(15);
 
+fn note_latest_play_seq(cell: &AtomicU64, seq: u64) {
+    if seq > 0 {
+        let _ = cell.fetch_max(seq, Ordering::SeqCst);
+    }
+}
+
+fn superseded(cell: &AtomicU64, play_seq: u64) -> bool {
+    play_seq > 0 && cell.load(Ordering::SeqCst) != play_seq
+}
+
+/// Natural EOF may report `ended`. A `stop_flag` (skip, stop, or a newer play)
+/// must not, or the UI advances onto a track that is not the one sounding.
+pub(crate) fn should_emit_track_ended(stop_requested: bool) -> bool {
+    !stop_requested
+}
+
+fn superseded_error() -> PlaybackError {
+    PlaybackError::new("SUPERSEDED", "stale play")
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SignalPathSnapshot {
@@ -125,6 +145,11 @@ struct EngineInner {
     signal_stats: Arc<Mutex<SignalStats>>,
     buffer_waterline_ms: Arc<AtomicU64>,
     telemetry: SinkTelemetry,
+    /// Monotonic id of the play request JS/Kotlin currently considers current.
+    play_seq: Arc<AtomicU64>,
+    /// Monotonic id of the gapless preload. Independent of `play_seq` so a
+    /// shuffle can drop the queued track without ignoring position events.
+    next_seq: Arc<AtomicU64>,
     last_error: String,
     last_error_code: String,
     recent_logs: VecDeque<String>,
@@ -174,6 +199,8 @@ impl AudioEngine {
                 signal_stats: Arc::new(Mutex::new(SignalStats::default())),
                 buffer_waterline_ms: Arc::new(AtomicU64::new(0)),
                 telemetry: SinkTelemetry::default(),
+                play_seq: Arc::new(AtomicU64::new(0)),
+                next_seq: Arc::new(AtomicU64::new(0)),
                 last_error: String::new(),
                 last_error_code: String::new(),
                 recent_logs: VecDeque::with_capacity(MAX_RECENT_LOGS),
@@ -402,6 +429,9 @@ impl AudioEngine {
             let mut g = self.inner.lock().unwrap();
             g.stop_flag.store(true, Ordering::SeqCst);
             g.is_playing.store(false, Ordering::SeqCst);
+            if let Ok(mut slot) = g.next_track.lock() {
+                *slot = None;
+            }
             (g.playback_thread.take(), g.decoder_thread.take())
         };
         if let Some(h) = dec {
@@ -444,17 +474,60 @@ impl AudioEngine {
         }
     }
 
-    pub fn play(&self, uri: &str, headers: HashMap<String, String>) -> Result<(), PlaybackError> {
+    pub fn note_play_seq(&self, play_seq: u64) {
+        if let Ok(g) = self.inner.lock() {
+            note_latest_play_seq(&g.play_seq, play_seq);
+        }
+    }
+
+    pub fn note_next_seq(&self, next_seq: u64) {
+        if let Ok(g) = self.inner.lock() {
+            note_latest_play_seq(&g.next_seq, next_seq);
+        }
+    }
+
+    pub fn clear_next(&self) {
+        if let Ok(g) = self.inner.lock() {
+            if let Ok(mut slot) = g.next_track.lock() {
+                *slot = None;
+            }
+        }
+    }
+
+    pub fn play(
+        &self,
+        uri: &str,
+        headers: HashMap<String, String>,
+        play_seq: u64,
+    ) -> Result<(), PlaybackError> {
+        let seq_cell = self
+            .inner
+            .lock()
+            .map(|g| g.play_seq.clone())
+            .unwrap_or_else(|_| Arc::new(AtomicU64::new(0)));
+        if play_seq > 0 {
+            note_latest_play_seq(&seq_cell, play_seq);
+        }
+        // Bail before stopping the current track when a newer request already won.
+        if superseded(&seq_cell, play_seq) {
+            return Err(superseded_error());
+        }
         self.stop_threads();
+        if superseded(&seq_cell, play_seq) {
+            return Err(superseded_error());
+        }
         if let Ok(mut g) = self.inner.lock() {
             g.last_error.clear();
             g.last_error_code.clear();
-            push_log(&mut g, format!("Play requested: {uri}"));
+            push_log(&mut g, format!("Play requested seq={play_seq}: {uri}"));
         }
 
         let track = match OpenTrack::open(uri, &headers) {
             Ok(t) => t,
             Err(err) => {
+                if superseded(&seq_cell, play_seq) {
+                    return Err(superseded_error());
+                }
                 if let Ok(mut g) = self.inner.lock() {
                     g.last_error_code = err.code.clone();
                     g.last_error = err.message.clone();
@@ -462,10 +535,13 @@ impl AudioEngine {
                     push_log(&mut g, format!("[{}] {}", err.code, err.message));
                 }
                 #[cfg(target_os = "android")]
-                crate::jni_bridge::emit_playback_error(&err.code, &err.message);
+                crate::jni_bridge::emit_playback_error(&err.code, &err.message, play_seq);
                 return Err(err);
             }
         };
+        if superseded(&seq_cell, play_seq) {
+            return Err(superseded_error());
+        }
         let info = track.info.clone();
         if let Ok(mut g) = self.inner.lock() {
             push_log(
@@ -537,6 +613,9 @@ impl AudioEngine {
             Self::build_sink(&g)
         };
 
+        let event_seq = play_seq;
+        #[cfg(not(target_os = "android"))]
+        let _keep_seq = event_seq;
         let pb_handle = thread::Builder::new()
             .name("audiophile-output".to_string())
             .spawn(move || {
@@ -583,12 +662,13 @@ impl AudioEngine {
                         pb_playing.store(false, Ordering::SeqCst);
                         #[cfg(target_os = "android")]
                         {
-                            crate::jni_bridge::emit_playback_error("SINK_ERROR", &e);
+                            crate::jni_bridge::emit_playback_error("SINK_ERROR", &e, event_seq);
                             crate::jni_bridge::emit_playback_state(
                                 false,
                                 0,
                                 current_fmt.duration_ms,
                                 false,
+                                event_seq,
                             );
                         }
                         return;
@@ -704,6 +784,7 @@ impl AudioEngine {
                                             pos,
                                             current_fmt.duration_ms,
                                             false,
+                                            event_seq,
                                         );
                                     }
                                     let _ = ch;
@@ -716,12 +797,13 @@ impl AudioEngine {
                                     }
                                     #[cfg(target_os = "android")]
                                     {
-                                        crate::jni_bridge::emit_playback_error("SINK_ERROR", &e);
+                                        crate::jni_bridge::emit_playback_error("SINK_ERROR", &e, event_seq);
                                         crate::jni_bridge::emit_playback_state(
                                             false,
                                             pb_pos.load(Ordering::Relaxed),
                                             current_fmt.duration_ms,
                                             false,
+                                            event_seq,
                                         );
                                     }
                                     break;
@@ -750,6 +832,7 @@ impl AudioEngine {
                                                 pos,
                                                 current_fmt.duration_ms,
                                                 false,
+                                                event_seq,
                                             );
                                         }
                                     }
@@ -761,12 +844,13 @@ impl AudioEngine {
                                         }
                                         #[cfg(target_os = "android")]
                                         {
-                                            crate::jni_bridge::emit_playback_error("SINK_ERROR", &e);
+                                            crate::jni_bridge::emit_playback_error("SINK_ERROR", &e, event_seq);
                                             crate::jni_bridge::emit_playback_state(
                                                 false,
                                                 pb_pos.load(Ordering::Relaxed),
                                                 current_fmt.duration_ms,
                                                 false,
+                                                event_seq,
                                             );
                                         }
                                         break;
@@ -791,6 +875,7 @@ impl AudioEngine {
                                         pos,
                                         current_fmt.duration_ms,
                                         false,
+                                        event_seq,
                                     );
                                 }
                             }
@@ -827,7 +912,7 @@ impl AudioEngine {
                                 g.negotiated = Some(negotiated.clone());
                             }
                             #[cfg(target_os = "android")]
-                            crate::jni_bridge::emit_track_transition(&new_format.uri);
+                            crate::jni_bridge::emit_track_transition(&new_format.uri, event_seq);
                         }
                         Ok(DecodedChunk::Error { code, message }) => {
                             if let Ok(mut g) = engine_ref.lock() {
@@ -838,25 +923,30 @@ impl AudioEngine {
                             pb_playing.store(false, Ordering::SeqCst);
                             #[cfg(target_os = "android")]
                             {
-                                crate::jni_bridge::emit_playback_error(&code, &message);
+                                crate::jni_bridge::emit_playback_error(&code, &message, event_seq);
                                 crate::jni_bridge::emit_playback_state(
                                     false,
                                     pb_pos.load(Ordering::Relaxed),
                                     current_fmt.duration_ms,
                                     false,
+                                    event_seq,
                                 );
                             }
                             break;
                         }
                         Ok(DecodedChunk::EndOfStream) => {
+                            let stop_requested = pb_stop.load(Ordering::SeqCst);
                             pb_playing.store(false, Ordering::SeqCst);
-                            #[cfg(target_os = "android")]
-                            crate::jni_bridge::emit_playback_state(
-                                false,
-                                pb_pos.load(Ordering::Relaxed),
-                                current_fmt.duration_ms,
-                                true,
-                            );
+                            if should_emit_track_ended(stop_requested) {
+                                #[cfg(target_os = "android")]
+                                crate::jni_bridge::emit_playback_state(
+                                    false,
+                                    pb_pos.load(Ordering::Relaxed),
+                                    current_fmt.duration_ms,
+                                    true,
+                                    event_seq,
+                                );
+                            }
                             break;
                         }
                         Err(_) => {
@@ -871,12 +961,13 @@ impl AudioEngine {
                                 pb_playing.store(false, Ordering::SeqCst);
                                 #[cfg(target_os = "android")]
                                 {
-                                    crate::jni_bridge::emit_playback_error("TIMEOUT", &msg);
+                                    crate::jni_bridge::emit_playback_error("TIMEOUT", &msg, event_seq);
                                     crate::jni_bridge::emit_playback_state(
                                         false,
                                         pb_pos.load(Ordering::Relaxed),
                                         current_fmt.duration_ms,
                                         false,
+                                        event_seq,
                                     );
                                 }
                                 break;
@@ -897,6 +988,7 @@ impl AudioEngine {
                             now_pos,
                             current_fmt.duration_ms,
                             false,
+                            event_seq,
                         );
                     }
                 }
@@ -913,10 +1005,31 @@ impl AudioEngine {
         Ok(())
     }
 
-    pub fn prepare_next(&self, uri: &str, headers: HashMap<String, String>) -> Result<(), PlaybackError> {
+    pub fn prepare_next(
+        &self,
+        uri: &str,
+        headers: HashMap<String, String>,
+        play_seq: u64,
+    ) -> Result<(), PlaybackError> {
+        let seq_cell = self
+            .inner
+            .lock()
+            .map(|g| g.next_seq.clone())
+            .unwrap_or_else(|_| Arc::new(AtomicU64::new(0)));
+        if play_seq > 0 {
+            note_latest_play_seq(&seq_cell, play_seq);
+        }
+        if superseded(&seq_cell, play_seq) {
+            return Err(superseded_error());
+        }
         let track = OpenTrack::open(uri, &headers)?;
         let slot = self.inner.lock().unwrap().next_track.clone();
         if let Ok(mut g) = slot.lock() {
+            // Re-check under the slot lock so a skip cannot land between the
+            // check and the install.
+            if superseded(&seq_cell, play_seq) {
+                return Err(superseded_error());
+            }
             *g = Some(track);
         }
         Ok(())
@@ -1268,5 +1381,58 @@ impl AudioEngine {
             recent_logs: g.recent_logs.iter().cloned().collect(),
         };
         serde_json::to_string(&snap).unwrap_or_else(|_| "{}".to_string())
+    }
+}
+
+#[cfg(test)]
+mod play_seq_tests {
+    use std::collections::HashMap;
+    use std::sync::atomic::Ordering;
+
+    use super::*;
+
+    #[test]
+    fn ended_is_suppressed_when_stop_was_requested() {
+        assert!(!should_emit_track_ended(true));
+        assert!(should_emit_track_ended(false));
+    }
+
+    #[test]
+    fn older_play_seq_does_not_start() {
+        let eng = AudioEngine::new();
+        eng.note_play_seq(5);
+        let err = eng
+            .play("file:///no/such/track.flac", HashMap::new(), 4)
+            .unwrap_err();
+        assert_eq!(err.code, "SUPERSEDED");
+        let cur = eng.inner.lock().unwrap().play_seq.load(Ordering::SeqCst);
+        assert_eq!(cur, 5);
+    }
+
+    #[test]
+    fn note_play_seq_keeps_the_max() {
+        let eng = AudioEngine::new();
+        eng.note_play_seq(2);
+        eng.note_play_seq(9);
+        eng.note_play_seq(3);
+        let cur = eng.inner.lock().unwrap().play_seq.load(Ordering::SeqCst);
+        assert_eq!(cur, 9);
+    }
+
+    #[test]
+    fn stale_prepare_next_does_not_open() {
+        let eng = AudioEngine::new();
+        eng.note_next_seq(8);
+        let err = eng
+            .prepare_next("file:///no/such/next.flac", HashMap::new(), 7)
+            .unwrap_err();
+        assert_eq!(err.code, "SUPERSEDED");
+    }
+
+    #[test]
+    fn clear_next_on_idle_engine_is_safe() {
+        let eng = AudioEngine::new();
+        eng.clear_next();
+        eng.clear_next();
     }
 }

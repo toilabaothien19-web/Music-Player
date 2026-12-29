@@ -20,9 +20,9 @@ object NativeAudioCore {
   private var directBridge: DirectAudioTrackBridge? = null
   private val compatBridge = CompatAudioTrackBridge()
 
-  var playbackStateListener: ((playing: Boolean, posMs: Long, durMs: Long, ended: Boolean) -> Unit)? = null
-  var trackTransitionListener: ((nextUri: String) -> Unit)? = null
-  var playbackErrorListener: ((code: String, message: String) -> Unit)? = null
+  var playbackStateListener: ((playing: Boolean, posMs: Long, durMs: Long, ended: Boolean, playSeq: Long) -> Unit)? = null
+  var trackTransitionListener: ((nextUri: String, playSeq: Long) -> Unit)? = null
+  var playbackErrorListener: ((code: String, message: String, playSeq: Long) -> Unit)? = null
 
   init {
     try {
@@ -52,27 +52,27 @@ object NativeAudioCore {
   // --- Rust -> Kotlin callbacks (called via JNI GetStaticMethodID) ---
 
   @JvmStatic
-  fun onNativePlaybackState(playing: Boolean, posMs: Long, durMs: Long, ended: Boolean) {
+  fun onNativePlaybackState(playing: Boolean, posMs: Long, durMs: Long, ended: Boolean, playSeq: Long) {
     try {
-      playbackStateListener?.invoke(playing, posMs, durMs, ended)
+      playbackStateListener?.invoke(playing, posMs, durMs, ended, playSeq)
     } catch (_: Throwable) {
       // ignore
     }
   }
 
   @JvmStatic
-  fun onNativeTrackTransition(nextUri: String) {
+  fun onNativeTrackTransition(nextUri: String, playSeq: Long) {
     try {
-      trackTransitionListener?.invoke(nextUri)
+      trackTransitionListener?.invoke(nextUri, playSeq)
     } catch (_: Throwable) {
       // ignore
     }
   }
 
   @JvmStatic
-  fun onNativePlaybackError(code: String, message: String) {
+  fun onNativePlaybackError(code: String, message: String, playSeq: Long) {
     try {
-      playbackErrorListener?.invoke(code, message)
+      playbackErrorListener?.invoke(code, message, playSeq)
     } catch (_: Throwable) {
       // ignore
     }
@@ -174,8 +174,11 @@ object NativeAudioCore {
   @JvmStatic external fun nativeAttachUsbDac(fd: Int, rawDesc: ByteArray, deviceName: String): String
   @JvmStatic external fun nativeDetachUsbDac()
   @JvmStatic external fun nativeSetOutputMode(mode: String)
-  @JvmStatic external fun nativePlay(uri: String, headersJson: String): String
-  @JvmStatic external fun nativePrepareNext(uri: String, headersJson: String): String
+  @JvmStatic external fun nativePlay(uri: String, headersJson: String, playSeq: Long): String
+  @JvmStatic external fun nativeNotePlaySeq(playSeq: Long)
+  @JvmStatic external fun nativeNoteNextSeq(nextSeq: Long)
+  @JvmStatic external fun nativeClearNext()
+  @JvmStatic external fun nativePrepareNext(uri: String, headersJson: String, playSeq: Long): String
   @JvmStatic external fun nativeStop()
   @JvmStatic external fun nativePause()
   @JvmStatic external fun nativeResume()

@@ -950,6 +950,9 @@ pub fn spawn_decoder_thread(
                         }
                     }
                     Ok(None) => {
+                        if stop_flag.load(Ordering::Relaxed) {
+                            return;
+                        }
                         if let Some(next_owned) = fading_next.take() {
                             let boundary = DecodedChunk::TrackBoundary {
                                 new_format: next_owned.info.clone(),
@@ -989,6 +992,9 @@ pub fn spawn_decoder_thread(
                             played_frames = 0;
                             current = next;
                         } else {
+                            if stop_flag.load(Ordering::Relaxed) {
+                                return;
+                            }
                             let _ = producer.push(DecodedChunk::EndOfStream);
                             return;
                         }

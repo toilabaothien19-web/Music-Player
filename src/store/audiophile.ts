@@ -133,15 +133,19 @@ export interface PlaybackStateEvent {
   positionMs: number;
   durationMs: number;
   ended: boolean;
+  /** Monotonic play generation. Events from an older play are ignored. */
+  playSeq?: number;
 }
 
 export interface TrackTransitionEvent {
   uri: string;
+  playSeq?: number;
 }
 
 export interface PlaybackErrorEvent {
   code: string;
   message: string;
+  playSeq?: number;
 }
 
 export interface DacStateEvent {
@@ -157,8 +161,22 @@ export interface NativeAudiophileCore {
   connectDac: (vidPid?: string | null) => Promise<UsbDacInfo | null>;
   disconnectDac: () => Promise<void>;
   setOutputMode: (mode: OutputMode) => void;
-  play: (uri: string, headers?: Record<string, string>) => Promise<{ ok: boolean; code?: string; error?: string }>;
-  prepareNext: (uri: string, headers?: Record<string, string>) => Promise<{ ok: boolean; code?: string; error?: string }>;
+  play: (
+    uri: string,
+    headers?: Record<string, string>,
+    playSeq?: number,
+  ) => Promise<{ ok: boolean; code?: string; error?: string }>;
+  prepareNext: (
+    uri: string,
+    headers?: Record<string, string>,
+    playSeq?: number,
+  ) => Promise<{ ok: boolean; code?: string; error?: string }>;
+  /** Publish the newest play generation before the matching `play` is queued. */
+  notePlaySeq?: (playSeq: number) => void;
+  /** Invalidate a gapless preload without touching the active play generation. */
+  noteNextSeq?: (nextSeq: number) => void;
+  /** Drop a preloaded gapless track without stopping the one that is playing. */
+  clearNextTrack?: () => void;
   stop: () => void;
   pause: () => void;
   resume: () => void;
