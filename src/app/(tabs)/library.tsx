@@ -49,6 +49,12 @@ import { FolderRow } from '@/components/FolderRow';
 import { Message } from '@/components/Message';
 import { OfflineIndicator } from '@/components/OfflineIndicator';
 import { SearchBox } from '@/components/SearchBox';
+import { SmartPlaylistEditorModal } from '@/components/SmartPlaylistEditorModal';
+import { SourceFilterBar } from '@/components/SourceFilterBar';
+import { collectSmartPlaylistPool, useSmartPlaylists } from '@/store/smartPlaylists';
+import { matchesSourceFilter, useSourceFilter } from '@/store/sourceFilter';
+import { serverProfileKey } from '@/lib/profileIdentity';
+import type { Song } from '@/api/subsonic';
 import { usePressFeedback } from '@/hooks/usePressFeedback';
 import { useScrollTopOnReselect } from '@/hooks/useScrollTopOnReselect';
 import { albumsLabel, episodesLabel, playlistsLabel, songsLabel, useT } from '@/i18n';
@@ -323,6 +329,9 @@ function PlaylistsTab({
   const openMenu = useMediaMenu((s) => s.open);
   const grid = useSettings((s) => s.libraryLayout) === 'grid';
   const bottomPad = useScreenBottomPadding();
+  const sourceFilter = useSourceFilter((s) => s.source);
+  const primaryKey = useAuthStore((s) => (s.auth ? serverProfileKey(s.auth) : ''));
+  const smartItems = useSmartPlaylists((s) => s.items);
   // Rows stop growing at a reading measure and centre themselves (#131).
   const listPad = useListPadding(spacing.lg);
   const { columns } = useGridMetrics();
@@ -342,14 +351,17 @@ function PlaylistsTab({
     type Row = { id: string; name: string; playlist?: Playlist; entry?: FolderEntry };
     const rows: Row[] = [
       // Narrowed to yours or the public ones, it is playlists by themselves.
-      ...(owner ? [] : entries.map((entry) => ({ id: entry.folder.id, name: entry.folder.name, entry }))),
+      ...(owner || sourceFilter !== 'all'
+        ? []
+        : entries.map((entry) => ({ id: entry.folder.id, name: entry.folder.name, entry }))),
       ...(data ?? [])
           .filter(
             (p) =>
-              (owner || !inFolder.has(p.id)) &&
+              (owner || sourceFilter !== 'all' || !inFolder.has(p.id)) &&
               matches(query, p.name) &&
               (!owner || keeps(p, owner, username)) &&
-              !(hideUnavailable && p.availableOffline === false),
+              !(hideUnavailable && p.availableOffline === false) &&
+              matchesSourceFilter(p, sourceFilter, primaryKey),
           )
           .map((p) => ({ id: p.id, name: p.name, playlist: p })),
     ];
@@ -372,7 +384,11 @@ function PlaylistsTab({
       (r) => (r.entry ? `folder:${r.id}` : `playlist:${r.id}`),
       pins,
     );
-  }, [data, entries, inFolder, query, owner, username, sort, times, pins, hideUnavailable]);
+  }, [data, entries, inFolder, query, owner, username, sort, times, pins, hideUnavailable, sourceFilter, primaryKey]);
+  const visibleSmart = useMemo(
+    () => (owner ? [] : smartItems.filter((sp) => matches(query, sp.name))),
+    [owner, smartItems, query],
+  );
   if (isLoading) return <Loader />;
   if (isError && !data) {
     return <Message text={t("Couldn't load playlists.")} onRetry={() => refetch()} />;
@@ -383,6 +399,34 @@ function PlaylistsTab({
   const showFavorites = !query && !owner;
   const favoritesCard = grid && showFavorites && playlists.length > 0;
   const listData: typeof playlists = favoritesCard ? [{ id: FAVORITES_ID, name: '' }, ...playlists] : playlists;
+  const smartHeader = visibleSmart.length > 0 ? (
+    <View style={styles.smartSection}>
+      {visibleSmart.map((sp) => (
+        <Pressable
+          key={sp.id}
+          accessibilityRole="button"
+          style={({ pressed }) => [styles.smartRow, pressed && { opacity: 0.72 }]}
+          onPress={() => router.push(`/smart-playlist/${sp.id}`)}
+        >
+          <View style={styles.smartIcon}>
+            <Icon name="sparkles" size={20} color="#FFFFFF" />
+          </View>
+          <View style={{ flex: 1 }}>
+            <Text style={styles.smartName} numberOfLines={1}>
+              {sp.name}
+            </Text>
+            <View style={styles.smartMetaRow}>
+              <Text style={styles.smartBadgeText}>{t('Smart')}</Text>
+              {sp.autoCache ? (
+                <Icon name="cloud-done" size={12} color={colors.accent} />
+              ) : null}
+            </View>
+          </View>
+          <Icon name="chevron-forward" size={18} color={colors.textMuted} />
+        </Pressable>
+      ))}
+    </View>
+  ) : null;
   return (
     <FlatList
       ref={listRef}
@@ -396,7 +440,14 @@ function PlaylistsTab({
       refreshControl={
         <RefreshControl {...pull} tintColor={colors.accent} />
       }
-      ListHeaderComponent={showFavorites && !favoritesCard ? <FavoritesEntry /> : undefined}
+      ListHeaderComponent={
+        (showFavorites && !favoritesCard) || smartHeader ? (
+          <View>
+            {showFavorites && !favoritesCard ? <FavoritesEntry /> : null}
+            {smartHeader}
+          </View>
+        ) : undefined
+      }
       ListEmptyComponent={
         query ? (
           <NoResults query={query} />
@@ -455,6 +506,8 @@ function ArtistsTab({ query }: { query: string }) {
   const { byArtist } = useHistoryTimes();
   const grid = useSettings((s) => s.libraryLayout) === 'grid';
   const bottomPad = useScreenBottomPadding();
+  const sourceFilter = useSourceFilter((s) => s.source);
+  const primaryKey = useAuthStore((s) => (s.auth ? serverProfileKey(s.auth) : ''));
   const { columns } = useGridMetrics();
   const listPad = useListPadding(spacing.lg);
   // Only favorite artists (what's browseable is in Home).
@@ -469,14 +522,16 @@ function ArtistsTab({ query }: { query: string }) {
   const artists = useMemo(
     () =>
       sortItems(
-        (data?.artists ?? []).filter((a) => matches(query, a.name)),
+        (data?.artists ?? []).filter(
+          (a) => matches(query, a.name) && matchesSourceFilter(a, sourceFilter, primaryKey),
+        ),
         sort,
         (a) => a.sortName || a.name,
         sort === 'recent'
           ? (a) => Math.max(times[`/artist/${a.id}`] ?? 0, byArtist.get(a.id) ?? 0)
           : (a) => Date.parse(a.starred ?? '') || 0,
       ),
-    [data, query, sort, times, byArtist],
+    [data, query, sort, times, byArtist, sourceFilter, primaryKey],
   );
   if (isLoading) return <Loader />;
   if (isError && !data) {
@@ -777,6 +832,8 @@ function AlbumsTab({ query }: { query: string }) {
   const availability = useAlbumAvailability();
   const bottomPad = useScreenBottomPadding();
   const { columns } = useGridMetrics();
+  const sourceFilter = useSourceFilter((s) => s.source);
+  const primaryKey = useAuthStore((s) => (s.auth ? serverProfileKey(s.auth) : ''));
   const listPad = useListPadding(spacing.lg);
   // Only favorite albums (what's browseable is in Home).
   const starredQ = useQuery({
@@ -797,7 +854,8 @@ function AlbumsTab({ query }: { query: string }) {
           (data?.albums ?? []).filter(
             (a) =>
               matches(query, a.name, a.artist) &&
-              !(hideUnavailable && availability.unavailable(a)),
+              !(hideUnavailable && availability.unavailable(a)) &&
+              matchesSourceFilter(a, sourceFilter, primaryKey),
           ),
           sort,
           (a) => a.name,
@@ -808,7 +866,7 @@ function AlbumsTab({ query }: { query: string }) {
         (a) => `album:${a.id}`,
         pins,
       ),
-    [data, query, sort, times, byAlbum, pins, hideUnavailable, availability],
+    [data, query, sort, times, byAlbum, pins, hideUnavailable, availability, sourceFilter, primaryKey],
   );
   if (isLoading) return <Loader />;
   if (isError && !data) {
@@ -1365,6 +1423,12 @@ export default function LibraryScreen() {
   const headerPad = useSettings((s) => s.libraryLayout) === 'grid' ? spacing.lg : listPad;
   const [creating, setCreating] = useState(false);
   const [creatingFolder, setCreatingFolder] = useState(false);
+  const [creatingSmart, setCreatingSmart] = useState(false);
+  const [smartPool, setSmartPool] = useState<Song[]>([]);
+  const openSmartEditor = () => {
+    setCreatingSmart(true);
+    void collectSmartPlaylistPool().then(setSmartPool).catch(() => {});
+  };
   const addRef = useRef<() => void>(() => {});
   const [sortOpen, setSortOpen] = useState(false);
   // Filter over what the Library already has in memory (your favourites and
@@ -1579,6 +1643,13 @@ export default function LibraryScreen() {
             </Pressable>
             <Pressable
               style={({ pressed }) => [styles.sheetRow, pressed && { opacity: 0.6 }]}
+              onPress={() => close(() => openSmartEditor())}
+            >
+              <Icon name="sparkles-outline" size={24} color={colors.accent} />
+              <Text style={styles.sheetRowText}>{t('New smart playlist')}</Text>
+            </Pressable>
+            <Pressable
+              style={({ pressed }) => [styles.sheetRow, pressed && { opacity: 0.6 }]}
               onPress={() => close(() => setCreatingFolder(true))}
             >
               <Icon name="folder-outline" size={24} color={colors.text} />
@@ -1587,6 +1658,15 @@ export default function LibraryScreen() {
           </>
         )}
       </SheetModal>
+      <SmartPlaylistEditorModal
+        visible={creatingSmart}
+        songPool={smartPool}
+        onClose={() => setCreatingSmart(false)}
+        onSave={(draft) => {
+          const created = useSmartPlaylists.getState().create(draft);
+          router.push(`/smart-playlist/${created.id}`);
+        }}
+      />
       <Dialog
         visible={creatingFolder}
         title={t('New folder')}
@@ -1651,6 +1731,7 @@ export default function LibraryScreen() {
 
         </ScrollView>
       ) : null}
+      <SourceFilterBar stylePaddingHorizontal={headerPad} />
 
       <View style={[styles.controls, { paddingHorizontal: headerPad }]}>
         <SortBar onPress={() => setSortOpen(true)} />
@@ -1796,4 +1877,22 @@ const styles = themed((colors) => ({
     paddingVertical: spacing.md,
   },
   sheetRowText: { color: colors.text, fontSize: fontSize.md },
+  smartSection: { paddingHorizontal: spacing.lg, paddingBottom: spacing.sm, gap: spacing.xs },
+  smartRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: spacing.md,
+    paddingVertical: spacing.sm,
+  },
+  smartIcon: {
+    width: 48,
+    height: 48,
+    borderRadius: radius.md,
+    backgroundColor: '#6D28D9',
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  smartName: { color: colors.text, fontSize: fontSize.md, fontWeight: '600' },
+  smartMetaRow: { flexDirection: 'row', alignItems: 'center', gap: 6, marginTop: 2 },
+  smartBadgeText: { color: colors.accent, fontSize: fontSize.xs, fontWeight: '700' },
 }));

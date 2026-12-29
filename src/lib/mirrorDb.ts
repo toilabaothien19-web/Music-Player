@@ -18,7 +18,7 @@
 import * as FileSystem from 'expo-file-system/legacy';
 import * as SQLite from 'expo-sqlite';
 
-import type { Album, Artist, Playlist, Song, Starred } from '@/api/subsonic';
+import type { Album, Artist, Genre, Playlist, Song, Starred } from '@/api/subsonic';
 import type { Remap } from './navidromeRemap';
 import { planRemap, remapSong } from './navidromeRemap';
 import { timed } from './perfLog';
@@ -28,7 +28,7 @@ export type AlbumDetail = { album: Album; songs: Song[] };
 export type ArtistDetail = { artist: Artist; albums: Album[] };
 
 /** Kinds of entry. The singletons use an empty id. */
-type Kind = 'starred' | 'playlists' | 'playlist' | 'album' | 'artist';
+type Kind = 'starred' | 'playlists' | 'playlist' | 'album' | 'artist' | 'catalog';
 
 const SCHEMA = `
 PRAGMA journal_mode = WAL;
@@ -651,6 +651,108 @@ export async function getSong(dir: string, profile: string, id: string): Promise
   const db = await mirrorDb(dir, profile);
   const row = await db.getFirstAsync<{ data: string }>('SELECT data FROM songs WHERE id = ?', [id]);
   return row ? (JSON.parse(row.data) as Song) : undefined;
+}
+
+/** Saves a bulk catalog snapshot (albums, artists, genres) for unified offline querying. */
+export async function saveCatalog(
+  dir: string,
+  profile: string,
+  key: 'albums' | 'artists' | 'genres',
+  data: unknown,
+  songs?: Song[],
+): Promise<void> {
+  await saveEntry(dir, profile, 'catalog', key, data, songs);
+}
+
+/** Every song currently mirrored in this profile's database. */
+export async function allSongs(dir: string, profile: string): Promise<Song[]> {
+  const db = await mirrorDb(dir, profile);
+  const rows = await db.getAllAsync<{ data: string }>('SELECT data FROM songs');
+  const out: Song[] = [];
+  for (const r of rows) {
+    try {
+      out.push(JSON.parse(r.data) as Song);
+    } catch {
+      // skip corrupt row
+    }
+  }
+  return out;
+}
+
+/** Every mirrored album (catalog snapshot + album details + starred), deduped by id. */
+export async function allAlbums(dir: string, profile: string): Promise<Album[]> {
+  const db = await mirrorDb(dir, profile);
+  const byId = new Map<string, Album>();
+  const catalogRow = await db.getFirstAsync<{ data: string }>(
+    "SELECT data FROM entries WHERE kind = 'catalog' AND id = 'albums'",
+  );
+  if (catalogRow) {
+    try {
+      const list = JSON.parse(catalogRow.data) as Album[];
+      for (const a of list) if (a?.id) byId.set(a.id, a);
+    } catch {
+      // ignore
+    }
+  }
+  const detailRows = await db.getAllAsync<{ data: string }>(
+    "SELECT data FROM entries WHERE kind = 'album'",
+  );
+  for (const r of detailRows) {
+    try {
+      const parsed = JSON.parse(r.data) as AlbumDetail;
+      if (parsed?.album?.id) byId.set(parsed.album.id, parsed.album);
+    } catch {
+      // ignore
+    }
+  }
+  const starred = await getStarred(dir, profile);
+  for (const a of starred?.albums ?? []) if (a?.id && !byId.has(a.id)) byId.set(a.id, a);
+  return [...byId.values()];
+}
+
+/** Every mirrored artist (catalog snapshot + artist details + starred), deduped by id. */
+export async function allArtists(dir: string, profile: string): Promise<Artist[]> {
+  const db = await mirrorDb(dir, profile);
+  const byId = new Map<string, Artist>();
+  const catalogRow = await db.getFirstAsync<{ data: string }>(
+    "SELECT data FROM entries WHERE kind = 'catalog' AND id = 'artists'",
+  );
+  if (catalogRow) {
+    try {
+      const list = JSON.parse(catalogRow.data) as Artist[];
+      for (const a of list) if (a?.id) byId.set(a.id, a);
+    } catch {
+      // ignore
+    }
+  }
+  const detailRows = await db.getAllAsync<{ data: string }>(
+    "SELECT data FROM entries WHERE kind = 'artist'",
+  );
+  for (const r of detailRows) {
+    try {
+      const parsed = JSON.parse(r.data) as ArtistDetail;
+      if (parsed?.artist?.id) byId.set(parsed.artist.id, parsed.artist);
+    } catch {
+      // ignore
+    }
+  }
+  const starred = await getStarred(dir, profile);
+  for (const a of starred?.artists ?? []) if (a?.id && !byId.has(a.id)) byId.set(a.id, a);
+  return [...byId.values()];
+}
+
+/** Mirrored genres snapshot, if synced. */
+export async function allGenres(dir: string, profile: string): Promise<Genre[]> {
+  const db = await mirrorDb(dir, profile);
+  const row = await db.getFirstAsync<{ data: string }>(
+    "SELECT data FROM entries WHERE kind = 'catalog' AND id = 'genres'",
+  );
+  if (!row) return [];
+  try {
+    return JSON.parse(row.data) as Genre[];
+  } catch {
+    return [];
+  }
 }
 
 /** An album as pruning sees it: whether it is a favourite and what it holds. */

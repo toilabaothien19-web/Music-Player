@@ -1907,5 +1907,35 @@ export const SETTINGS_INDEX: SettingEntry[] = [
     "path": [
       "Connected services"
     ]
+  },
+  {
+    "label": "Music sources",
+    "screen": "sources",
+    "root": "sources",
+    "path": []
+  },
+  {
+    "label": "Add music source",
+    "screen": "sources",
+    "root": "sources",
+    "path": [
+      "Music sources"
+    ]
+  },
+  {
+    "label": "Sync all",
+    "screen": "sources",
+    "root": "sources",
+    "path": [
+      "Music sources"
+    ]
+  },
+  {
+    "label": "LAN & CUE / SACD",
+    "screen": "sources",
+    "root": "sources",
+    "path": [
+      "Music sources"
+    ]
   }
 ];

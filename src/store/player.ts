@@ -114,7 +114,7 @@ import {
   registerAudiophilePlayerHandlers,
   useAudiophile,
 } from './audiophile';
-import { useDownloads } from './downloads';
+import { downloadedFileFor, useDownloads } from './downloads';
 import { useEqualizer } from './equalizer';
 import {
   initJukebox,
@@ -136,7 +136,7 @@ import { useSavedQueues } from './savedQueues';
 import { isIncognito } from './incognito';
 import { ratingsReady, songsToShuffle, songWanted } from './ratings';
 import { activeArtworkEndpoint, scrobbleThresholdSec, useSettings, type TranscodeFormat } from './settings';
-import { cachedUri, useSongCache } from './songCache';
+import { cachedUriFor, useSongCache } from './songCache';
 import { useToast } from './toast';
 import {
   initUpnp,
@@ -572,12 +572,12 @@ async function ensureAudioMode() {
  * live in the `useDownloads` map).
  */
 function downloadedUri(song: Song): string | undefined {
-  return useDownloads.getState().files[song.id];
+  return downloadedFileFor(useDownloads.getState().files, song);
 }
 
 /** A file of this server song on the phone: its download, or its cached copy. */
 function copyOnPhone(song: Song): string | undefined {
-  return downloadedUri(song) ?? cachedUri(song.id);
+  return downloadedUri(song) ?? cachedUriFor(song);
 }
 
 /**
@@ -672,7 +672,9 @@ export function localSourceFor(song: Song): string | undefined {
  * to the original. `always` is for when there is no stream to compare with.
  */
 function cachedSourceFor(song: Song, always: boolean): string | undefined {
-  const cached = useSongCache.getState().entries[song.id];
+  const cached = cachedUriFor(song)
+    ? Object.values(useSongCache.getState().entries).find((e) => e.uri === cachedUriFor(song))
+    : undefined;
   if (!cached) return undefined;
   if (always || !cached.bitRate) return cached.uri;
   const { bitRate } = streamTargetFor(song);

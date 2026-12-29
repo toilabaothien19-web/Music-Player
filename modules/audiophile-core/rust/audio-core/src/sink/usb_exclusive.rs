@@ -260,13 +260,29 @@ impl UsbExclusiveSink {
                 let mut payload = rate.to_le_bytes();
                 let w_value = (UAC2_CS_SAM_FREQ_CONTROL as u16) << 8;
                 let w_index = ((cs_id as u16) << 8) | (self.descriptor.ac_interface as u16);
-                self.control_transfer(
-                    USB_REQ_TYPE_CLASS_IF_OUT,
-                    UAC2_CS_CUR,
-                    w_value,
-                    w_index,
-                    &mut payload,
-                )?;
+                self.ensure_interface_claimed(self.descriptor.ac_interface);
+                let mut busy_retries = 0u8;
+                loop {
+                    match self.control_transfer(
+                        USB_REQ_TYPE_CLASS_IF_OUT,
+                        UAC2_CS_CUR,
+                        w_value,
+                        w_index,
+                        &mut payload,
+                    ) {
+                        Ok(_) => break,
+                        Err(e)
+                            if busy_retries < 3
+                                && (e.contains("os error 16")
+                                    || e.contains("Device or resource busy")) =>
+                        {
+                            busy_retries += 1;
+                            self.ensure_interface_claimed(self.descriptor.ac_interface);
+                            std::thread::sleep(std::time::Duration::from_millis(60));
+                        }
+                        Err(e) => return Err(e),
+                    }
+                }
             }
             UacVersion::Uac1 => {
                 let out_ep = alt
@@ -303,6 +319,7 @@ impl UsbExclusiveSink {
         };
         let w_value = (UAC_FU_MUTE_CONTROL as u16) << 8;
         let w_index = ((fu.id as u16) << 8) | (self.descriptor.ac_interface as u16);
+        self.ensure_interface_claimed(self.descriptor.ac_interface);
         let _ = self.control_transfer(USB_REQ_TYPE_CLASS_IF_OUT, req, w_value, w_index, &mut payload);
         Ok(())
     }
@@ -524,8 +541,19 @@ impl AudioSink for UsbExclusiveSink {
             let _ = self.set_mute(true);
         }
 
-        self.set_interface(alt.interface_num, alt.alt_setting)?;
-        self.set_sample_rate(&alt, cfg.sample_rate)?;
+        // UAC2 locks ClockSource while a streaming AltSetting is selected, so
+        // SET_CUR during a rate change (48 kHz → 44.1 kHz) returns EBUSY.
+        // Idle the stream, program the clock, then select the target alt.
+        // UAC1 sends the rate to the OUT endpoint of the alt that is active,
+        // so it still selects the alt first.
+        if self.descriptor.version == UacVersion::Uac2 {
+            let _ = self.set_interface(alt.interface_num, 0);
+            self.set_sample_rate(&alt, cfg.sample_rate)?;
+            self.set_interface(alt.interface_num, alt.alt_setting)?;
+        } else {
+            self.set_interface(alt.interface_num, alt.alt_setting)?;
+            self.set_sample_rate(&alt, cfg.sample_rate)?;
+        }
         if self.config.delayed_usb_link {
             std::thread::sleep(std::time::Duration::from_millis(120));
         }
@@ -746,6 +774,7 @@ impl AudioSink for UsbExclusiveSink {
         };
         let w_index = ((fu.id as u16) << 8) | (self.descriptor.ac_interface as u16);
         // Set master channel (0), and fall back to L/R (1, 2) if master fails
+        self.ensure_interface_claimed(self.descriptor.ac_interface);
         let master_val = (UAC_FU_VOLUME_CONTROL as u16) << 8;
         if self
             .control_transfer(USB_REQ_TYPE_CLASS_IF_OUT, req, master_val, w_index, &mut payload)
