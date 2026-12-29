@@ -14,6 +14,7 @@ import { Cover } from '@/components/Cover';
 import { Dialog } from '@/components/Dialog';
 import { EmptyState } from '@/components/EmptyState';
 import Icon from '@/components/Icon';
+import { SelectList, SettingsGroup, SwitchList } from '@/components/SettingsUI';
 import { useScreenBottomPadding } from '@/hooks/useScreenBottomPadding';
 import { useListPadding } from '@/hooks/useScreenSize';
 import { songsLabel, useT } from '@/i18n';
@@ -21,7 +22,7 @@ import { formatBytes } from '@/lib/format';
 import { listPerf } from '@/lib/listPerf';
 import type { CachedSong } from '@/lib/songCacheDb';
 import { currentSong, usePlayerStore } from '@/store/player';
-import { useSettings } from '@/store/settings';
+import { SONG_CACHE_LIMITS_GB, useSettings } from '@/store/settings';
 import { cacheBytes, useSongCache } from '@/store/songCache';
 import { useToast } from '@/store/toast';
 import { colors, fontSize, markedText, spacing, themed, tracking, useTheme } from '@/theme';
@@ -45,7 +46,12 @@ export default function CachedSongsScreen() {
   const t = useT();
   const toast = useToast((s) => s.show);
   const lang = useSettings((s) => s.language);
+  const songCache = useSettings((s) => s.songCache);
+  const setSongCache = useSettings((s) => s.setSongCache);
+  const precacheNextTrack = useSettings((s) => s.precacheNextTrack);
+  const setPrecacheNextTrack = useSettings((s) => s.setPrecacheNextTrack);
   const limitGb = useSettings((s) => s.songCacheLimitGb);
+  const setSongCacheLimitGb = useSettings((s) => s.setSongCacheLimitGb);
   const showListArtwork = useSettings((s) => s.showListArtwork);
   const bottomPad = useScreenBottomPadding();
   const listPad = useListPadding(spacing.lg);
@@ -74,6 +80,37 @@ export default function CachedSongsScreen() {
   const songs = markUnplayableOffline(list.map((r) => r.song));
   const used = cacheBytes(entries);
 
+  const cacheControls = (
+    <View style={{ marginBottom: spacing.md }}>
+      <SettingsGroup>
+        <SwitchList
+          options={[
+            {
+              label: t('Cache songs you play'),
+              value: songCache,
+              onChange: setSongCache,
+            },
+            {
+              label: t('Pre-cache next track'),
+              value: precacheNextTrack,
+              onChange: setPrecacheNextTrack,
+            },
+          ]}
+        />
+        <SelectList
+          label={t('Cache size')}
+          options={SONG_CACHE_LIMITS_GB.map((gb) => ({ value: gb, label: `${gb} GB` }))}
+          value={limitGb}
+          onChange={(gb) => {
+            setSongCacheLimitGb(gb);
+            void useSongCache.getState().trim();
+          }}
+          disabled={!songCache && !precacheNextTrack}
+        />
+      </SettingsGroup>
+    </View>
+  );
+
   return (
     <SafeAreaView style={styles.safe} edges={['top']}>
       <View style={styles.bar}>
@@ -97,12 +134,15 @@ export default function CachedSongsScreen() {
       </View>
 
       {rows && list.length === 0 ? (
-        <View style={styles.center}>
-          <EmptyState
-            icon="musical-notes"
-            title={t('Nothing cached yet')}
-            subtitle={t('Songs you stream will show up here.')}
-          />
+        <View style={{ flex: 1, paddingHorizontal: listPad }}>
+          {cacheControls}
+          <View style={styles.center}>
+            <EmptyState
+              icon="musical-notes"
+              title={t('Nothing cached yet')}
+              subtitle={t('Songs you stream will show up here.')}
+            />
+          </View>
         </View>
       ) : (
         <FlatList
@@ -111,10 +151,13 @@ export default function CachedSongsScreen() {
           keyExtractor={(item) => item.id}
           contentContainerStyle={{ paddingBottom: bottomPad, paddingHorizontal: listPad }}
           ListHeaderComponent={
-            <Text style={styles.summary}>
-              {t('{used} of {limit}', { used: formatBytes(used), limit: `${limitGb} GB` })} ·{' '}
-              {songsLabel(list.length, lang)}
-            </Text>
+            <View>
+              {cacheControls}
+              <Text style={styles.summary}>
+                {t('{used} of {limit}', { used: formatBytes(used), limit: `${limitGb} GB` })} ·{' '}
+                {songsLabel(list.length, lang)}
+              </Text>
+            </View>
           }
           renderItem={({ item, index }) => {
             const current = playing?.id === item.id;

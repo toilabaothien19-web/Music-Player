@@ -28,7 +28,6 @@ use crate::sink::direct_bit_perfect::DirectBitPerfectSink;
 use crate::sink::oboe::{OboeBackendPreference, OboeSink};
 use crate::sink::usb_exclusive::{UsbExclusiveConfig, UsbExclusiveSink};
 use crate::sink::{AudioSink, NegotiatedFormat, OutputMode, SinkTelemetry, StreamConfig};
-use crate::usb_uac::parse_usb_descriptors;
 
 const MAX_RECENT_LOGS: usize = 30;
 const STALL_TIMEOUT: Duration = Duration::from_secs(15);
@@ -210,6 +209,7 @@ pub struct SignalPathSnapshot {
     pub is_raw_dsd: bool,
     pub feedback_hz: f64,
     pub feedback_rate_hz: f64,
+    pub feedback_stale: bool,
     pub hardware_volume_db: f32,
     pub urb_errors: u64,
     pub underruns: u64,
@@ -299,6 +299,24 @@ fn elevate_thread_priority(nice: i32) {
     {
         let _ = nice;
     }
+}
+
+fn current_thread_tid() -> i32 {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    unsafe {
+        libc::syscall(libc::SYS_gettid) as i32
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    {
+        0
+    }
+}
+
+fn notify_playback_thread(tid: i32, is_usb_exclusive: bool) {
+    #[cfg(target_os = "android")]
+    crate::jni_bridge::emit_playback_thread(tid, is_usb_exclusive);
+    #[cfg(not(target_os = "android"))]
+    let _ = (tid, is_usb_exclusive);
 }
 
 /// Submits every frame of `samples`. A sink may accept only part of a chunk
@@ -595,7 +613,7 @@ impl AudioEngine {
         raw_descriptors: Vec<u8>,
         device_name: String,
     ) -> Result<String, String> {
-        let parsed = parse_usb_descriptors(&raw_descriptors)?;
+        let parsed = UsbExclusiveSink::probe_usb_descriptor(fd, &raw_descriptors)?;
         let tree = parsed.format_descriptor_tree();
         let uac_version = parsed.version.label().to_string();
         let has_volume_control = parsed.has_volume_control();
@@ -833,6 +851,9 @@ impl AudioEngine {
             .name("audiophile-output".to_string())
             .spawn(move || {
                 elevate_thread_priority(-19);
+                let is_usb_exclusive = sink.name().starts_with("USB Exclusive");
+                let tid = current_thread_tid();
+                let mut tid_reported = false;
                 let mut current_fmt = info;
                 let mut dsp = {
                     let g = engine_ref.lock().unwrap();
@@ -874,6 +895,7 @@ impl AudioEngine {
                             push_log(&mut g, format!("[SINK_ERROR] {e}"));
                         }
                         pb_playing.store(false, Ordering::SeqCst);
+                        notify_playback_thread(0, false);
                         #[cfg(target_os = "android")]
                         {
                             crate::jni_bridge::emit_playback_error("SINK_ERROR", &e, event_seq);
@@ -888,6 +910,11 @@ impl AudioEngine {
                         return;
                     }
                 };
+
+                if is_usb_exclusive {
+                    notify_playback_thread(tid, true);
+                    tid_reported = true;
+                }
 
                 let mut resampler = if current_fmt.kind != SourceKind::Dsd
                     && negotiated.sample_rate != current_fmt.sample_rate
@@ -923,9 +950,17 @@ impl AudioEngine {
                 while !pb_stop.load(Ordering::Relaxed) {
                     if pb_paused.load(Ordering::Relaxed) {
                         empty_wait_since = None;
+                        if tid_reported {
+                            notify_playback_thread(0, false);
+                            tid_reported = false;
+                        }
                         sink.pause();
                         thread::sleep(Duration::from_millis(15));
                         continue;
+                    }
+                    if is_usb_exclusive && !tid_reported {
+                        notify_playback_thread(tid, true);
+                        tid_reported = true;
                     }
 
                     // Hot-sync DSP and hardware volume updates
@@ -1487,6 +1522,8 @@ impl AudioEngine {
             .name("audiophile-test-tone".to_string())
             .spawn(move || {
                 elevate_thread_priority(-19);
+                let is_usb_exclusive = sink.name().starts_with("USB Exclusive");
+                let mut tid_reported = false;
                 let cfg = StreamConfig {
                     sample_rate: 48_000,
                     bit_depth: 24,
@@ -1495,6 +1532,10 @@ impl AudioEngine {
                     bit_perfect: true,
                 };
                 if let Ok(n) = sink.open(&cfg) {
+                    if is_usb_exclusive {
+                        notify_playback_thread(current_thread_tid(), true);
+                        tid_reported = true;
+                    }
                     if let Ok(mut g) = engine_ref.lock() {
                         g.negotiated = Some(n);
                     }
@@ -1515,6 +1556,9 @@ impl AudioEngine {
                     }
                 }
                 sink.close();
+                if tid_reported {
+                    notify_playback_thread(0, false);
+                }
                 is_playing.store(false, Ordering::SeqCst);
                 test_flag.store(false, Ordering::SeqCst);
             })
@@ -1795,6 +1839,7 @@ impl AudioEngine {
             is_raw_dsd,
             feedback_hz: g.telemetry.feedback_hz,
             feedback_rate_hz: g.telemetry.feedback_hz,
+            feedback_stale: g.telemetry.feedback_stale,
             hardware_volume_db: g.hardware_volume_db,
             urb_errors: g.telemetry.urb_errors,
             underruns: g.telemetry.underruns,

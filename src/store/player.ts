@@ -136,7 +136,7 @@ import { useSavedQueues } from './savedQueues';
 import { isIncognito } from './incognito';
 import { ratingsReady, songsToShuffle, songWanted } from './ratings';
 import { activeArtworkEndpoint, scrobbleThresholdSec, useSettings, type TranscodeFormat } from './settings';
-import { cachedUriFor, useSongCache } from './songCache';
+import { cachedUriFor, cacheKeyFor, useSongCache } from './songCache';
 import { useToast } from './toast';
 import {
   initUpnp,
@@ -446,6 +446,25 @@ function publishAudiophileSession(song: Song | null | undefined, isPlaying: bool
 }
 
 let lastTransport = { action: '', at: 0 };
+let pendingRouteResume: { index: number; songId: string; positionSec: number } | null = null;
+let precachedNextForKey: string | null = null;
+
+function preservePauseForRouteChange(toastMsg?: string): void {
+  clearLoadWatch();
+  const st = usePlayerStore.getState();
+  const cur = st.queue[st.index];
+  const savedPos = Math.max(0, st.positionSec);
+  pendingRouteResume = cur ? { index: st.index, songId: cur.id, positionSec: savedPos } : null;
+  audiophileActive = false;
+  audiophileQueuedNext = null;
+  usePlayerStore.setState({
+    isPlaying: false,
+    isBuffering: false,
+    positionSec: savedPos,
+    playbackEngine: 'default',
+  });
+  if (toastMsg) useToast.getState().show(toastMsg);
+}
 
 registerAudiophilePlayerHandlers({
   onState: (e) => {
@@ -462,6 +481,7 @@ registerAudiophilePlayerHandlers({
     });
     noteHeard(posSec, e.isPlaying);
     maybeScrobbleThreshold(posSec, e.isPlaying);
+    maybePrecacheNext(posSec, durSec, e.isPlaying);
     if (e.ended) {
       const ni = nextIndex(false);
       if (ni != null) {
@@ -510,11 +530,28 @@ registerAudiophilePlayerHandlers({
   },
   onDacDetached: () => {
     if (!audiophileActive) return;
-    clearLoadWatch();
-    audiophileActive = false;
-    audiophileQueuedNext = null;
-    usePlayerStore.setState({ isPlaying: false, isBuffering: false, playbackEngine: 'default' });
-    useToast.getState().show(tg('USB DAC disconnected. Playback paused.'));
+    preservePauseForRouteChange(tg('USB DAC disconnected. Playback paused.'));
+  },
+  onOutputRouteChanged: (reason) => {
+    if (remoteKind()) return;
+    const st = usePlayerStore.getState();
+    const cur = st.queue[st.index];
+    if (!cur) return;
+    const savedPos = Math.max(0, st.positionSec);
+    if (reason === 'dac_disconnected') {
+      if (audiophileActive) {
+        preservePauseForRouteChange();
+      } else {
+        pendingRouteResume = { index: st.index, songId: cur.id, positionSec: savedPos };
+      }
+      return;
+    }
+    if (st.isPlaying) {
+      // Seamlessly hot-swap output sink / format negotiation at the exact second.
+      void loadIndex(st.index, true, savedPos);
+    } else {
+      pendingRouteResume = { index: st.index, songId: cur.id, positionSec: savedPos };
+    }
   },
   onTransport: (e) => {
     if (!audiophileActive) return;
@@ -1479,8 +1516,13 @@ let loadToken = 0;
 /** The load that holds the speculation gate has not reported a playable source. */
 let awaitingSource = false;
 
-async function loadIndex(index: number, autoplay: boolean): Promise<boolean> {
+async function loadIndex(
+  index: number,
+  autoplay: boolean,
+  initialPositionSec?: number,
+): Promise<boolean> {
   const token = ++loadToken;
+  pendingRouteResume = null;
   // Anything asked to play is the app in use, whoever asked: the button, the
   // notification, the car, a headset. The window is only for the track the
   // saved queue brings back on its own.
@@ -1525,7 +1567,7 @@ async function loadIndex(index: number, autoplay: boolean): Promise<boolean> {
   if (token !== loadToken) return true;
   if (remoteKind()) {
     stopAudiophileNow();
-    await remoteLoadIndex(index, autoplay, resumeSec);
+    await remoteLoadIndex(index, autoplay, initialPositionSec ?? resumeSec);
     return true;
   }
   await ensureAudioMode();
@@ -1546,7 +1588,12 @@ async function loadIndex(index: number, autoplay: boolean): Promise<boolean> {
       `song with no duration: ${song.id} · from ${originOf(usePlayerStore.getState())} · keys ${Object.keys(song).sort().join(',')}`,
     );
   }
-  const startSec = song.id === asked?.id ? resumeSec : 0;
+  const startSec =
+    initialPositionSec != null && initialPositionSec > 0
+      ? initialPositionSec
+      : song.id === asked?.id
+        ? resumeSec
+        : 0;
   if (shouldUseAudiophileEngine() && audiophileNative) {
     const raw = rawStreamUriFor(song);
     if (raw) {
@@ -1626,7 +1673,7 @@ async function loadIndex(index: number, autoplay: boolean): Promise<boolean> {
   // fail, and none of it can put the old song back.
   usePlayerStore.setState({
     index,
-    positionSec: 0,
+    positionSec: startSec,
     durationSec: song.duration ?? 0,
     isPlaying: autoplay,
     isBuffering: autoplay,
@@ -1980,8 +2027,9 @@ function onTrackChanged(song: Song) {
   }, NEXT_LYRICS_DELAY_MS);
   scheduleSync();
   warmUpcoming();
-  useSongCache.getState().touch(song.id);
-  cacheUpcoming();
+  precachedNextForKey = null;
+  useSongCache.getState().touch(cacheKeyFor(song));
+  cacheUpcoming('all');
   // The mix only grows when the queue is running out under somebody who is
   // listening, and asking the server for it is not work for the cold start.
   if (!bootQuiet) void maybeQueueAutoplay();
@@ -1992,11 +2040,12 @@ function onTrackChanged(song: Song) {
 // ── Song cache (#180) ─────────────────────────────────────────────────────────
 
 /**
- * Asks the cache for the next song and the one playing, in that order: the
- * next one fetched ahead plays from the phone instead of being streamed.
+ * Asks the cache for the currently playing song (stream-while-caching) and/or
+ * the next song in the queue (pre-cache for instant gapless playback).
  */
-function cacheUpcoming() {
-  if (bootQuiet || !useSettings.getState().songCache) return;
+function cacheUpcoming(mode: 'all' | 'next_only' = 'all') {
+  const { songCache, precacheNextTrack } = useSettings.getState();
+  if (bootQuiet || (!songCache && !precacheNextTrack)) return;
   const { auth, offline } = useAuthStore.getState();
   // A renderer fetches from the server itself; nothing plays on the phone.
   if (!auth || offline || remoteKind()) return;
@@ -2005,16 +2054,53 @@ function cacheUpcoming() {
   if (!current) return;
   const ni = nextIndex(false);
   const next = ni == null ? undefined : st.queue[ni];
-  const songs = next && next.id !== current.id ? [next, current] : [current];
-  useSongCache.getState().want(songs, streamTargetFor);
+  const songs: Song[] = [];
+  if (precacheNextTrack && next && next.id !== current.id) {
+    songs.push(next);
+  }
+  if (mode === 'all' && songCache) {
+    songs.push(current);
+  }
+  if (songs.length === 0) return;
+  const targetFor =
+    audiophileActive || shouldUseAudiophileEngine()
+      ? () => ({ bitRate: 0, format: 'raw' })
+      : streamTargetFor;
+  useSongCache.getState().want(songs, targetFor);
 }
 
-// The next track may already sit in the native player as a stream: once its
-// copy lands it is queued again, from the phone.
+/** Triggers background pre-caching of the next track once playback is stable or < 60s remains. */
+function maybePrecacheNext(posSec: number, durSec: number, isPlaying: boolean) {
+  if (!isPlaying || bootQuiet || !useSettings.getState().precacheNextTrack) return;
+  const stable = posSec >= 5;
+  const nearEnd = durSec > 0 && durSec - posSec <= 60;
+  if (!stable && !nearEnd) return;
+  const st = usePlayerStore.getState();
+  const cur = st.queue[st.index];
+  if (!cur) return;
+  const ni = nextIndex(false);
+  if (ni == null) return;
+  const key = `${st.index}:${cur.id}:${ni}`;
+  if (precachedNextForKey === key) return;
+  precachedNextForKey = key;
+  cacheUpcoming('next_only');
+}
+
+// The next track may already sit in the native player (or Rust audiophile core)
+// as a stream: once its local copy lands it is queued again from disk.
 useSongCache.subscribe((s, prev) => {
-  const id = queuedNext?.id;
-  if (!id || s.entries === prev.entries) return;
-  if (s.entries[id] && !prev.entries[id]) scheduleNextSource(true);
+  if (s.entries === prev.entries) return;
+  const st = usePlayerStore.getState();
+  const check = (idx: number | undefined, id: string | undefined): boolean => {
+    if (idx == null || !id) return false;
+    const song = st.queue[idx];
+    if (!song || song.id !== id) return false;
+    const k = cacheKeyFor(song);
+    return (!!s.entries[k] && !prev.entries[k]) || (!!s.entries[id] && !prev.entries[id]);
+  };
+  if (check(queuedNext?.index, queuedNext?.id) || check(audiophileQueuedNext?.index, audiophileQueuedNext?.id)) {
+    scheduleNextSource(true);
+  }
 });
 
 // ── Preload upcoming tracks (warms up the stream in advance) ──────────────────
@@ -5556,6 +5642,23 @@ export const usePlayerStore = create<PlayerState>((set, get) => ({
     if (songOver(get())) {
       void loadIndex(nextIndex(false) ?? get().index, true);
       return;
+    }
+    if (!get().isPlaying && pendingRouteResume) {
+      const st = get();
+      const cur = st.queue[st.index];
+      const resume = pendingRouteResume;
+      pendingRouteResume = null;
+      if (cur && resume.index === st.index && resume.songId === cur.id) {
+        void loadIndex(st.index, true, resume.positionSec);
+        return;
+      }
+    }
+    if (!get().isPlaying && !audiophileActive && shouldUseAudiophileEngine()) {
+      const st = get();
+      if (st.queue[st.index]) {
+        void loadIndex(st.index, true, Math.max(0, st.positionSec));
+        return;
+      }
     }
     if (remoteKind()) {
       if (get().isPlaying) {

@@ -23,6 +23,7 @@ object NativeAudioCore {
   var playbackStateListener: ((playing: Boolean, posMs: Long, durMs: Long, ended: Boolean, playSeq: Long) -> Unit)? = null
   var trackTransitionListener: ((nextUri: String, playSeq: Long) -> Unit)? = null
   var playbackErrorListener: ((code: String, message: String, playSeq: Long) -> Unit)? = null
+  var playbackThreadListener: ((tid: Int, isUsbExclusive: Boolean) -> Unit)? = null
 
   init {
     try {
@@ -73,6 +74,15 @@ object NativeAudioCore {
   fun onNativePlaybackError(code: String, message: String, playSeq: Long) {
     try {
       playbackErrorListener?.invoke(code, message, playSeq)
+    } catch (_: Throwable) {
+      // ignore
+    }
+  }
+
+  @JvmStatic
+  fun onNativePlaybackThread(tid: Int, isUsbExclusive: Boolean) {
+    try {
+      playbackThreadListener?.invoke(tid, isUsbExclusive)
     } catch (_: Throwable) {
       // ignore
     }

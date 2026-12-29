@@ -576,7 +576,16 @@ export function SignalPathSheet({
               <>
                 <TimelineRow
                   label={t('Feedback clock')}
-                  value={feedbackHz > 0 ? `${feedbackHz.toFixed(2)} Hz` : '—'}
+                  value={
+                    signalPath.feedbackStale
+                      ? feedbackHz > 0
+                        ? `${feedbackHz.toFixed(2)} Hz · ${t('Stale (>2s)')}`
+                        : t('Stale (>2s · nominal fallback)')
+                      : feedbackHz > 0
+                        ? `${feedbackHz.toFixed(2)} Hz`
+                        : '—'
+                  }
+                  accent={signalPath.feedbackStale ? 'amber' : undefined}
                 />
                 <TimelineRow
                   label={t('Hardware volume')}

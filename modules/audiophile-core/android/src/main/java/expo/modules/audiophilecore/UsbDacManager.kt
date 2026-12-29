@@ -34,9 +34,15 @@ class UsbDacManager(
   private var activeDevice: UsbDevice? = null
   private var activeConnection: UsbDeviceConnection? = null
   private var activeHasVolCtrl: Boolean = false
+  @Volatile
+  private var volumeControlMode: String = "auto"
   private val claimedInterfaces = mutableListOf<UsbInterface>()
   private var pendingPermissionCallback: ((Boolean, UsbDevice?) -> Unit)? = null
   private var receiverRegistered = false
+
+  fun configureVolumeControlMode(mode: String) {
+    volumeControlMode = mode
+  }
 
   private val usbReceiver = object : BroadcastReceiver() {
     override fun onReceive(ctx: Context?, intent: Intent?) {
@@ -262,7 +268,9 @@ class UsbDacManager(
         }
         uacVersion = obj.optString("uacVersion")
         hasVolCtrl = obj.optBoolean("hasVolumeControl", false)
-        NativeAudioCore.nativeSetHardwareVolumeDb(initialDb)
+        if (hasVolCtrl && volumeControlMode != "fixed_100") {
+          NativeAudioCore.nativeSetHardwareVolumeDb(initialDb)
+        }
       } catch (t: Throwable) {
         releaseClaimed(conn)
         onComplete(null, t.message ?: "Native USB attach failed")

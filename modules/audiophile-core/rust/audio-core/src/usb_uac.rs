@@ -119,12 +119,20 @@ pub struct IsoEndpoint {
     pub interval: u8,
     pub sync_type: SyncType,
     pub is_feedback: bool,
+    pub is_implicit_feedback: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SampleRateRange {
     pub min: u32,
     pub max: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClockRateRange {
+    pub min_hz: u32,
+    pub max_hz: u32,
+    pub res_hz: u32,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -142,6 +150,8 @@ pub struct AudioStreamingAltSetting {
     pub rate_ranges: Vec<SampleRateRange>,
     pub out_endpoint: Option<IsoEndpoint>,
     pub feedback_endpoint: Option<IsoEndpoint>,
+    pub implicit_feedback_interface: Option<(u8, u8)>,
+    pub implicit_feedback_bpf: u16,
 }
 
 impl AudioStreamingAltSetting {
@@ -172,6 +182,7 @@ pub struct UsbAudioDescriptor {
     pub clock_sources: Vec<ClockSource>,
     pub feature_units: Vec<FeatureUnit>,
     pub alt_settings: Vec<AudioStreamingAltSetting>,
+    pub hardware_supported_rates: Vec<u32>,
 }
 
 impl UsbAudioDescriptor {
@@ -250,6 +261,18 @@ impl UsbAudioDescriptor {
                 cs.id, cs.attributes, cs.controls, cs.assoc_terminal
             );
         }
+        if !self.hardware_supported_rates.is_empty() {
+            let rates: Vec<String> = self
+                .hardware_supported_rates
+                .iter()
+                .map(|r| r.to_string())
+                .collect();
+            let _ = writeln!(
+                out,
+                "│  ├─ Hardware Clock Rates (UAC2_CS_RANGE): [{}] Hz",
+                rates.join(", ")
+            );
+        }
 
         for fu in &self.feature_units {
             let _ = writeln!(
@@ -301,10 +324,19 @@ impl UsbAudioDescriptor {
                 );
             }
             if let Some(fb) = &alt.feedback_endpoint {
+                let tag = if fb.is_implicit_feedback {
+                    " [IMPLICIT]"
+                } else {
+                    ""
+                };
+                let if_note = match alt.implicit_feedback_interface {
+                    Some((in_if, in_alt)) => format!(" (AS IF #{in_if} Alt {in_alt})"),
+                    None => String::new(),
+                };
                 let _ = writeln!(
                     out,
-                    "{}└─ FB  IN EP 0x{:02X} maxPkt={} bInterval={}",
-                    pad, fb.address, fb.max_packet_size, fb.interval
+                    "{}└─ FB  IN EP 0x{:02X} maxPkt={} bInterval={}{}{}",
+                    pad, fb.address, fb.max_packet_size, fb.interval, tag, if_note
                 );
             }
         }
@@ -558,6 +590,9 @@ pub fn parse_usb_descriptors(raw: &[u8]) -> Result<UsbAudioDescriptor, String> {
                         let max_packet_size = base_mps.saturating_mul(mult);
                         let interval = d[6];
                         let usage = bm_attr & EP_USAGE_MASK;
+                        let is_implicit_feedback = is_in
+                            && (usage == EP_USAGE_IMPLICIT_FEEDBACK
+                                || (usage == EP_USAGE_DATA && max_packet_size > 8));
                         let is_feedback = is_in
                             && (usage == EP_USAGE_FEEDBACK
                                 || usage == EP_USAGE_IMPLICIT_FEEDBACK
@@ -570,12 +605,27 @@ pub fn parse_usb_descriptors(raw: &[u8]) -> Result<UsbAudioDescriptor, String> {
                             interval,
                             sync_type: SyncType::from_bm_attributes(bm_attr),
                             is_feedback,
+                            is_implicit_feedback,
                         };
 
                         if !is_in && usage == EP_USAGE_DATA && alt.out_endpoint.is_none() {
                             alt.out_endpoint = Some(ep);
                         } else if is_feedback && alt.feedback_endpoint.is_none() {
+                            if is_implicit_feedback {
+                                alt.implicit_feedback_bpf =
+                                    (alt.channels.max(1) as u16) * (alt.subslot_size.max(2) as u16);
+                            }
                             alt.feedback_endpoint = Some(ep);
+                        } else if is_in && alt.out_endpoint.is_none() && alt.feedback_endpoint.is_none() {
+                            // Capture-only AudioStreaming IN alt setting; keep so we can match it
+                            // as an implicit feedback source for a UAC2 OUT alt setting if needed.
+                            alt.feedback_endpoint = Some(IsoEndpoint {
+                                is_feedback: true,
+                                is_implicit_feedback: true,
+                                ..ep
+                            });
+                            alt.implicit_feedback_bpf =
+                                (alt.channels.max(1) as u16) * (alt.subslot_size.max(2) as u16);
                         }
                     }
                 }
@@ -611,13 +661,109 @@ pub fn parse_usb_descriptors(raw: &[u8]) -> Result<UsbAudioDescriptor, String> {
         }
     }
 
+    // Cross-interface Implicit Feedback pairing for UAC2 DACs that expose an
+    // AudioStreaming IN interface instead of a dedicated explicit feedback EP.
+    if version == UacVersion::Uac2 {
+        let capture_candidates: Vec<(u8, u8, u8, u8, IsoEndpoint)> = dedup_alts
+            .iter()
+            .filter(|a| a.out_endpoint.is_none())
+            .filter_map(|a| {
+                a.feedback_endpoint.clone().map(|ep| {
+                    (a.interface_num, a.alt_setting, a.channels, a.subslot_size, ep)
+                })
+            })
+            .collect();
+
+        for alt in &mut dedup_alts {
+            if alt.out_endpoint.is_none() || alt.feedback_endpoint.is_some() {
+                continue;
+            }
+            let matched = capture_candidates
+                .iter()
+                .find(|(in_if, _, _, _, ep)| {
+                    *in_if != alt.interface_num && ep.is_implicit_feedback && ep.max_packet_size > 8
+                })
+                .or_else(|| {
+                    capture_candidates.iter().find(|(in_if, _, in_ch, in_sub, _)| {
+                        *in_if != alt.interface_num
+                            && *in_ch == alt.channels
+                            && *in_sub == alt.subslot_size
+                    })
+                })
+                .or_else(|| {
+                    capture_candidates
+                        .iter()
+                        .find(|(in_if, _, _, _, _)| *in_if != alt.interface_num)
+                });
+            if let Some((in_if, in_alt, in_ch, in_sub, in_ep)) = matched {
+                alt.feedback_endpoint = Some(IsoEndpoint {
+                    is_feedback: true,
+                    is_implicit_feedback: true,
+                    ..in_ep.clone()
+                });
+                alt.implicit_feedback_interface = Some((*in_if, *in_alt));
+                alt.implicit_feedback_bpf = (*in_ch).max(1) as u16 * (*in_sub).max(2) as u16;
+            }
+        }
+    }
+
     Ok(UsbAudioDescriptor {
         version,
         ac_interface: ac_if,
         clock_sources: dedup_clocks,
         feature_units: dedup_fus,
         alt_settings: dedup_alts,
+        hardware_supported_rates: Vec::new(),
     })
+}
+
+/// Parses a UAC2 Clock Source `RANGE` (`UAC2_CS_RANGE = 0x02`) response payload into
+/// sorted, deduplicated sample rates and the raw sub-ranges returned by the DAC.
+///
+/// Format (USB Audio 2.0 spec §5.2.3.1.3):
+/// - Bytes 0..2: `wNumSubRanges` (u16 LE)
+/// - Repeated `wNumSubRanges` times (12 bytes each): `(dMIN: u32, dMAX: u32, dRES: u32)` LE
+pub fn parse_uac2_clock_range_response(buf: &[u8]) -> (Vec<u32>, Vec<ClockRateRange>) {
+    if buf.len() < 2 {
+        return (Vec::new(), Vec::new());
+    }
+    const STANDARD_RATES: &[u32] = &[
+        44_100, 48_000, 88_200, 96_000, 176_400, 192_000, 352_800, 384_000, 705_600, 768_000,
+    ];
+    let count = u16::from_le_bytes([buf[0], buf[1]]) as usize;
+    let mut ranges = Vec::new();
+    let mut rates = Vec::new();
+    for i in 0..count {
+        let off = 2 + i * 12;
+        if off + 12 > buf.len() {
+            break;
+        }
+        let min_hz = u32::from_le_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]]);
+        let max_hz = u32::from_le_bytes([buf[off + 4], buf[off + 5], buf[off + 6], buf[off + 7]]);
+        let res_hz = u32::from_le_bytes([buf[off + 8], buf[off + 9], buf[off + 10], buf[off + 11]]);
+        if min_hz == 0 || max_hz < min_hz {
+            continue;
+        }
+        ranges.push(ClockRateRange {
+            min_hz,
+            max_hz,
+            res_hz,
+        });
+        if min_hz == max_hz {
+            rates.push(min_hz);
+        } else {
+            rates.push(min_hz);
+            rates.push(max_hz);
+            for &r in STANDARD_RATES {
+                if r >= min_hz && r <= max_hz && (res_hz == 0 || (r - min_hz) % res_hz == 0) {
+                    rates.push(r);
+                }
+            }
+        }
+    }
+    rates.sort_unstable();
+    rates.dedup();
+    (rates, ranges)
 }
 
 /// Decodes UAC2 16.16 fixed-point asynchronous feedback endpoint value into sample rate (Hz).
@@ -695,6 +841,26 @@ impl FeedbackTracker {
     pub fn update_uac1_bytes(&mut self, bytes: [u8; 3]) -> bool {
         let hz = decode_feedback_uac1_10_14(bytes);
         self.update_rate_hz(hz)
+    }
+
+    /// Updates smoothed sample rate from an implicit-feedback IN packet length.
+    ///
+    /// For implicit feedback, the DAC sends audio frames at its own clock rate, so
+    /// `frames_in_packet = actual_bytes / bytes_per_frame` directly measures clock rate.
+    pub fn update_implicit_packet_bytes(
+        &mut self,
+        actual_bytes: usize,
+        bytes_per_frame: usize,
+        fb_interval: u8,
+    ) -> bool {
+        if actual_bytes == 0 || bytes_per_frame == 0 {
+            return false;
+        }
+        let frames = (actual_bytes as f64) / (bytes_per_frame as f64);
+        let shift = fb_interval.saturating_sub(1).min(6) as u32;
+        let fb_packets_per_sec = 8_000.0 / ((1u32 << shift) as f64);
+        let reported_hz = frames * fb_packets_per_sec;
+        self.update_rate_hz(reported_hz)
     }
 
     pub fn current_rate_hz(&self) -> f64 {
@@ -909,5 +1075,87 @@ mod tests {
             .collect();
         assert_eq!(alt_keys, vec![(1, 1), (1, 2), (1, 3)]);
         assert!(desc.has_volume_control());
+    }
+
+    #[test]
+    fn parse_uac2_clock_range_discrete_and_stepped() {
+        let mut payload = Vec::new();
+        // wNumSubRanges = 3
+        payload.extend_from_slice(&3u16.to_le_bytes());
+        // Sub-range 1: discrete 44100 Hz
+        payload.extend_from_slice(&44_100u32.to_le_bytes());
+        payload.extend_from_slice(&44_100u32.to_le_bytes());
+        payload.extend_from_slice(&0u32.to_le_bytes());
+        // Sub-range 2: stepped 48000..=192000 step 48000
+        payload.extend_from_slice(&48_000u32.to_le_bytes());
+        payload.extend_from_slice(&192_000u32.to_le_bytes());
+        payload.extend_from_slice(&48_000u32.to_le_bytes());
+        // Sub-range 3: discrete 384000 Hz
+        payload.extend_from_slice(&384_000u32.to_le_bytes());
+        payload.extend_from_slice(&384_000u32.to_le_bytes());
+        payload.extend_from_slice(&0u32.to_le_bytes());
+
+        let (rates, ranges) = parse_uac2_clock_range_response(&payload);
+        assert_eq!(ranges.len(), 3);
+        assert_eq!(rates, vec![44_100, 48_000, 96_000, 192_000, 384_000]);
+    }
+
+    #[test]
+    fn parse_uac2_clock_range_truncated_safe() {
+        assert_eq!(parse_uac2_clock_range_response(&[]).0.len(), 0);
+        assert_eq!(parse_uac2_clock_range_response(&[0x05, 0x00, 0x44]).0.len(), 0);
+    }
+
+    #[test]
+    fn implicit_feedback_tracker_updates_rate_and_rejects_outliers() {
+        // 48 kHz @ bInterval=1 (8000 pkts/sec) -> 6 frames/pkt; 2ch * 4B = 8 bytes/frame -> 48 bytes
+        let mut tracker = FeedbackTracker::new(48_000, 8_000.0);
+        assert!(tracker.update_implicit_packet_bytes(48, 8, 1));
+        assert!((tracker.current_rate_hz() - 48_000.0).abs() < 1e-6);
+
+        // Outlier packet (96 bytes -> 96 kHz for 48 kHz stream) must be rejected
+        assert!(!tracker.update_implicit_packet_bytes(96, 8, 1));
+        assert_eq!(tracker.outliers_rejected(), 1);
+
+        // Zero bytes or zero bpf must return false safely
+        assert!(!tracker.update_implicit_packet_bytes(0, 8, 1));
+        assert!(!tracker.update_implicit_packet_bytes(48, 0, 1));
+    }
+
+    #[test]
+    fn implicit_feedback_cross_interface_discovery() {
+        let raw = vec![
+            9, USB_DESC_CONFIG, 0x00, 0x00, 3, 1, 0, 0x80, 50,
+            // IF 0: AC UAC2
+            9, USB_DESC_INTERFACE, 0, 0, 0, USB_CLASS_AUDIO, USB_SUBCLASS_AUDIOCONTROL, 0x20, 0,
+            9, USB_DESC_CS_INTERFACE, AC_HEADER, 0x00, 0x02, 0x08, 0x40, 0x00, 0x00,
+            8, USB_DESC_CS_INTERFACE, AC_CLOCK_SOURCE, 41, 0x03, 0x07, 0x00, 0x00,
+            // IF 1 Alt 1: AS OUT only (no explicit feedback EP)
+            9, USB_DESC_INTERFACE, 1, 1, 1, USB_CLASS_AUDIO, USB_SUBCLASS_AUDIOSTREAMING, 0x20, 0,
+            16, USB_DESC_CS_INTERFACE, AS_GENERAL, 1, 0x00, 0x01,
+            0x01, 0x00, 0x00, 0x00, 2, 0x03, 0x00, 0x00, 0x00, 0x00,
+            6, USB_DESC_CS_INTERFACE, AS_FORMAT_TYPE, 0x01, 4, 24,
+            7, USB_DESC_ENDPOINT, 0x01, EP_TYPE_ISOCH | EP_SYNC_ASYNC | EP_USAGE_DATA,
+            0x90, 0x01, 1,
+            // IF 2 Alt 1: AS IN capture interface used as implicit feedback
+            9, USB_DESC_INTERFACE, 2, 1, 1, USB_CLASS_AUDIO, USB_SUBCLASS_AUDIOSTREAMING, 0x20, 0,
+            16, USB_DESC_CS_INTERFACE, AS_GENERAL, 2, 0x00, 0x01,
+            0x01, 0x00, 0x00, 0x00, 2, 0x03, 0x00, 0x00, 0x00, 0x00,
+            6, USB_DESC_CS_INTERFACE, AS_FORMAT_TYPE, 0x01, 4, 24,
+            7, USB_DESC_ENDPOINT, 0x82, EP_TYPE_ISOCH | EP_SYNC_ASYNC | EP_USAGE_IMPLICIT_FEEDBACK,
+            0xC0, 0x00, 1,
+        ];
+        let desc = parse_usb_descriptors(&raw).expect("implicit fb parse");
+        let out_alt = desc
+            .alt_settings
+            .iter()
+            .find(|a| a.interface_num == 1 && a.alt_setting == 1)
+            .expect("out alt");
+        let fb = out_alt.feedback_endpoint.as_ref().expect("paired implicit fb");
+        assert!(fb.is_implicit_feedback);
+        assert_eq!(fb.address, 0x82);
+        assert_eq!(fb.max_packet_size, 0x00C0);
+        assert_eq!(out_alt.implicit_feedback_interface, Some((2, 1)));
+        assert_eq!(out_alt.implicit_feedback_bpf, 8);
     }
 }

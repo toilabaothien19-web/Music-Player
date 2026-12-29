@@ -447,6 +447,14 @@ export const SETTINGS_INDEX: SettingEntry[] = [
     ]
   },
   {
+    "label": "Pre-cache next track",
+    "screen": "downloads",
+    "root": "downloads",
+    "path": [
+      "Downloads & offline"
+    ]
+  },
+  {
     "label": "Cache size",
     "screen": "downloads",
     "root": "downloads",

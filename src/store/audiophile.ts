@@ -220,6 +220,7 @@ export interface NativeAudiophileCore {
     smoothVolumeHandoff: boolean,
     volumeControlMode: string,
   ) => void;
+  setOneUiKeepAliveEnabled?: (enabled: boolean) => void;
   resetSignalStats: () => void;
   getBatteryDiagnostics: () => BatteryDiagnosticsInfo;
   openBatteryOptimizationSettings: () => boolean;
@@ -357,6 +358,7 @@ const EMPTY_SIGNAL_PATH: SignalPathInfo = {
   isRawDsd: false,
   feedbackHz: 0,
   feedbackRateHz: 0,
+  feedbackStale: false,
   hardwareVolumeDb: -20,
   urbErrors: 0,
   underruns: 0,
@@ -491,6 +493,7 @@ interface StoredPrefs {
   channelCompat: boolean;
   delayedUsbLink: boolean;
   usbPromptWhenClosed: boolean;
+  oneUiKeepAliveEnabled: boolean;
 }
 
 interface AudiophileState extends StoredPrefs {
@@ -544,6 +547,7 @@ interface AudiophileState extends StoredPrefs {
   setChannelCompat: (on: boolean) => void;
   setDelayedUsbLink: (on: boolean) => void;
   setUsbPromptWhenClosed: (on: boolean) => void;
+  setOneUiKeepAliveEnabled: (on: boolean) => void;
   resetSignalStats: () => void;
   getBatteryDiagnostics: () => BatteryDiagnosticsInfo;
   openBatteryOptimizationSettings: () => boolean;
@@ -562,6 +566,9 @@ let playbackBridgeHandlers: {
   onTransition?: (e: TrackTransitionEvent) => void;
   onError?: (e: PlaybackErrorEvent) => void;
   onDacDetached?: () => void;
+  onOutputRouteChanged?: (
+    reason: 'dac_connected' | 'dac_disconnected' | 'output_mode_changed',
+  ) => void;
   onTransport?: (e: TransportCommandEvent) => void;
 } = {};
 
@@ -619,6 +626,7 @@ function persistPrefs(s: StoredPrefs) {
     channelCompat: s.channelCompat,
     delayedUsbLink: s.delayedUsbLink,
     usbPromptWhenClosed: s.usbPromptWhenClosed,
+    oneUiKeepAliveEnabled: s.oneUiKeepAliveEnabled,
   };
   void setItem(STORAGE_KEY, JSON.stringify(data));
 }
@@ -667,6 +675,7 @@ function syncAllToNative(s: StoredPrefs) {
     audiophileNative.setPlaybackSpeed(s.playbackSpeed);
     audiophileNative.setDigitalHeadroomDb(s.digitalHeadroomDb);
     audiophileNative.setTpdfDither(s.tpdfDitherEnabled);
+    audiophileNative.setOneUiKeepAliveEnabled?.(s.oneUiKeepAliveEnabled);
     syncUsbExclusiveToNative(s);
   } catch {
     // ignore if native library not loaded
@@ -713,6 +722,7 @@ export const useAudiophile = create<AudiophileState>((set, get) => ({
   channelCompat: true,
   delayedUsbLink: false,
   usbPromptWhenClosed: false,
+  oneUiKeepAliveEnabled: true,
   detectedDacs: [],
   connectedDac: null,
   activeDeviceKey: 'speaker',
@@ -792,6 +802,7 @@ export const useAudiophile = create<AudiophileState>((set, get) => ({
       channelCompat: stored?.channelCompat ?? true,
       delayedUsbLink: stored?.delayedUsbLink ?? false,
       usbPromptWhenClosed: stored?.usbPromptWhenClosed ?? false,
+      oneUiKeepAliveEnabled: stored?.oneUiKeepAliveEnabled ?? true,
     };
 
     set({ ...next, hydrated: true, nativeAvailable: nativeOk });
@@ -1242,6 +1253,16 @@ export const useAudiophile = create<AudiophileState>((set, get) => ({
     persistPrefs(get());
   },
 
+  setOneUiKeepAliveEnabled: (on) => {
+    set({ oneUiKeepAliveEnabled: on });
+    try {
+      audiophileNative?.setOneUiKeepAliveEnabled?.(on);
+    } catch {
+      // ignore if unavailable
+    }
+    persistPrefs(get());
+  },
+
   resetSignalStats: () => {
     try {
       audiophileNative?.resetSignalStats();
@@ -1316,6 +1337,7 @@ export const useAudiophile = create<AudiophileState>((set, get) => ({
     set({ connectedDac: null });
     get().detectDacs();
     get().refreshTelemetry();
+    playbackBridgeHandlers.onOutputRouteChanged?.('dac_disconnected');
   },
 
   toggleTestTone: (on) => {

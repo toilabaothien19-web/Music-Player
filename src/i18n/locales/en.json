@@ -1541,5 +1541,13 @@
   "Sample rate match": "Sample rate match",
   "Bit depth match": "Bit depth match",
   "DAC format": "DAC format",
-  "System volume": "System volume"
+  "System volume": "System volume",
+  "Stale (>2s)": "Stale (>2s)",
+  "Stale (>2s · nominal fallback)": "Stale (>2s · nominal fallback)",
+  "One UI background keep-alive": "One UI background keep-alive",
+  "Silent audio anchor + Android 14+ ADPF hint to prevent background stutter on Samsung One UI": "Silent audio anchor + Android 14+ ADPF hint to prevent background stutter on Samsung One UI",
+  "ADPF hint session": "ADPF hint session",
+  "One UI keep-alive": "One UI keep-alive",
+  "Pre-cache next track": "Pre-cache next track",
+  "Download the next track in the queue in the background for instant gapless playback on unstable networks.": "Download the next track in the queue in the background for instant gapless playback on unstable networks."
 }

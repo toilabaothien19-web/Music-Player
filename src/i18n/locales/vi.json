@@ -1541,5 +1541,13 @@
   "Sample rate match": "Khớp tần số mẫu",
   "Bit depth match": "Khớp độ sâu bit",
   "DAC format": "Định dạng DAC",
-  "System volume": "Âm lượng hệ thống"
+  "System volume": "Âm lượng hệ thống",
+  "Stale (>2s)": "Cũ (>2 giây)",
+  "Stale (>2s · nominal fallback)": "Cũ (>2 giây · dùng tần số danh định)",
+  "One UI background keep-alive": "Chống đóng băng nền One UI / Keep-Alive",
+  "Silent audio anchor + Android 14+ ADPF hint to prevent background stutter on Samsung One UI": "Mỏ neo âm thanh im lặng + gợi ý CPU ADPF (Android 14+) giúp chống giật nền trên Samsung One UI",
+  "ADPF hint session": "Phiên gợi ý CPU (ADPF)",
+  "One UI keep-alive": "Giữ hoạt động nền One UI",
+  "Pre-cache next track": "Tải trước bài kế tiếp",
+  "Download the next track in the queue in the background for instant gapless playback on unstable networks.": "Tải nền bài kế tiếp trong hàng đợi để chuyển bài gapless tức thì khi mạng Cloudflare Tunnel / 5G chập chờn."
 }

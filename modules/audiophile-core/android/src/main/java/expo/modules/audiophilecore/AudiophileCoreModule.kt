@@ -22,6 +22,7 @@ class AudiophileCoreModule : Module() {
   private var volumeStore: DacVolumeStore? = null
   private var usbManager: UsbDacManager? = null
   private var volumeController: HardwareVolumeController? = null
+  private var keepAliveManager: OneUiKeepAliveManager? = null
   private var ioExecutor = Executors.newSingleThreadExecutor()
   /** Serializes play / prepareNext / stop so an older play cannot run after a newer one. */
   private val playbackExecutor = Executors.newSingleThreadExecutor { runnable ->
@@ -102,6 +103,8 @@ class AudiophileCoreModule : Module() {
         NativeAudioCore.ensureContext(ctx)
         val store = DacVolumeStore(ctx)
         volumeStore = store
+        val keepAlive = OneUiKeepAliveManager(ctx)
+        keepAliveManager = keepAlive
 
         volumeController = HardwareVolumeController(
           context = ctx,
@@ -121,6 +124,7 @@ class AudiophileCoreModule : Module() {
             volumeController?.onDacConnectionChanged(true, initDb)
           } else {
             volumeController?.onDacConnectionChanged(false, null)
+            keepAliveManager?.onUsbDetached()
           }
           safeSendEvent(
             "onDacStateChange",
@@ -141,9 +145,17 @@ class AudiophileCoreModule : Module() {
             mapOf("action" to action, "value" to (value?.toDouble() ?: 0.0)),
           )
         }
+        AudiophilePlaybackService.onServiceStopped = {
+          keepAliveManager?.release()
+        }
+
+        NativeAudioCore.playbackThreadListener = { tid, isUsbExclusive ->
+          keepAliveManager?.onPlaybackThread(tid, isUsbExclusive)
+        }
 
         NativeAudioCore.playbackStateListener = { playing, posMs, durMs, ended, playSeq ->
           volumeController?.onPlaybackChanged(playing)
+          keepAliveManager?.onPlaybackState(playing)
           AudiophilePlaybackService.noteProgress(playing, posMs, durMs)
           safeSendEvent(
             "onPlaybackStateChange",
@@ -169,6 +181,7 @@ class AudiophileCoreModule : Module() {
 
         NativeAudioCore.playbackErrorListener = { code, message, playSeq ->
           volumeController?.onPlaybackChanged(false)
+          keepAliveManager?.onPlaybackState(false)
           safeSendEvent(
             "onPlaybackError",
             mapOf("code" to code, "message" to message, "playSeq" to playSeq.toDouble()),
@@ -184,6 +197,12 @@ class AudiophileCoreModule : Module() {
     }
 
     OnDestroy {
+      try {
+        keepAliveManager?.release()
+      } catch (_: Throwable) {
+        // ignore
+      }
+      keepAliveManager = null
       try {
         volumeController?.release()
       } catch (_: Throwable) {
@@ -205,7 +224,9 @@ class AudiophileCoreModule : Module() {
       NativeAudioCore.playbackStateListener = null
       NativeAudioCore.trackTransitionListener = null
       NativeAudioCore.playbackErrorListener = null
+      NativeAudioCore.playbackThreadListener = null
       AudiophilePlaybackService.onTransport = null
+      AudiophilePlaybackService.onServiceStopped = null
       try {
         ioExecutor.shutdownNow()
       } catch (_: Throwable) {
@@ -564,6 +585,7 @@ class AudiophileCoreModule : Module() {
       smoothVolumeHandoff: Boolean,
       volumeControlMode: String ->
       volumeController?.setVolumeControlMode(volumeControlMode)
+      usbManager?.configureVolumeControlMode(volumeControlMode)
       if (NativeAudioCore.isLoaded) {
         NativeAudioCore.nativeSetUsbExclusiveOptions(
           outputBitDepth,
@@ -576,6 +598,10 @@ class AudiophileCoreModule : Module() {
           volumeControlMode,
         )
       }
+    }
+
+    Function("setOneUiKeepAliveEnabled") { enabled: Boolean ->
+      keepAliveManager?.configureKeepAlive(enabled)
     }
 
     Function("resetSignalStats") {
@@ -601,6 +627,8 @@ class AudiophileCoreModule : Module() {
         "foregroundServiceActive" to AudiophilePlaybackService.isServiceRunning,
         "wakeLockActive" to AudiophilePlaybackService.isWakeLockHeld,
         "androidSdkInt" to Build.VERSION.SDK_INT,
+        "adpfSessionActive" to (keepAliveManager?.adpfSessionActive == true),
+        "silentKeepAliveActive" to (keepAliveManager?.silentTrackActive == true),
       )
     }
 
@@ -881,6 +909,7 @@ class AudiophileCoreModule : Module() {
     "isRawDsd" to false,
     "feedbackHz" to 0.0,
     "feedbackRateHz" to 0.0,
+    "feedbackStale" to false,
     "hardwareVolumeDb" to -20.0,
     "urbErrors" to 0,
     "underruns" to 0,

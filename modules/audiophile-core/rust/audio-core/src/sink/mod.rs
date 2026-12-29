@@ -70,6 +70,7 @@ pub struct NegotiatedFormat {
 #[derive(Debug, Clone, Serialize)]
 pub struct SinkTelemetry {
     pub feedback_hz: f64,
+    pub feedback_stale: bool,
     pub urb_errors: u64,
     pub underruns: u64,
     pub active_alt_setting: Option<u8>,
@@ -85,6 +86,7 @@ impl Default for SinkTelemetry {
     fn default() -> Self {
         Self {
             feedback_hz: 0.0,
+            feedback_stale: false,
             urb_errors: 0,
             underruns: 0,
             active_alt_setting: None,

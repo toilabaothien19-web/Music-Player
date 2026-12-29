@@ -121,6 +121,8 @@ export default function DownloadsSettings() {
   const setHideUnavailableOffline = useSettings((s) => s.setHideUnavailableOffline);
   const songCache = useSettings((s) => s.songCache);
   const setSongCache = useSettings((s) => s.setSongCache);
+  const precacheNextTrack = useSettings((s) => s.precacheNextTrack);
+  const setPrecacheNextTrack = useSettings((s) => s.setPrecacheNextTrack);
   const songCacheLimitGb = useSettings((s) => s.songCacheLimitGb);
   const setSongCacheLimitGb = useSettings((s) => s.setSongCacheLimitGb);
   const cacheEntries = useSongCache((s) => s.entries);
@@ -266,6 +268,14 @@ export default function DownloadsSettings() {
                 value: songCache,
                 onChange: setSongCache,
               },
+              {
+                label: t('Pre-cache next track'),
+                description: t(
+                  'Download the next track in the queue in the background for instant gapless playback on unstable networks.',
+                ),
+                value: precacheNextTrack,
+                onChange: setPrecacheNextTrack,
+              },
             ]}
           />
           <SelectList
@@ -276,11 +286,11 @@ export default function DownloadsSettings() {
               setSongCacheLimitGb(gb);
               void useSongCache.getState().trim();
             }}
-            disabled={!songCache}
+            disabled={!songCache && !precacheNextTrack}
           />
           {/* Also with the cache off, while it still holds something: that is
               where it is emptied. */}
-          {songCache || cacheCount > 0 ? (
+          {songCache || precacheNextTrack || cacheCount > 0 ? (
             <SettingRow
               label={t('Cached songs')}
               right={`${formatBytes(cacheUsed)} · ${songsLabel(cacheCount, lang)}`}

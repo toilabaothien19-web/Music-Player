@@ -69,6 +69,7 @@ export interface SignalPathInfo {
   isRawDsd: boolean;
   feedbackHz: number;
   feedbackRateHz: number;
+  feedbackStale?: boolean;
   hardwareVolumeDb: number;
   urbErrors: number;
   underruns: number;
@@ -91,6 +92,8 @@ export interface BatteryDiagnosticsInfo {
   foregroundServiceActive: boolean;
   wakeLockActive: boolean;
   androidSdkInt: number;
+  adpfSessionActive?: boolean;
+  silentKeepAliveActive?: boolean;
 }
 
 export interface DiagnosticsInfo {
@@ -236,6 +239,7 @@ interface NativeAudiophileCore {
     smoothVolumeHandoff: boolean,
     volumeControlMode: string,
   ) => void;
+  setOneUiKeepAliveEnabled?: (enabled: boolean) => void;
   resetSignalStats: () => void;
   getBatteryDiagnostics: () => BatteryDiagnosticsInfo;
   openBatteryOptimizationSettings: () => boolean;

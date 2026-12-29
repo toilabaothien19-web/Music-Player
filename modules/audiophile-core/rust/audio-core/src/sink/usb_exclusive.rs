@@ -112,6 +112,17 @@ impl IsoUrbSlot {
         unsafe { &mut *(self.header_ptr() as *mut UsbDevFsUrb) }
     }
 
+    fn descs(&self) -> &[UsbDevFsIsoPacketDesc] {
+        let bytes = self.header_words.len() * std::mem::size_of::<u64>();
+        let base = unsafe {
+            (self.header_words.as_ptr() as *const u8)
+                .add(std::mem::size_of::<UsbDevFsUrb>()) as *const UsbDevFsIsoPacketDesc
+        };
+        let count = bytes.saturating_sub(std::mem::size_of::<UsbDevFsUrb>())
+            / std::mem::size_of::<UsbDevFsIsoPacketDesc>();
+        unsafe { std::slice::from_raw_parts(base, count) }
+    }
+
     fn descs_mut(&mut self) -> &mut [UsbDevFsIsoPacketDesc] {
         let bytes = self.header_words.len() * std::mem::size_of::<u64>();
         let base = unsafe {
@@ -179,6 +190,10 @@ pub struct UsbExclusiveSink {
     /// While discarding, completed feedback URBs must not be submitted again.
     draining: bool,
     usb_dead: bool,
+    clock_range_queried: bool,
+    implicit_fb_ready: bool,
+    last_feedback_instant: Option<std::time::Instant>,
+    stream_started_instant: Option<std::time::Instant>,
 }
 
 unsafe impl Send for UsbExclusiveSink {}
@@ -198,7 +213,7 @@ impl UsbExclusiveSink {
             return Err("Invalid USB file descriptor".to_string());
         }
         let descriptor = parse_usb_descriptors(raw_descriptors)?;
-        Ok(Self {
+        let mut sink = Self {
             fd,
             descriptor,
             config: UsbExclusiveConfig {
@@ -222,7 +237,85 @@ impl UsbExclusiveSink {
             active_is_dsd: false,
             draining: false,
             usb_dead: false,
-        })
+            clock_range_queried: false,
+            implicit_fb_ready: false,
+            last_feedback_instant: None,
+            stream_started_instant: None,
+        };
+        sink.query_uac2_clock_ranges();
+        Ok(sink)
+    }
+
+    /// Queries the UAC2 Clock Source `RANGE` control (`0x02`) to discover the DAC's
+    /// actual supported sample rates (some DACs omit them from static descriptors).
+    /// Gracefully falls back to descriptor defaults if the DAC returns STALL.
+    fn query_uac2_clock_ranges(&mut self) {
+        if self.clock_range_queried || self.descriptor.version != UacVersion::Uac2 || self.detached
+        {
+            return;
+        }
+        self.clock_range_queried = true;
+        let Some(cs_id) = self.descriptor.primary_clock_source_id() else {
+            return;
+        };
+        self.ensure_interface_claimed(self.descriptor.ac_interface);
+        let w_value = (UAC2_CS_SAM_FREQ_CONTROL as u16) << 8;
+        let w_index = ((cs_id as u16) << 8) | (self.descriptor.ac_interface as u16);
+        let mut buf = vec![0u8; 512];
+        if let Ok(n) =
+            self.control_transfer(USB_REQ_TYPE_CLASS_IF_IN, UAC2_CS_RANGE, w_value, w_index, &mut buf)
+        {
+            let valid = (n.max(0) as usize).min(buf.len());
+            let (rates, _ranges) = parse_uac2_clock_range_response(&buf[..valid]);
+            if !rates.is_empty() {
+                self.descriptor.hardware_supported_rates = rates.clone();
+                for alt in &mut self.descriptor.alt_settings {
+                    if !alt.is_raw_dsd {
+                        alt.discrete_rates = rates.clone();
+                    }
+                }
+            }
+        }
+    }
+
+    /// Parses raw USB descriptors and performs a one-shot UAC2 `UAC2_CS_RANGE`
+    /// probe without constructing a full streaming sink (avoids `Drop` muting).
+    pub fn probe_usb_descriptor(fd: i32, raw_descriptors: &[u8]) -> Result<UsbAudioDescriptor, String> {
+        let descriptor = parse_usb_descriptors(raw_descriptors)?;
+        if fd < 0 || descriptor.version != UacVersion::Uac2 || descriptor.primary_clock_source_id().is_none() {
+            return Ok(descriptor);
+        }
+        let mut probe = Self {
+            fd,
+            descriptor,
+            config: UsbExclusiveConfig::default(),
+            active_alt: None,
+            active_rate: 0,
+            feedback_tracker: None,
+            out_urbs: Vec::new(),
+            fb_urbs: Vec::new(),
+            next_urb_idx: 0,
+            packets_per_urb: PACKETS_PER_URB,
+            urb_errors: 0,
+            underruns: 0,
+            volume_db: -20.0,
+            device_name: String::new(),
+            detached: false,
+            stream_started: false,
+            active_is_dsd: false,
+            draining: false,
+            usb_dead: false,
+            clock_range_queried: false,
+            implicit_fb_ready: false,
+            last_feedback_instant: None,
+            stream_started_instant: None,
+        };
+        probe.query_uac2_clock_ranges();
+        let _ = cs_id;
+        // Prevent Drop::close from sending mute/set_interface on a probe-only handle.
+        probe.detached = true;
+        let out = probe.descriptor.clone();
+        Ok(out)
     }
 
     pub fn descriptor(&self) -> &UsbAudioDescriptor {
@@ -404,12 +497,17 @@ impl UsbExclusiveSink {
         let Some(fb_ep) = &alt.feedback_endpoint else {
             return;
         };
+        if alt.implicit_feedback_interface.is_some() && !self.implicit_fb_ready {
+            return;
+        }
         for idx in 0..self.fb_urbs.len() {
             let slot = &mut self.fb_urbs[idx];
             if slot.in_flight {
                 continue;
             }
-            let pkt_len = (fb_ep.max_packet_size as usize).max(4);
+            let pkt_len = (fb_ep.max_packet_size as usize)
+                .max(4)
+                .min(slot.data_buf.len());
             let data_ptr = slot.data_buf.as_mut_ptr() as *mut c_void;
             let descs = slot.descs_mut();
             for d in descs.iter_mut() {
@@ -465,39 +563,64 @@ impl UsbExclusiveSink {
             }
             if tag >= 0xF000 {
                 let fb_idx = tag - 0xF000;
+                let mut accepted = false;
                 if let Some(slot) = self.fb_urbs.get_mut(fb_idx) {
                     slot.in_flight = false;
-                    if urb.status == 0 && urb.actual_length >= 3 {
+                    let iso_len = slot
+                        .descs()
+                        .first()
+                        .map(|d| d.actual_length as usize)
+                        .unwrap_or(0);
+                    let eff_len = if iso_len > 0 {
+                        iso_len
+                    } else {
+                        urb.actual_length.max(0) as usize
+                    };
+                    if urb.status == 0 && eff_len > 0 {
                         if let (Some(tracker), Some(alt)) =
                             (&mut self.feedback_tracker, &self.active_alt)
                         {
-                            match self.descriptor.version {
-                                UacVersion::Uac2 if urb.actual_length >= 4 => {
-                                    let b = [
-                                        slot.data_buf[0],
-                                        slot.data_buf[1],
-                                        slot.data_buf[2],
-                                        slot.data_buf[3],
-                                    ];
-                                    let interval = alt
-                                        .feedback_endpoint
-                                        .as_ref()
-                                        .map(|e| e.interval)
-                                        .unwrap_or(1);
-                                    tracker.update_uac2_bytes(b, interval);
+                            if let Some(fb_ep) = alt.feedback_endpoint.as_ref() {
+                                if fb_ep.is_implicit_feedback {
+                                    let bpf = if alt.implicit_feedback_bpf > 0 {
+                                        alt.implicit_feedback_bpf as usize
+                                    } else {
+                                        (alt.channels.max(1) as usize)
+                                            * (alt.subslot_size.max(2) as usize)
+                                    };
+                                    accepted = tracker.update_implicit_packet_bytes(
+                                        eff_len,
+                                        bpf,
+                                        fb_ep.interval,
+                                    );
+                                } else {
+                                    match self.descriptor.version {
+                                        UacVersion::Uac2 if eff_len >= 4 => {
+                                            let b = [
+                                                slot.data_buf[0],
+                                                slot.data_buf[1],
+                                                slot.data_buf[2],
+                                                slot.data_buf[3],
+                                            ];
+                                            accepted = tracker.update_uac2_bytes(b, fb_ep.interval);
+                                        }
+                                        UacVersion::Uac1 if eff_len >= 3 => {
+                                            let b = [
+                                                slot.data_buf[0],
+                                                slot.data_buf[1],
+                                                slot.data_buf[2],
+                                            ];
+                                            accepted = tracker.update_uac1_bytes(b);
+                                        }
+                                        _ => {}
+                                    }
                                 }
-                                UacVersion::Uac1 => {
-                                    let b = [
-                                        slot.data_buf[0],
-                                        slot.data_buf[1],
-                                        slot.data_buf[2],
-                                    ];
-                                    tracker.update_uac1_bytes(b);
-                                }
-                                _ => {}
                             }
                         }
                     }
+                }
+                if accepted {
+                    self.last_feedback_instant = Some(std::time::Instant::now());
                 }
             } else if let Some(slot) = self.out_urbs.get_mut(tag) {
                 slot.in_flight = false;
@@ -788,8 +911,11 @@ impl AudioSink for UsbExclusiveSink {
         if reuse {
             self.next_urb_idx = 0;
             self.stream_started = false;
+            self.stream_started_instant = None;
+            self.last_feedback_instant = None;
             self.active_rate = cfg.sample_rate;
             self.active_is_dsd = cfg.is_dsd;
+            let _ = self.set_hardware_volume_db(self.volume_db);
             self.submit_feedback_urbs(&alt);
             return Ok(negotiated_from(self, cfg, &alt));
         }
@@ -811,6 +937,10 @@ impl AudioSink for UsbExclusiveSink {
             self.set_interface(alt.interface_num, alt.alt_setting)?;
             self.set_sample_rate(&alt, cfg.sample_rate)?;
         }
+        self.implicit_fb_ready = match alt.implicit_feedback_interface {
+            Some((in_if, in_alt)) => self.set_interface(in_if, in_alt).is_ok(),
+            None => false,
+        };
         if self.config.delayed_usb_link {
             std::thread::sleep(std::time::Duration::from_millis(120));
         }
@@ -829,10 +959,15 @@ impl AudioSink for UsbExclusiveSink {
         self.out_urbs = (0..urbs)
             .map(|_| IsoUrbSlot::new(packets, mps))
             .collect();
-        self.fb_urbs = if alt.feedback_endpoint.is_some() {
-            (0..FEEDBACK_URBS)
-                .map(|_| IsoUrbSlot::new(1, 8))
-                .collect()
+        self.fb_urbs = if let Some(fb_ep) = alt.feedback_endpoint.as_ref() {
+            if alt.implicit_feedback_interface.is_some() && !self.implicit_fb_ready {
+                Vec::new()
+            } else {
+                let fb_mps = (fb_ep.max_packet_size as usize).max(8);
+                (0..FEEDBACK_URBS)
+                    .map(|_| IsoUrbSlot::new(1, fb_mps))
+                    .collect()
+            }
         } else {
             Vec::new()
         };
@@ -840,6 +975,8 @@ impl AudioSink for UsbExclusiveSink {
         self.active_rate = cfg.sample_rate;
         self.active_is_dsd = cfg.is_dsd;
         self.stream_started = false;
+        self.stream_started_instant = None;
+        self.last_feedback_instant = None;
         self.active_alt = Some(alt.clone());
         self.next_urb_idx = 0;
 
@@ -954,7 +1091,10 @@ impl AudioSink for UsbExclusiveSink {
             match self.ioctl_raw(USBDEVFS_SUBMITURB, urb_ptr) {
                 Ok(_) => {
                     self.out_urbs[slot_idx].in_flight = true;
-                    self.stream_started = true;
+                    if !self.stream_started {
+                        self.stream_started = true;
+                        self.stream_started_instant = Some(std::time::Instant::now());
+                    }
                     self.next_urb_idx = self.next_urb_idx.wrapping_add(1);
                 }
                 Err(e) => {
@@ -1041,7 +1181,10 @@ impl AudioSink for UsbExclusiveSink {
             match self.ioctl_raw(USBDEVFS_SUBMITURB, urb_ptr) {
                 Ok(_) => {
                     self.out_urbs[slot_idx].in_flight = true;
-                    self.stream_started = true;
+                    if !self.stream_started {
+                        self.stream_started = true;
+                        self.stream_started_instant = Some(std::time::Instant::now());
+                    }
                     self.next_urb_idx = self.next_urb_idx.wrapping_add(1);
                     consumed += copy_len - remaining;
                 }
@@ -1111,9 +1254,18 @@ impl AudioSink for UsbExclusiveSink {
         self.discard_all_urbs();
         if let Some(alt) = self.active_alt.take() {
             if !self.detached {
+                if let Some((in_if, _)) = alt.implicit_feedback_interface {
+                    if self.implicit_fb_ready {
+                        let _ = self.set_interface(in_if, 0);
+                    }
+                }
                 let _ = self.set_interface(alt.interface_num, 0);
             }
         }
+        self.implicit_fb_ready = false;
+        self.stream_started = false;
+        self.stream_started_instant = None;
+        self.last_feedback_instant = None;
     }
 
     fn telemetry(&self) -> SinkTelemetry {
@@ -1125,12 +1277,25 @@ impl AudioSink for UsbExclusiveSink {
         } else {
             0
         };
+        let feedback_stale = if self.stream_started && !self.fb_urbs.is_empty() {
+            let stale_limit = std::time::Duration::from_secs(2);
+            match self.last_feedback_instant {
+                Some(ts) => ts.elapsed() > stale_limit,
+                None => self
+                    .stream_started_instant
+                    .map(|start| start.elapsed() > stale_limit)
+                    .unwrap_or(false),
+            }
+        } else {
+            false
+        };
         SinkTelemetry {
             feedback_hz: self
                 .feedback_tracker
                 .as_ref()
                 .map(|t| t.current_rate_hz())
                 .unwrap_or(self.active_rate as f64),
+            feedback_stale,
             urb_errors: self.urb_errors,
             underruns: self.underruns,
             active_alt_setting: self.active_alt.as_ref().map(|a| a.alt_setting),
@@ -1192,6 +1357,10 @@ mod tests {
         let max_frames = (max_pkt / (ch * subslot)).max(1);
         assert_eq!(max_frames, 32);
         assert!(max_frames * ch * subslot <= max_pkt);
+    }
+}
+
+ax_frames * ch * subslot <= max_pkt);
     }
 }
 
