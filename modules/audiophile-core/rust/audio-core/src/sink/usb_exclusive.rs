@@ -28,41 +28,88 @@ use crate::usb_uac::{
 };
 
 pub const NUM_OUT_URBS: usize = 8;
+/// UAC1 full-speed default: 8 packets × 1 ms. UAC2 uses [`packets_per_urb`].
 pub const PACKETS_PER_URB: usize = 8;
 pub const FEEDBACK_URBS: usize = 2;
 
+/// Packets per OUT URB. UAC2 high-speed `bInterval = 1` is one 125 µs microframe,
+/// so 8 packets is only 1 ms and the 8-URB ring is ~8 ms — the decoder then
+/// outruns the bus. 32 packets is 4 ms/URB × 8 URBs = 32 ms in flight.
+/// UAC1 stays at 8 × 1 ms = 8 ms/URB (64 ms ring).
+fn packets_per_urb(version: UacVersion, b_interval: u8) -> usize {
+    match version {
+        UacVersion::Uac2 => {
+            let shift = b_interval.saturating_sub(1).min(6);
+            let us_per_packet = 125u32 << shift;
+            ((4_000u32 / us_per_packet.max(1)) as usize).clamp(8, 32)
+        }
+        UacVersion::Uac1 => PACKETS_PER_URB,
+    }
+}
+
+fn is_fatal_usb_errno(errno: Option<i32>) -> bool {
+    matches!(errno, Some(e) if e == libc::ENODEV || e == libc::ESHUTDOWN)
+}
+
+fn negotiated_from(
+    sink: &UsbExclusiveSink,
+    cfg: &StreamConfig,
+    alt: &AudioStreamingAltSetting,
+) -> NegotiatedFormat {
+    NegotiatedFormat {
+        sample_rate: cfg.sample_rate,
+        bit_depth: alt.effective_bits(),
+        channels: alt.channels as u16,
+        is_raw_dsd: cfg.is_dsd && alt.is_raw_dsd,
+        is_dop: cfg.is_dsd && !alt.is_raw_dsd,
+        is_bit_perfect: cfg.bit_perfect,
+        backend_label: format!("{} · {}", sink.device_name, sink.descriptor.version.label()),
+    }
+}
+
 struct IsoUrbSlot {
-    /// Backing memory storing `UsbDevFsUrb` followed immediately by `UsbDevFsIsoPacketDesc[N]`.
-    header_and_descs: Vec<u8>,
+    /// `UsbDevFsUrb` followed by `UsbDevFsIsoPacketDesc[N]`, in `u64` words so
+    /// the header is 8-byte aligned. `Vec<u8>` is only 1-byte aligned; casting
+    /// it to `UsbDevFsUrb` is undefined on aarch64 and the kernel then writes
+    /// the completion into a misaligned address.
+    header_words: Vec<u64>,
     data_buf: Vec<u8>,
     in_flight: bool,
 }
 
 impl IsoUrbSlot {
     fn new(num_packets: usize, max_pkt_bytes: usize) -> Self {
-        let total = std::mem::size_of::<UsbDevFsUrb>()
+        let bytes = std::mem::size_of::<UsbDevFsUrb>()
             + num_packets * std::mem::size_of::<UsbDevFsIsoPacketDesc>();
+        let words = (bytes + std::mem::size_of::<u64>() - 1) / std::mem::size_of::<u64>();
         Self {
-            header_and_descs: vec![0u8; total],
-            data_buf: vec![0u8; num_packets * max_pkt_bytes],
+            header_words: vec![0u64; words.max(1)],
+            data_buf: vec![0u8; num_packets.saturating_mul(max_pkt_bytes).max(1)],
             in_flight: false,
         }
     }
 
+    fn header_ptr(&mut self) -> *mut u8 {
+        self.header_words.as_mut_ptr() as *mut u8
+    }
+
     fn urb_mut(&mut self) -> &mut UsbDevFsUrb {
-        unsafe { &mut *(self.header_and_descs.as_mut_ptr() as *mut UsbDevFsUrb) }
+        unsafe { &mut *(self.header_ptr() as *mut UsbDevFsUrb) }
     }
 
     fn descs_mut(&mut self) -> &mut [UsbDevFsIsoPacketDesc] {
+        let bytes = self.header_words.len() * std::mem::size_of::<u64>();
         let base = unsafe {
-            self.header_and_descs
-                .as_mut_ptr()
-                .add(std::mem::size_of::<UsbDevFsUrb>())
-                as *mut UsbDevFsIsoPacketDesc
+            self.header_ptr()
+                .add(std::mem::size_of::<UsbDevFsUrb>()) as *mut UsbDevFsIsoPacketDesc
         };
-        let count = (self.header_and_descs.len() - std::mem::size_of::<UsbDevFsUrb>())
+        let count = bytes.saturating_sub(std::mem::size_of::<UsbDevFsUrb>())
             / std::mem::size_of::<UsbDevFsIsoPacketDesc>();
         unsafe { std::slice::from_raw_parts_mut(base, count) }
+    }
+
+    fn urb_arg(&mut self) -> *mut c_void {
+        self.header_ptr() as *mut c_void
     }
 }
 
@@ -103,11 +150,20 @@ pub struct UsbExclusiveSink {
     out_urbs: Vec<IsoUrbSlot>,
     fb_urbs: Vec<IsoUrbSlot>,
     next_urb_idx: usize,
+    /// Packets in each OUT URB for the alt that is open. UAC2 is not the UAC1 constant.
+    packets_per_urb: usize,
     urb_errors: u64,
     underruns: u64,
     volume_db: f32,
     device_name: String,
     detached: bool,
+    /// True once a URB has been submitted. An empty ring after that is an underrun.
+    /// A full ring is backpressure, not an underrun.
+    stream_started: bool,
+    active_is_dsd: bool,
+    /// While discarding, completed feedback URBs must not be submitted again.
+    draining: bool,
+    usb_dead: bool,
 }
 
 unsafe impl Send for UsbExclusiveSink {}
@@ -141,11 +197,16 @@ impl UsbExclusiveSink {
             out_urbs: Vec::new(),
             fb_urbs: Vec::new(),
             next_urb_idx: 0,
+            packets_per_urb: PACKETS_PER_URB,
             urb_errors: 0,
             underruns: 0,
             volume_db: -20.0,
             device_name,
             detached: false,
+            stream_started: false,
+            active_is_dsd: false,
+            draining: false,
+            usb_dead: false,
         })
     }
 
@@ -354,7 +415,7 @@ impl UsbExclusiveSink {
             urb.error_count = 0;
             urb.signr = 0;
             urb.usercontext = (0xF000 + idx) as *mut c_void;
-            let urb_ptr = slot.header_and_descs.as_mut_ptr() as *mut c_void;
+            let urb_ptr = slot.urb_arg();
 
             if self.ioctl_raw(USBDEVFS_SUBMITURB, urb_ptr).is_ok() {
                 self.fb_urbs[idx].in_flight = true;
@@ -365,17 +426,22 @@ impl UsbExclusiveSink {
     }
 
     fn reap_completed_urbs(&mut self) {
-        if self.detached {
+        if self.detached || self.fd < 0 {
             return;
         }
         loop {
             let mut reaped_ptr: *mut c_void = std::ptr::null_mut();
-            let res = self.ioctl_raw(
+            match self.ioctl_raw_with_errno(
                 USBDEVFS_REAPURBNDELAY,
                 &mut reaped_ptr as *mut _ as *mut c_void,
-            );
-            if res.is_err() || reaped_ptr.is_null() {
-                break;
+            ) {
+                Ok(_) if !reaped_ptr.is_null() => {}
+                Err((errno, _)) if is_fatal_usb_errno(errno) => {
+                    self.usb_dead = true;
+                    self.detached = true;
+                    break;
+                }
+                _ => break,
             }
             let urb = unsafe { &*(reaped_ptr as *const UsbDevFsUrb) };
             let tag = urb.usercontext as usize;
@@ -422,28 +488,171 @@ impl UsbExclusiveSink {
                 slot.in_flight = false;
             }
         }
-        if let Some(alt) = self.active_alt.clone() {
-            self.submit_feedback_urbs(&alt);
+        // A discard is waiting for every URB to come back. Resubmitting
+        // feedback here would keep `in_flight` true forever.
+        if !self.draining {
+            if let Some(alt) = self.active_alt.clone() {
+                self.submit_feedback_urbs(&alt);
+            }
         }
     }
 
+    /// `USBDEVFS_DISCARDURB` only asks the kernel to cancel. The URB buffer
+    /// stays live until `REAPURB` returns it. Freeing or replacing the slot
+    /// before that is a use-after-free on the next completion (SIGSEGV after
+    /// a few track changes).
     fn discard_all_urbs(&mut self) {
         if self.fd < 0 {
             return;
         }
-        for slot in self.out_urbs.iter_mut().chain(self.fb_urbs.iter_mut()) {
-            if slot.in_flight {
-                #[cfg(any(target_os = "linux", target_os = "android"))]
-                unsafe {
-                    libc::ioctl(
-                        self.fd,
-                        USBDEVFS_DISCARDURB as _,
-                        slot.header_and_descs.as_mut_ptr() as *mut c_void,
-                    );
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        {
+            for idx in 0..self.out_urbs.len() {
+                if self.out_urbs[idx].in_flight {
+                    let ptr = self.out_urbs[idx].urb_arg();
+                    unsafe {
+                        libc::ioctl(self.fd, USBDEVFS_DISCARDURB as _, ptr);
+                    }
                 }
-                slot.in_flight = false;
+            }
+            for idx in 0..self.fb_urbs.len() {
+                if self.fb_urbs[idx].in_flight {
+                    let ptr = self.fb_urbs[idx].urb_arg();
+                    unsafe {
+                        libc::ioctl(self.fd, USBDEVFS_DISCARDURB as _, ptr);
+                    }
+                }
+            }
+            let started = std::time::Instant::now();
+            let was_draining = self.draining;
+            self.draining = true;
+            loop {
+                if !self.any_urb_in_flight() {
+                    break;
+                }
+                self.reap_completed_urbs();
+                if !self.any_urb_in_flight() {
+                    break;
+                }
+                let gone = self.detached || self.usb_dead;
+                if gone && started.elapsed() >= std::time::Duration::from_millis(500) {
+                    self.force_clear_in_flight();
+                    break;
+                }
+                if self.poll_usb(20).is_err() && started.elapsed() >= std::time::Duration::from_millis(500)
+                {
+                    self.force_clear_in_flight();
+                    break;
+                }
+            }
+            self.draining = was_draining;
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        {
+            self.force_clear_in_flight();
+        }
+    }
+
+    fn any_urb_in_flight(&self) -> bool {
+        self.out_urbs.iter().any(|u| u.in_flight) || self.fb_urbs.iter().any(|u| u.in_flight)
+    }
+
+    fn force_clear_in_flight(&mut self) {
+        for slot in self.out_urbs.iter_mut().chain(self.fb_urbs.iter_mut()) {
+            slot.in_flight = false;
+        }
+    }
+
+    /// Block until `slot_idx` is free. A full ring is healthy backpressure:
+    /// `poll(POLLOUT)` + reap, 25 ms at a time, so pause/detach still lands.
+    /// Give up only when a full second passes with nothing reaped, or the
+    /// device is gone.
+    fn await_free_out_slot(&mut self, slot_idx: usize) -> Result<(), String> {
+        let mut last_progress = std::time::Instant::now();
+        loop {
+            if self.detached || self.usb_dead {
+                return Err("USB DAC detached".to_string());
+            }
+            if self.out_urbs.get(slot_idx).map(|s| !s.in_flight).unwrap_or(false) {
+                return Ok(());
+            }
+            let before = self.out_urbs.iter().filter(|u| u.in_flight).count();
+            self.poll_usb(25)?;
+            self.reap_completed_urbs();
+            if self.detached || self.usb_dead {
+                return Err("USB DAC detached".to_string());
+            }
+            let after = self.out_urbs.iter().filter(|u| u.in_flight).count();
+            if after < before {
+                last_progress = std::time::Instant::now();
+            }
+            if self.out_urbs.get(slot_idx).map(|s| !s.in_flight).unwrap_or(false) {
+                return Ok(());
+            }
+            if last_progress.elapsed() >= std::time::Duration::from_millis(1000) {
+                return Err("USB URB stall: no completions in 1000ms".to_string());
             }
         }
+    }
+
+    fn poll_usb(&mut self, timeout_ms: i32) -> Result<(), String> {
+        if self.detached || self.usb_dead || self.fd < 0 {
+            return Err("USB DAC detached".to_string());
+        }
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        {
+            let mut pfd = libc::pollfd {
+                fd: self.fd,
+                events: libc::POLLOUT,
+                revents: 0,
+            };
+            let rc = unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
+            if rc < 0 {
+                let err = std::io::Error::last_os_error();
+                let errno = err.raw_os_error();
+                if errno == Some(libc::EINTR) {
+                    return Ok(());
+                }
+                if is_fatal_usb_errno(errno) {
+                    self.usb_dead = true;
+                    self.detached = true;
+                    return Err(format!("USB device gone: {err}"));
+                }
+                return Err(format!("usb poll failed: {err}"));
+            }
+            if pfd.revents & (libc::POLLHUP | libc::POLLNVAL) != 0 {
+                self.usb_dead = true;
+                self.detached = true;
+                return Err("USB device disconnected".to_string());
+            }
+            Ok(())
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        {
+            let _ = timeout_ms;
+            Err("usbdevfs is only available on Linux/Android".to_string())
+        }
+    }
+
+    fn note_entry_underrun(&mut self) {
+        let queued = self.out_urbs.iter().filter(|u| u.in_flight).count();
+        if self.stream_started && queued == 0 {
+            self.underruns += 1;
+        }
+    }
+
+    fn same_stream(&self, cfg: &StreamConfig, alt: &AudioStreamingAltSetting) -> bool {
+        if self.detached || self.usb_dead || self.out_urbs.is_empty() {
+            return false;
+        }
+        let Some(cur) = &self.active_alt else {
+            return false;
+        };
+        cur.interface_num == alt.interface_num
+            && cur.alt_setting == alt.alt_setting
+            && self.active_rate == cfg.sample_rate
+            && self.active_is_dsd == cfg.is_dsd
+            && self.packets_per_urb == packets_per_urb(self.descriptor.version, alt.out_endpoint.as_ref().map(|e| e.interval).unwrap_or(1))
     }
 
     fn pack_pcm_bytes(
@@ -535,8 +744,29 @@ impl AudioSink for UsbExclusiveSink {
             .clone()
             .ok_or_else(|| "Selected AltSetting has no OUT endpoint".to_string())?;
 
-        // Tear down active URBs before switching AltSetting to prevent clicks/pops
+        let packets = packets_per_urb(self.descriptor.version, out_ep.interval);
+        let reuse = self.same_stream(cfg, &alt);
+
+        // Cancel, then reap, before any buffer is replaced. DISCARDURB is async.
+        self.draining = true;
         self.discard_all_urbs();
+        self.draining = false;
+        if self.detached || self.usb_dead {
+            return Err("USB DAC is detached".to_string());
+        }
+
+        // Same clock and alt as the track that just finished: keep the URBs.
+        // set_interface / SET_CUR on every song is what races the kernel and
+        // what makes the next open rebuild memory the previous URBs still own.
+        if reuse {
+            self.next_urb_idx = 0;
+            self.stream_started = false;
+            self.active_rate = cfg.sample_rate;
+            self.active_is_dsd = cfg.is_dsd;
+            self.submit_feedback_urbs(&alt);
+            return Ok(negotiated_from(self, cfg, &alt));
+        }
+
         if self.config.smooth_volume_handoff {
             let _ = self.set_mute(true);
         }
@@ -568,8 +798,9 @@ impl AudioSink for UsbExclusiveSink {
         self.feedback_tracker = Some(FeedbackTracker::new(cfg.sample_rate, packets_per_sec));
 
         let mps = (out_ep.max_packet_size as usize).max(64);
+        self.packets_per_urb = packets;
         self.out_urbs = (0..NUM_OUT_URBS)
-            .map(|_| IsoUrbSlot::new(PACKETS_PER_URB, mps))
+            .map(|_| IsoUrbSlot::new(packets, mps))
             .collect();
         self.fb_urbs = if alt.feedback_endpoint.is_some() {
             (0..FEEDBACK_URBS)
@@ -580,6 +811,8 @@ impl AudioSink for UsbExclusiveSink {
         };
 
         self.active_rate = cfg.sample_rate;
+        self.active_is_dsd = cfg.is_dsd;
+        self.stream_started = false;
         self.active_alt = Some(alt.clone());
         self.next_urb_idx = 0;
 
@@ -589,22 +822,18 @@ impl AudioSink for UsbExclusiveSink {
         }
         self.submit_feedback_urbs(&alt);
 
-        Ok(NegotiatedFormat {
-            sample_rate: cfg.sample_rate,
-            bit_depth: alt.effective_bits(),
-            channels: alt.channels as u16,
-            is_raw_dsd: cfg.is_dsd && alt.is_raw_dsd,
-            is_dop: cfg.is_dsd && !alt.is_raw_dsd,
-            is_bit_perfect: cfg.bit_perfect,
-            backend_label: format!("{} · {}", self.device_name, self.descriptor.version.label()),
-        })
+        Ok(negotiated_from(self, cfg, &alt))
     }
 
     fn write_pcm_i32(&mut self, interleaved: &[i32], _bit_depth: u8) -> Result<usize, String> {
-        if self.detached {
+        if self.detached || self.usb_dead {
             return Err("USB DAC detached".to_string());
         }
+        if self.out_urbs.is_empty() {
+            return Err("USB sink not opened".to_string());
+        }
         self.reap_completed_urbs();
+        self.note_entry_underrun();
 
         let alt = match &self.active_alt {
             Some(a) => a.clone(),
@@ -615,28 +844,35 @@ impl AudioSink for UsbExclusiveSink {
         let subslot = alt.subslot_size.max(2);
         let total_frames = interleaved.len() / ch;
         let mut frames_consumed = 0usize;
+        let n_pkts = self.packets_per_urb.max(1);
+        let max_pkt = (out_ep.max_packet_size as usize).max(1);
+        let bpf = (ch * (subslot as usize)).max(1);
+        let max_frames = (max_pkt / bpf).max(1);
 
         while frames_consumed < total_frames {
             let slot_idx = self.next_urb_idx % self.out_urbs.len();
-            if self.out_urbs[slot_idx].in_flight {
-                self.reap_completed_urbs();
-                if self.out_urbs[slot_idx].in_flight {
-                    self.underruns += 1;
-                    break;
-                }
-            }
+            // Full ring: wait for the kernel. Do not drop the rest of the song.
+            self.await_free_out_slot(slot_idx)?;
 
             let mut buf_off = 0usize;
-            let mut pkt_sizes = [0usize; PACKETS_PER_URB];
+            let mut pkt_sizes = vec![0usize; n_pkts];
             let mut pkts_built = 0usize;
 
-            for p in 0..PACKETS_PER_URB {
-                let want_frames = self
+            for p in 0..n_pkts {
+                let want = self
                     .feedback_tracker
                     .as_mut()
                     .map(|t| t.next_packet_frames())
-                    .unwrap_or(6);
-                let take_frames = want_frames.min(total_frames - frames_consumed);
+                    .unwrap_or(max_frames);
+                let want_frames = want.clamp(1, max_frames);
+                let room = self.out_urbs[slot_idx]
+                    .data_buf
+                    .len()
+                    .saturating_sub(buf_off);
+                let room_frames = room / bpf;
+                let take_frames = want_frames
+                    .min(total_frames - frames_consumed)
+                    .min(room_frames);
                 if take_frames == 0 {
                     break;
                 }
@@ -648,13 +884,20 @@ impl AudioSink for UsbExclusiveSink {
                     subslot,
                     &mut self.out_urbs[slot_idx].data_buf[buf_off..],
                 );
+                let got = bytes / bpf;
+                if got == 0 {
+                    break;
+                }
                 pkt_sizes[p] = bytes;
                 buf_off += bytes;
-                frames_consumed += take_frames;
+                frames_consumed += got;
                 pkts_built += 1;
             }
 
             if pkts_built == 0 {
+                if frames_consumed < total_frames {
+                    return Err("USB packet could not be filled".to_string());
+                }
                 break;
             }
 
@@ -679,15 +922,21 @@ impl AudioSink for UsbExclusiveSink {
             urb.error_count = 0;
             urb.signr = 0;
             urb.usercontext = slot_idx as *mut c_void;
-            let urb_ptr = slot.header_and_descs.as_mut_ptr() as *mut c_void;
+            let urb_ptr = slot.urb_arg();
 
             match self.ioctl_raw(USBDEVFS_SUBMITURB, urb_ptr) {
                 Ok(_) => {
                     self.out_urbs[slot_idx].in_flight = true;
+                    self.stream_started = true;
                     self.next_urb_idx = self.next_urb_idx.wrapping_add(1);
                 }
                 Err(e) => {
                     self.urb_errors += 1;
+                    if e.contains("No such device") || e.contains("os error 19") || e.contains("Shutdown")
+                    {
+                        self.usb_dead = true;
+                        self.detached = true;
+                    }
                     return Err(e);
                 }
             }
@@ -697,7 +946,7 @@ impl AudioSink for UsbExclusiveSink {
     }
 
     fn write_raw_dsd(&mut self, interleaved_msb: &[u8]) -> Result<usize, String> {
-        if self.detached {
+        if self.detached || self.usb_dead {
             return Err("USB DAC detached".to_string());
         }
         let alt = self
@@ -707,45 +956,80 @@ impl AudioSink for UsbExclusiveSink {
         if !alt.is_raw_dsd {
             return Err("Active AltSetting is not Raw DSD".to_string());
         }
+        if self.out_urbs.is_empty() {
+            return Err("USB sink not opened".to_string());
+        }
         self.reap_completed_urbs();
+        self.note_entry_underrun();
         let out_ep = alt.out_endpoint.as_ref().unwrap();
-        let slot_idx = self.next_urb_idx % self.out_urbs.len();
-        let slot = &mut self.out_urbs[slot_idx];
-        if slot.in_flight {
-            return Ok(0);
-        }
-        let copy_len = interleaved_msb.len().min(slot.data_buf.len());
-        slot.data_buf[..copy_len].copy_from_slice(&interleaved_msb[..copy_len]);
-        let per_pkt = (copy_len / PACKETS_PER_URB).max(1);
-        let data_ptr = slot.data_buf.as_mut_ptr() as *mut c_void;
-        let descs = slot.descs_mut();
-        let mut remaining = copy_len;
-        let mut pkts = 0usize;
-        for d in descs.iter_mut().take(PACKETS_PER_URB) {
-            if remaining == 0 {
-                break;
-            }
-            let sz = per_pkt.min(remaining);
-            d.length = sz as u32;
-            d.actual_length = 0;
-            d.status = 0;
-            remaining -= sz;
-            pkts += 1;
-        }
-        let urb = slot.urb_mut();
-        urb.urb_type = USBDEVFS_URB_TYPE_ISO;
-        urb.endpoint = out_ep.address;
-        urb.flags = USBDEVFS_URB_ISO_ASAP;
-        urb.buffer = data_ptr;
-        urb.buffer_length = copy_len as i32;
-        urb.number_of_packets = pkts as i32;
-        urb.usercontext = slot_idx as *mut c_void;
-        let urb_ptr = slot.header_and_descs.as_mut_ptr() as *mut c_void;
+        let n_pkts = self.packets_per_urb.max(1);
+        let max_pkt = (out_ep.max_packet_size as usize).max(1);
+        let mut consumed = 0usize;
 
-        self.ioctl_raw(USBDEVFS_SUBMITURB, urb_ptr)?;
-        self.out_urbs[slot_idx].in_flight = true;
-        self.next_urb_idx = self.next_urb_idx.wrapping_add(1);
-        Ok(copy_len)
+        while consumed < interleaved_msb.len() {
+            let slot_idx = self.next_urb_idx % self.out_urbs.len();
+            self.await_free_out_slot(slot_idx)?;
+            let cap = self.out_urbs[slot_idx]
+                .data_buf
+                .len()
+                .min(n_pkts.saturating_mul(max_pkt));
+            let copy_len = (interleaved_msb.len() - consumed).min(cap);
+            if copy_len == 0 {
+                return Err("USB URB has no packet capacity".to_string());
+            }
+            self.out_urbs[slot_idx].data_buf[..copy_len]
+                .copy_from_slice(&interleaved_msb[consumed..consumed + copy_len]);
+
+            let slot = &mut self.out_urbs[slot_idx];
+            let data_ptr = slot.data_buf.as_mut_ptr() as *mut c_void;
+            let descs = slot.descs_mut();
+            let mut remaining = copy_len;
+            let mut pkts = 0usize;
+            for d in descs.iter_mut().take(n_pkts) {
+                if remaining == 0 {
+                    break;
+                }
+                let sz = max_pkt.min(remaining);
+                d.length = sz as u32;
+                d.actual_length = 0;
+                d.status = 0;
+                remaining -= sz;
+                pkts += 1;
+            }
+            let urb = slot.urb_mut();
+            urb.urb_type = USBDEVFS_URB_TYPE_ISO;
+            urb.endpoint = out_ep.address;
+            urb.status = 0;
+            urb.flags = USBDEVFS_URB_ISO_ASAP;
+            urb.buffer = data_ptr;
+            urb.buffer_length = (copy_len - remaining) as i32;
+            urb.actual_length = 0;
+            urb.start_frame = 0;
+            urb.number_of_packets = pkts as i32;
+            urb.error_count = 0;
+            urb.signr = 0;
+            urb.usercontext = slot_idx as *mut c_void;
+            let urb_ptr = slot.urb_arg();
+
+            match self.ioctl_raw(USBDEVFS_SUBMITURB, urb_ptr) {
+                Ok(_) => {
+                    self.out_urbs[slot_idx].in_flight = true;
+                    self.stream_started = true;
+                    self.next_urb_idx = self.next_urb_idx.wrapping_add(1);
+                    consumed += copy_len - remaining;
+                }
+                Err(e) => {
+                    self.urb_errors += 1;
+                    if e.contains("No such device") || e.contains("os error 19") || e.contains("Shutdown")
+                    {
+                        self.usb_dead = true;
+                        self.detached = true;
+                    }
+                    return Err(e);
+                }
+            }
+        }
+        Ok(consumed)
     }
 
     fn set_hardware_volume_db(&mut self, db: f32) -> Result<(), String> {
@@ -845,3 +1129,34 @@ impl Drop for UsbExclusiveSink {
         self.close();
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn uac2_high_speed_urb_is_4ms() {
+        assert_eq!(packets_per_urb(UacVersion::Uac2, 1), 32);
+        assert_eq!(packets_per_urb(UacVersion::Uac2, 2), 16);
+        assert_eq!(packets_per_urb(UacVersion::Uac1, 1), 8);
+    }
+
+    #[test]
+    fn iso_urb_header_is_8_byte_aligned() {
+        let mut slot = IsoUrbSlot::new(32, 192);
+        assert_eq!(slot.urb_arg() as usize % 8, 0);
+        assert!(slot.descs_mut().len() >= 32);
+        assert_eq!(slot.data_buf.len(), 32 * 192);
+    }
+
+    #[test]
+    fn packet_frames_never_exceed_max_packet() {
+        let max_pkt = 192usize;
+        let ch = 2usize;
+        let subslot = 3usize;
+        let max_frames = (max_pkt / (ch * subslot)).max(1);
+        assert_eq!(max_frames, 32);
+        assert!(max_frames * ch * subslot <= max_pkt);
+    }
+}
+

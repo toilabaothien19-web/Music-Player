@@ -130,6 +130,69 @@ struct EngineInner {
     recent_logs: VecDeque<String>,
 }
 
+/// Submits every frame of `samples`. A sink may accept only part of a chunk
+/// (AAudio's timeout, or a USB ring that is not yet blocking). Returning early
+/// used to drop the rest and let the decoder run away from the DAC.
+fn write_all_pcm(
+    sink: &mut dyn AudioSink,
+    samples: &[i32],
+    channels: usize,
+    bit_depth: u8,
+    stop: &AtomicBool,
+    pause: Option<&AtomicBool>,
+) -> Result<usize, String> {
+    let ch = channels.max(1);
+    let mut offset = 0usize;
+    let mut frames = 0usize;
+    while offset + ch <= samples.len() {
+        if stop.load(Ordering::Relaxed) {
+            break;
+        }
+        if pause.is_some_and(|p| p.load(Ordering::Relaxed)) {
+            break;
+        }
+        match sink.write_pcm_i32(&samples[offset..], bit_depth) {
+            Ok(0) => thread::sleep(Duration::from_millis(2)),
+            Ok(n) => {
+                let step = n.saturating_mul(ch).min(samples.len() - offset);
+                if step == 0 {
+                    break;
+                }
+                offset += step;
+                frames += n;
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(frames)
+}
+
+fn write_all_dsd(
+    sink: &mut dyn AudioSink,
+    bytes: &[u8],
+    stop: &AtomicBool,
+    pause: &AtomicBool,
+) -> Result<usize, String> {
+    let mut offset = 0usize;
+    while offset < bytes.len() {
+        if stop.load(Ordering::Relaxed) || pause.load(Ordering::Relaxed) {
+            break;
+        }
+        match sink.write_raw_dsd(&bytes[offset..]) {
+            Ok(0) => thread::sleep(Duration::from_millis(2)),
+            Ok(n) => {
+                let step = n.min(bytes.len() - offset);
+                if step == 0 {
+                    break;
+                }
+                offset += step;
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(offset)
+}
+
 fn push_log(g: &mut EngineInner, line: impl Into<String>) {
     let clean = sanitize_url_for_log(&line.into());
     if g.recent_logs.len() >= MAX_RECENT_LOGS {
@@ -686,7 +749,14 @@ impl AudioEngine {
                             }
 
                             let ch = negotiated.channels.max(1) as usize;
-                            match sink.write_pcm_i32(&i32_buf, negotiated.bit_depth) {
+                            match write_all_pcm(
+                                sink.as_mut(),
+                                &i32_buf,
+                                ch,
+                                negotiated.bit_depth,
+                                &pb_stop,
+                                Some(&pb_paused),
+                            ) {
                                 Ok(written_frames) => {
                                     let scaled = ((written_frames as f64) * active_speed).round() as u64;
                                     frames_played += scaled.max(written_frames as u64 / 2);
@@ -731,7 +801,7 @@ impl AudioEngine {
                         Ok(DecodedChunk::DsdRaw(raw_dsd)) => {
                             empty_wait_since = None;
                             if negotiated.is_raw_dsd {
-                                match sink.write_raw_dsd(&raw_dsd) {
+                                match write_all_dsd(sink.as_mut(), &raw_dsd, &pb_stop, &pb_paused) {
                                     Ok(bytes) => {
                                         let ch = negotiated.channels.max(1) as u64;
                                         let dsd_bits = (bytes as u64 / ch) * 8;
@@ -775,8 +845,37 @@ impl AudioEngine {
                             } else {
                                 // Pack DSD into 24-bit DoP with alternating 0x05/0xFA markers
                                 let dop_frames = dop_packer.pack_frames(&raw_dsd, &mut i32_buf, true);
-                                let _ = sink.write_pcm_i32(&i32_buf, 24);
-                                frames_played += dop_frames as u64;
+                                let ch = negotiated.channels.max(1) as usize;
+                                match write_all_pcm(
+                                    sink.as_mut(),
+                                    &i32_buf,
+                                    ch,
+                                    24,
+                                    &pb_stop,
+                                    Some(&pb_paused),
+                                ) {
+                                    Ok(written) => {
+                                        frames_played += written as u64;
+                                    }
+                                    Err(e) => {
+                                        if let Ok(mut g) = engine_ref.lock() {
+                                            g.last_error_code = "SINK_ERROR".to_string();
+                                            g.last_error = e.clone();
+                                            push_log(&mut g, format!("[SINK_ERROR] {e}"));
+                                        }
+                                        #[cfg(target_os = "android")]
+                                        {
+                                            crate::jni_bridge::emit_playback_error("SINK_ERROR", &e);
+                                            crate::jni_bridge::emit_playback_state(
+                                                false,
+                                                pb_pos.load(Ordering::Relaxed),
+                                                current_fmt.duration_ms,
+                                                false,
+                                            );
+                                        }
+                                        break;
+                                    }
+                                }
                                 let pos = frames_played * 1000
                                     / (negotiated.sample_rate.max(1) as u64);
                                 pb_pos.store(pos, Ordering::Relaxed);
@@ -1000,7 +1099,7 @@ impl AudioEngine {
                         for (dst, &src) in i32_buf.iter_mut().zip(f64_buf.iter()) {
                             *dst = (src * 2_147_483_647.0) as i32;
                         }
-                        if sink.write_pcm_i32(&i32_buf, 24).is_err() {
+                        if write_all_pcm(sink.as_mut(), &i32_buf, 2, 24, &stop_flag, None).is_err() {
                             break;
                         }
                         if let Ok(mut g) = engine_ref.lock() {
