@@ -78,6 +78,7 @@ fn negotiated_from(
         is_raw_dsd: cfg.is_dsd && alt.is_raw_dsd,
         is_dop: cfg.is_dsd && !alt.is_raw_dsd,
         is_bit_perfect: cfg.bit_perfect,
+        system_mixer_bypassed: true,
         backend_label: format!("{} · {}", sink.device_name, sink.descriptor.version.label()),
         device_name: Some(sink.device_name.clone()),
     }
@@ -195,6 +196,8 @@ pub struct UsbExclusiveSink {
     implicit_fb_ready: bool,
     last_feedback_instant: Option<std::time::Instant>,
     stream_started_instant: Option<std::time::Instant>,
+    last_raw_feedback_hex: String,
+    muted: bool,
 }
 
 unsafe impl Send for UsbExclusiveSink {}
@@ -242,6 +245,8 @@ impl UsbExclusiveSink {
             implicit_fb_ready: false,
             last_feedback_instant: None,
             stream_started_instant: None,
+            last_raw_feedback_hex: String::new(),
+            muted: false,
         };
         sink.query_uac2_clock_ranges();
         Ok(sink)
@@ -310,6 +315,8 @@ impl UsbExclusiveSink {
             implicit_fb_ready: false,
             last_feedback_instant: None,
             stream_started_instant: None,
+            last_raw_feedback_hex: String::new(),
+            muted: false,
         };
         probe.query_uac2_clock_ranges();
         // Prevent Drop::close from sending mute/set_interface on a probe-only handle.
@@ -577,6 +584,12 @@ impl UsbExclusiveSink {
                         urb.actual_length.max(0) as usize
                     };
                     if urb.status == 0 && eff_len > 0 {
+                        let hex_n = eff_len.min(4).min(slot.data_buf.len());
+                        self.last_raw_feedback_hex = slot.data_buf[..hex_n]
+                            .iter()
+                            .map(|b| format!("{b:02X}"))
+                            .collect::<Vec<_>>()
+                            .join(" ");
                         if let (Some(tracker), Some(alt)) =
                             (&mut self.feedback_tracker, &self.active_alt)
                         {
@@ -984,6 +997,7 @@ impl AudioSink for UsbExclusiveSink {
         if self.config.smooth_volume_handoff {
             let _ = self.set_mute(false);
         }
+        self.muted = false;
         self.submit_feedback_urbs(&alt);
 
         Ok(negotiated_from(self, cfg, &alt))
@@ -995,6 +1009,10 @@ impl AudioSink for UsbExclusiveSink {
         }
         if self.out_urbs.is_empty() {
             return Err("USB sink not opened".to_string());
+        }
+        if self.muted {
+            let _ = self.set_mute(false);
+            self.muted = false;
         }
         self.reap_completed_urbs();
         self.note_entry_underrun();
@@ -1126,6 +1144,10 @@ impl AudioSink for UsbExclusiveSink {
         if self.out_urbs.is_empty() {
             return Err("USB sink not opened".to_string());
         }
+        if self.muted {
+            let _ = self.set_mute(false);
+            self.muted = false;
+        }
         self.reap_completed_urbs();
         self.note_entry_underrun();
         let out_ep = alt.out_endpoint.as_ref().unwrap();
@@ -1246,6 +1268,8 @@ impl AudioSink for UsbExclusiveSink {
 
     fn pause(&mut self) {
         let _ = self.set_mute(true);
+        self.muted = true;
+        self.stream_started = false;
         self.discard_all_urbs();
     }
 
@@ -1296,6 +1320,12 @@ impl AudioSink for UsbExclusiveSink {
                 .map(|t| t.current_rate_hz())
                 .unwrap_or(self.active_rate as f64),
             feedback_stale,
+            feedback_outliers_rejected: self
+                .feedback_tracker
+                .as_ref()
+                .map(|t| t.outliers_rejected())
+                .unwrap_or(0),
+            last_raw_feedback_hex: self.last_raw_feedback_hex.clone(),
             urb_errors: self.urb_errors,
             underruns: self.underruns,
             active_alt_setting: self.active_alt.as_ref().map(|a| a.alt_setting),

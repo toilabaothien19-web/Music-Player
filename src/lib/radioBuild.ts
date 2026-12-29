@@ -29,8 +29,19 @@ import {
 } from '@/api/data';
 import type { Artist, Song } from '@/api/subsonic';
 import { coverColorOf, isPlainTint } from '@/hooks/useDominantColor';
+import {
+  artistKeyOf,
+  buildCoOccurrenceMap,
+  buildDiverseMix,
+  genresOfSong,
+  scoreCandidateSong,
+  type MultiSignalContext,
+} from '@/lib/similarity';
+import { useLibraryMirror } from '@/store/libraryMirror';
+import { usePlayHistory } from '@/store/playHistory';
 import { radioScope, useRadios, radiosStale, type RadioArtist, type RadioDef } from '@/store/radios';
 import { artistWanted, ratingsReady, songWanted } from '@/store/ratings';
+import { useSourceFilter } from '@/store/sourceFilter';
 import { useAuthStore } from '@/store/auth';
 import { useSettings } from '@/store/settings';
 import { themeMode } from '@/theme';
@@ -44,11 +55,6 @@ const SEED_POOL = 24;
 
 /** How many tracks a radio aims for. */
 export const RADIO_TARGET = 30;
-
-/** Below this many tracks the mix takes one outsider per artist rather than
- *  stopping: a short list that holds together beats a long one that wanders
- *  off into children's songs. */
-const MIN_RADIO_TRACKS = 12;
 
 /** Similar artists kept per radio: the pool the track mix draws from. */
 const SIMILAR_PER_RADIO = 8;
@@ -223,7 +229,8 @@ async function recolor(defs: RadioDef[]): Promise<RadioDef[] | null> {
  */
 export async function radioTracks(def: RadioDef, ownSongs?: Song[]): Promise<Song[]> {
   await ratingsReady();
-  const [seedAll, similarLists] = await Promise.all([
+  const source = useSourceFilter.getState().source;
+  const [seedAll, similarLists, unifiedSongs, playlistIdsMap] = await Promise.all([
     ownSongs ?? seedSongs(def.seed),
     Promise.all(
       def.similar
@@ -235,116 +242,98 @@ export async function radioTracks(def: RadioDef, ownSongs?: Song[]): Promise<Son
             .catch(() => [] as Song[]),
         ),
     ),
+    useLibraryMirror.getState().getUnifiedSongs(source).catch(() => [] as Song[]),
+    useLibraryMirror.getState().playlistSongIds().catch(() => new Map<string, string[]>()),
   ]);
+
   const seedTop = radioWanted(def, seedAll);
   const extras = seedTop[0]
-    ? await getSimilarSongs(seedTop[0].id, 30).catch(() => [] as Song[])
+    ? await getSimilarSongs(seedTop[0].id, 40).catch(() => [] as Song[])
     : [];
   const random = await getRandomSongs(100).catch(() => [] as Song[]);
-  // An artist Last.fm has few neighbours for gets its genre instead: songs
-  // of the same style, rather than the last resort's strangers.
+
+  // Fetch genre pool when server has few similar artists (e.g. Jellyfin or Navidrome without Last.fm).
   const genre = few(def.similar) ? mainGenre(seedTop) : undefined;
   const sameGenre = genre
     ? (await getRandomSongs(60, genre).catch(() => [] as Song[])).filter((s) => !bySeed(s, def.seed))
     : [];
 
-  const artistOf = (s: Song): string => s.artistId ?? s.artist ?? '';
-  // The neighbourhood, by id and by name (a song without an id still tells
-  // whose it is): the filler pools below only take songs from inside it.
-  const allowIds = new Set([def.seed.id, ...def.similar.map((a) => a.id)]);
-  const allowNames = new Set(
-    [def.seed.name, ...def.similar.map((a) => a.name)].map((n) => n.toLowerCase()),
-  );
-  const inNeighborhood = (s: Song): boolean =>
-    (s.artistId != null && allowIds.has(s.artistId)) ||
-    (s.artist != null && allowNames.has(s.artist.toLowerCase()));
-  // The opener: the seed's own most played, taken before the shuffle that
-  // scrambles the rest - the first frame of the list is always the same.
+  // Map playlist IDs -> songs using Unified Local DB for co-occurrence scoring.
+  const songById = new Map<string, Song>();
+  for (const s of unifiedSongs) {
+    if (s.id) songById.set(s.id, s);
+  }
+  const playlistSongLists: Song[][] = [];
+  for (const ids of playlistIdsMap.values()) {
+    const list: Song[] = [];
+    for (const id of ids) {
+      const s = songById.get(id);
+      if (s) list.push(s);
+    }
+    if (list.length > 0) playlistSongLists.push(list);
+  }
+  const starredSongs = unifiedSongs.filter((s) => !!s.starred);
+  const seedKey = artistKeyOf({ artistId: def.seed.id, artist: def.seed.name });
+  const coOccurringArtistScores = buildCoOccurrenceMap(seedKey, playlistSongLists, starredSongs);
+
+  const recentArtistKeys = new Set<string>();
+  for (const entry of usePlayHistory.getState().entries.slice(0, 40)) {
+    const k = artistKeyOf(entry.song);
+    if (k && k !== seedKey) recentArtistKeys.add(k);
+  }
+
+  const seedGenres = [...new Set(seedTop.flatMap((s) => genresOfSong(s)))];
+  const years = seedTop
+    .map((s) => s.year)
+    .filter((y): y is number => typeof y === 'number' && y > 1900);
+  const seedYear = years.length
+    ? Math.round(years.reduce((sum, y) => sum + y, 0) / years.length)
+    : undefined;
+
+  const ctx: MultiSignalContext = {
+    seedArtistId: def.seed.id,
+    seedArtistName: def.seed.name,
+    seedGenres,
+    seedYear,
+    similarArtistIds: new Set(def.similar.map((a) => a.id)),
+    similarArtistNames: new Set(def.similar.map((a) => a.name.trim().toLowerCase())),
+    // Keep ALL wanted songs returned by getSimilarSongs / InstantMix — never drop other artists!
+    serverSimilarSongIds: new Set(
+      extras.filter((s) => s.id && songWanted(s, def.seed.id)).map((s) => s.id),
+    ),
+    coOccurringArtistScores,
+    recentArtistKeys,
+  };
+
+  // Opener: the seed's own most played track.
   const opener = seedTop.find((s) => s.id && !s.url);
-  const pools = [
-    { songs: shuffled(seedTop.filter((s) => s !== opener)), cap: 6 },
-    ...similarLists.map((list) => ({ songs: shuffled(list), cap: 3 })),
-    { songs: shuffled(extras.filter(inNeighborhood)), cap: 2 },
-    { songs: shuffled(random.filter(inNeighborhood)), cap: 2 },
-    { songs: shuffled(sameGenre), cap: 2 },
-  ].filter((p) => p.songs.length > 0);
 
-  // Per pool, filter once: playable, not a repeat of a song already handed
-  // out (the pools overlap - an artist's track can sit in three of them),
-  // and within its artist's cap. The opener counts against the seed pool's
-  // cap: six of the seed's own songs in all, opener included.
-  const seen = new Set<string>();
-  if (opener?.id) seen.add(opener.id);
-  const lists = pools.map((p, i) => {
-    const perArtist = new Map<string, number>();
-    if (i === 0 && opener) perArtist.set(artistOf(opener), 1);
-    const out: Song[] = [];
-    for (const s of p.songs) {
-      if (!s.id || s.url || seen.has(s.id)) continue;
-      const artist = artistOf(s);
-      const n = (perArtist.get(artist) ?? 0) + 1;
-      if (n > p.cap) continue;
-      perArtist.set(artist, n);
-      seen.add(s.id);
-      out.push(s);
+  const poolSeen = new Set<string>();
+  const scored: { song: Song; score: number }[] = [];
+  const addPool = (songs: Song[]) => {
+    for (const s of songs) {
+      if (!s?.id || s.url || poolSeen.has(s.id)) continue;
+      if (!songWanted(s, def.seed.id)) continue;
+      poolSeen.add(s.id);
+      scored.push({ song: s, score: scoreCandidateSong(s, ctx) });
     }
-    return out;
+  };
+
+  addPool(seedTop.filter((s) => s !== opener));
+  for (const list of similarLists) addPool(list);
+  addPool(extras);
+  addPool(sameGenre);
+  addPool(random);
+  addPool(unifiedSongs);
+
+  return buildDiverseMix(scored, {
+    seedArtistId: def.seed.id,
+    seedArtistName: def.seed.name,
+    opener,
+    targetCount: RADIO_TARGET,
+    maxSeedRatio: 0.25, // max 6 of 30 tracks from seed artist (>= 70% diverse others)
+    maxPerOtherArtist: 3,
   });
-
-  const picked: Song[] = [];
-  if (opener) picked.push(opener);
-
-  // Deal: each pass takes the next song from every pool in turn. A pool
-  // whose head repeats the artist just played holds it back for a later
-  // slot; when every remaining head repeats it, the mix has said what it
-  // has to say and the list stops where it is - the rule does not bend.
-  const ptr = lists.map(() => 0);
-  let cursor = 0;
-  let guard = 0;
-  while (picked.length < RADIO_TARGET && guard++ < RADIO_TARGET * 4) {
-    const live = lists.map((_, i) => i).filter((i) => ptr[i] < lists[i].length);
-    if (live.length === 0) break;
-    const i = live[cursor++ % live.length];
-    const head = lists[i][ptr[i]];
-    const last = picked.length > 0 ? artistOf(picked[picked.length - 1]) : null;
-    if (artistOf(head) === last) {
-      const free = live.some((j) => artistOf(lists[j][ptr[j]]) !== last);
-      if (!free) break;
-      continue; // the head waits; another pool gets this slot
-    }
-    picked.push(head);
-    ptr[i]++;
-  }
-
-  // Last resort, and only when the neighbourhood came up short: whatever is
-  // left of the two filler pools - one track per artist at most, and never
-  // two in a row. A filler with no artist to its name is skipped:
-  // unattributed is exactly the untrustworthy kind. When the seed's songs
-  // say what style they are, an outsider has to share it: unfiltered, this
-  // is where a pop song landed in the middle of a rap radio.
-  if (picked.length < MIN_RADIO_TRACKS) {
-    const outsiders = new Set<string>();
-    const styles = new Set(seedTop.flatMap(genresOf));
-    const fits = (s: Song) => styles.size === 0 || genresOf(s).some((g) => styles.has(g));
-    // Then, only if that still leaves it short, a song with no genre at all:
-    // never one of another style, but a library that is mostly untagged had
-    // nothing else to fill a radio with.
-    const untagged = (s: Song) => styles.size > 0 && genresOf(s).length === 0;
-    const pool = shuffled([...extras, ...random]);
-    const ordered = [...pool.filter(fits), ...pool.filter(untagged)];
-    for (const s of ordered) {
-      if (picked.length >= RADIO_TARGET) break;
-      if (!fits(s) && picked.length >= MIN_RADIO_TRACKS) break;
-      if (!s.id || s.url || seen.has(s.id)) continue;
-      const artist = artistOf(s);
-      if (!artist || outsiders.has(artist)) continue;
-      if (picked.length > 0 && artist === artistOf(picked[picked.length - 1])) continue;
-      outsiders.add(artist);
-      seen.add(s.id);
-      picked.push(s);
-    }
-  }
-  return picked;
 }
 
 /** Songs of a radio without the ones rated low. Its own artist's rating does
@@ -361,14 +350,6 @@ export function radioShown(def: RadioDef): RadioDef {
   const tracks = def.tracks && radioWanted(def, def.tracks);
   if (similar.length === def.similar.length && tracks === def.tracks) return def;
   return { ...def, similar, tracks };
-}
-
-/** Every genre a song says it is, lowercased: the OpenSubsonic list, or the one field. */
-function genresOf(song: Song): string[] {
-  const list = song.genres?.map((g) => g.name) ?? [];
-  return (list.length ? list : song.genre ? [song.genre] : [])
-    .map((g) => g.trim().toLowerCase())
-    .filter(Boolean);
 }
 
 /** Fewer similar artists than a mix can be made of. */

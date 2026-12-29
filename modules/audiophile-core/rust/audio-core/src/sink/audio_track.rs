@@ -48,6 +48,7 @@ impl AudioSink for AudioTrackSink {
             is_raw_dsd: false,
             is_dop: false,
             is_bit_perfect: false,
+            system_mixer_bypassed: false,
             backend_label: "AudioTrack (Compat)".to_string(),
             device_name: None,
         })

@@ -1314,21 +1314,21 @@ impl DspPipeline {
                     out_l += self.dither.next_tpdf_lsb() * LSB_16;
                     out_r += self.dither.next_tpdf_lsb() * LSB_16;
                 }
-                frame[0] = out_l.clamp(-1.0, 1.0);
-                frame[1] = out_r.clamp(-1.0, 1.0);
+                frame[0] = soft_limit_f64(out_l);
+                frame[1] = soft_limit_f64(out_r);
                 for s in frame.iter_mut().skip(2) {
                     let mut v = *s;
                     if apply_tpdf_16 {
                         v += self.dither.next_tpdf_lsb() * LSB_16;
                     }
-                    *s = v.clamp(-1.0, 1.0);
+                    *s = soft_limit_f64(v);
                 }
             } else {
                 let mut v = frame[0];
                 if apply_tpdf_16 {
                     v += self.dither.next_tpdf_lsb() * LSB_16;
                 }
-                frame[0] = v.clamp(-1.0, 1.0);
+                frame[0] = soft_limit_f64(v);
             }
         }
     }
@@ -1358,6 +1358,25 @@ impl DspPipeline {
     /// Byte-level Bit-Perfect check: returns `true` if raw bytes must pass completely unmodified.
     pub fn should_bypass_raw(&self) -> bool {
         self.config.bit_perfect
+    }
+}
+
+/// Smooth soft-limiter applied only when DSP/EQ is active (`!bit_perfect`):
+/// strictly linear below 0.95 full-scale, asymptotically approaches `< 1.0` above 0.95
+/// to prevent harsh hard-clipping pops on positive Parametric EQ boosts.
+#[inline]
+pub fn soft_limit_f64(x: f64) -> f64 {
+    if !x.is_finite() {
+        return 0.0;
+    }
+    const KNEE: f64 = 0.95;
+    const HEADROOM: f64 = 0.0499;
+    let ax = x.abs();
+    if ax <= KNEE {
+        x
+    } else {
+        let limited = KNEE + HEADROOM * ((ax - KNEE) / HEADROOM).tanh();
+        x.signum() * limited.min(0.999999)
     }
 }
 
@@ -1764,5 +1783,53 @@ mod tests {
         assert_eq!(stats.clipped_samples, 0);
         assert_eq!(stats.invalid_samples, 0);
         assert_eq!(stats.peak_dbfs(), -120.0);
+    }
+
+    #[test]
+    fn soft_limiter_prevents_hard_clip_and_bypasses_in_bit_perfect() {
+        assert!((soft_limit_f64(0.5) - 0.5).abs() < 1e-12);
+        assert!((soft_limit_f64(-0.95) + 0.95).abs() < 1e-12);
+        let limited_pos = soft_limit_f64(2.5);
+        let limited_neg = soft_limit_f64(-2.5);
+        assert!(limited_pos > 0.95 && limited_pos < 1.0, "limited_pos={limited_pos}");
+        assert!(limited_neg < -0.95 && limited_neg > -1.0, "limited_neg={limited_neg}");
+        assert_eq!(soft_limit_f64(f64::NAN), 0.0);
+
+        let mut dsp_eq = DspPipeline::new(
+            DspConfig {
+                bit_perfect: false,
+                peq_enabled: true,
+                peq_preamp_db: 12.0,
+                peq_filters: vec![PeqFilterSpec {
+                    enabled: true,
+                    filter_type: FilterType::Peaking,
+                    freq_hz: 1000.0,
+                    gain_db: 12.0,
+                    q: 1.0,
+                }],
+                ..DspConfig::default()
+            },
+            48_000,
+            2,
+        );
+        let mut buf = vec![0.8f64; 128];
+        dsp_eq.process_interleaved_f64(&mut buf);
+        let peak = buf.iter().fold(0.0f64, |m, v| m.max(v.abs()));
+        assert!(peak < 1.0, "PEQ output hard-clipped: {peak}");
+
+        let orig = vec![1.2f64, -1.2f64, 0.8f64, -0.8f64];
+        let mut dsp_bp = DspPipeline::new(
+            DspConfig {
+                bit_perfect: true,
+                peq_enabled: true,
+                peq_preamp_db: 12.0,
+                ..DspConfig::default()
+            },
+            48_000,
+            2,
+        );
+        let mut bp_buf = orig.clone();
+        dsp_bp.process_interleaved_f64(&mut bp_buf);
+        assert_eq!(bp_buf, orig);
     }
 }

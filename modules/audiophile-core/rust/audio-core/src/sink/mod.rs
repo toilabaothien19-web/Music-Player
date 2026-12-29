@@ -63,6 +63,7 @@ pub struct NegotiatedFormat {
     pub is_raw_dsd: bool,
     pub is_dop: bool,
     pub is_bit_perfect: bool,
+    pub system_mixer_bypassed: bool,
     pub backend_label: String,
     pub device_name: Option<String>,
 }
@@ -71,6 +72,8 @@ pub struct NegotiatedFormat {
 pub struct SinkTelemetry {
     pub feedback_hz: f64,
     pub feedback_stale: bool,
+    pub feedback_outliers_rejected: u64,
+    pub last_raw_feedback_hex: String,
     pub urb_errors: u64,
     pub underruns: u64,
     pub active_alt_setting: Option<u8>,
@@ -87,6 +90,8 @@ impl Default for SinkTelemetry {
         Self {
             feedback_hz: 0.0,
             feedback_stale: false,
+            feedback_outliers_rejected: 0,
+            last_raw_feedback_hex: String::new(),
             urb_errors: 0,
             underruns: 0,
             active_alt_setting: None,

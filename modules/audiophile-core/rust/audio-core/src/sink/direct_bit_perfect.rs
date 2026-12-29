@@ -64,6 +64,7 @@ impl AudioSink for DirectBitPerfectSink {
                 is_raw_dsd: false,
                 is_dop: false,
                 is_bit_perfect: is_bit_perfect_active,
+                system_mixer_bypassed: bp == 2,
                 backend_label: label.to_string(),
                 device_name: if actual_dev.is_empty() {
                     None
@@ -85,6 +86,7 @@ impl AudioSink for DirectBitPerfectSink {
                 is_raw_dsd: false,
                 is_dop: false,
                 is_bit_perfect: false,
+                system_mixer_bypassed: false,
                 backend_label: "AudioTrack (Fallback)".to_string(),
                 device_name: None,
             })

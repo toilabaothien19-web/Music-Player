@@ -102,6 +102,8 @@ export interface DiagnosticsInfo {
   uacVersion: string;
   descriptorTree: string;
   feedbackHz: number;
+  feedbackOutliersRejected?: number;
+  rawFeedbackHex?: string;
   urbErrors: number;
   underruns: number;
   activeAltSetting: number | null;

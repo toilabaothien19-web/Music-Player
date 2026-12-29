@@ -15,6 +15,7 @@ import { BackButton } from '@/components/BackButton';
 import { CoverViewer } from '@/components/CoverViewer';
 import { Dialog } from '@/components/Dialog';
 import { Message } from '@/components/Message';
+import { AlbumDiscoveryShelves } from '@/components/AlbumDiscoveryShelves';
 import { MoreFromArtist } from '@/components/MoreFromArtist';
 import { PlaylistPickerSheet } from '@/components/PlaylistPickerSheet';
 import { TrackListSkeleton, TrackRowsSkeleton } from '@/components/TrackListSkeleton';
@@ -246,7 +247,7 @@ export default function AlbumScreen() {
         }}
         download={!offline && !waiting ? { ...download, groupKey: `album:${id}`, onPress: onDownloadPress } : undefined}
         footer={
-          !waiting && (data.album.artistId || labelText) ? (
+          !waiting ? (
             <>
               {data.album.artistId ? (
                 <MoreFromArtist
@@ -255,6 +256,7 @@ export default function AlbumScreen() {
                   currentAlbumId={data.album.id}
                 />
               ) : null}
+              <AlbumDiscoveryShelves album={data.album} songs={data.songs} />
               {labelText ? (
                 <Text
                   style={{

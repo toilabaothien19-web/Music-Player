@@ -1549,5 +1549,8 @@
   "ADPF hint session": "Phiên gợi ý CPU (ADPF)",
   "One UI keep-alive": "Giữ hoạt động nền One UI",
   "Pre-cache next track": "Tải trước bài kế tiếp",
-  "Download the next track in the queue in the background for instant gapless playback on unstable networks.": "Tải nền bài kế tiếp trong hàng đợi để chuyển bài gapless tức thì khi mạng Cloudflare Tunnel / 5G chập chờn."
+  "Download the next track in the queue in the background for instant gapless playback on unstable networks.": "Tải nền bài kế tiếp trong hàng đợi để chuyển bài gapless tức thì khi mạng Cloudflare Tunnel / 5G chập chờn.",
+  "Unplug and replug your USB DAC once so Android USB HAL can detect it": "Hãy rút và cắm lại USB DAC 1 lần để Android USB HAL nhận lại thiết bị",
+  "Similar albums": "Album tương tự",
+  "Discover more": "Khám phá thêm"
 }

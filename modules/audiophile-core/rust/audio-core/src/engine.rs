@@ -61,6 +61,7 @@ pub(crate) fn compute_bit_perfect_blockers(
     source_bits: u8,
     is_dsd: bool,
     neg: Option<&NegotiatedFormat>,
+    system_mixer_bypassed: bool,
 ) -> Vec<String> {
     let mut blockers = Vec::new();
     let out_rate = neg.map(|n| n.sample_rate).unwrap_or(0);
@@ -130,7 +131,7 @@ pub(crate) fn compute_bit_perfect_blockers(
         blockers.push("Bit depth truncation".to_string());
     }
 
-    if neg.is_some_and(|n| !n.is_bit_perfect) {
+    if neg.is_some() && !system_mixer_bypassed {
         blockers.push("System mixer".to_string());
     }
 
@@ -235,6 +236,8 @@ pub struct DiagnosticsSnapshot {
     pub uac_version: String,
     pub descriptor_tree: String,
     pub feedback_hz: f64,
+    pub feedback_outliers_rejected: u64,
+    pub raw_feedback_hex: String,
     pub urb_errors: u64,
     pub underruns: u64,
     pub active_alt_setting: Option<u8>,
@@ -264,6 +267,8 @@ struct EngineInner {
     negotiated: Option<NegotiatedFormat>,
     next_track: Arc<Mutex<Option<OpenTrack>>>,
     seek_request_ms: Arc<Mutex<Option<u64>>>,
+    seek_gen: Arc<AtomicU64>,
+    seek_target_ms: Arc<AtomicU64>,
     stop_flag: Arc<AtomicBool>,
     playback_thread: Option<thread::JoinHandle<()>>,
     decoder_thread: Option<thread::JoinHandle<()>>,
@@ -414,6 +419,8 @@ impl AudioEngine {
                 negotiated: None,
                 next_track: Arc::new(Mutex::new(None)),
                 seek_request_ms: Arc::new(Mutex::new(None)),
+                seek_gen: Arc::new(AtomicU64::new(0)),
+                seek_target_ms: Arc::new(AtomicU64::new(0)),
                 stop_flag: Arc::new(AtomicBool::new(false)),
                 playback_thread: None,
                 decoder_thread: None,
@@ -793,6 +800,8 @@ impl AudioEngine {
         let is_paused = Arc::new(AtomicBool::new(false));
         let position_ms = Arc::new(AtomicU64::new(0));
         let seek_req = Arc::new(Mutex::new(None));
+        let seek_gen = Arc::new(AtomicU64::new(0));
+        let seek_target_ms = Arc::new(AtomicU64::new(0));
         let next_slot = Arc::new(Mutex::new(None));
 
         let (cf_ms, bp_flag, sig_stats_arc, waterline_arc, integer_pcm_arc) = {
@@ -828,6 +837,8 @@ impl AudioEngine {
         let pb_playing = is_playing.clone();
         let pb_paused = is_paused.clone();
         let pb_pos = position_ms.clone();
+        let pb_seek_gen = seek_gen.clone();
+        let pb_seek_target_ms = seek_target_ms.clone();
 
         let mut sink = {
             let mut g = self.inner.lock().unwrap();
@@ -838,6 +849,8 @@ impl AudioEngine {
             g.is_paused = is_paused;
             g.position_ms = position_ms;
             g.seek_request_ms = seek_req;
+            g.seek_gen = seek_gen;
+            g.seek_target_ms = seek_target_ms;
             g.next_track = next_slot;
             g.last_error.clear();
             g.last_error_code.clear();
@@ -946,8 +959,41 @@ impl AudioEngine {
                 let mut last_notify_ms: u64 = 0;
                 let mut emitted_first_frame = false;
                 let mut empty_wait_since: Option<Instant> = None;
+                let mut seen_seek_gen: u64 = 0;
+                let mut awaiting_seek_barrier = false;
 
                 while !pb_stop.load(Ordering::Relaxed) {
+                    let cur_seek_gen = pb_seek_gen.load(Ordering::SeqCst);
+                    if cur_seek_gen != seen_seek_gen {
+                        seen_seek_gen = cur_seek_gen;
+                        let target_ms = pb_seek_target_ms.load(Ordering::SeqCst);
+                        let mut hit_barrier = false;
+                        while let Ok(chunk) = consumer.pop() {
+                            if let DecodedChunk::SeekBarrier { .. } = chunk {
+                                hit_barrier = true;
+                                break;
+                            }
+                        }
+                        awaiting_seek_barrier = !hit_barrier;
+                        sink.pause();
+                        dsp.reset();
+                        dop_packer.reset();
+                        frames_played =
+                            ((target_ms as u128) * (negotiated.sample_rate.max(1) as u128) / 1000)
+                                as u64;
+                        pb_pos.store(target_ms, Ordering::SeqCst);
+                        last_notify_ms = target_ms;
+                        empty_wait_since = None;
+                        #[cfg(target_os = "android")]
+                        crate::jni_bridge::emit_playback_state(
+                            !pb_paused.load(Ordering::Relaxed),
+                            target_ms,
+                            current_fmt.duration_ms,
+                            false,
+                            event_seq,
+                        );
+                    }
+
                     if pb_paused.load(Ordering::Relaxed) {
                         empty_wait_since = None;
                         if tid_reported {
@@ -983,6 +1029,24 @@ impl AudioEngine {
                     waterline_arc.store(combined_waterline, Ordering::Relaxed);
 
                     match consumer.pop() {
+                        Ok(DecodedChunk::SeekBarrier { position_ms }) => {
+                            awaiting_seek_barrier = false;
+                            frames_played = ((position_ms as u128)
+                                * (negotiated.sample_rate.max(1) as u128)
+                                / 1000) as u64;
+                            pb_pos.store(position_ms, Ordering::SeqCst);
+                            last_notify_ms = position_ms;
+                            empty_wait_since = None;
+                            continue;
+                        }
+                        Ok(DecodedChunk::PcmI32(_))
+                        | Ok(DecodedChunk::PcmF64(_))
+                        | Ok(DecodedChunk::DsdRaw(_))
+                            if awaiting_seek_barrier =>
+                        {
+                            empty_wait_since = None;
+                            continue;
+                        }
                         Ok(DecodedChunk::PcmI32(raw_i32)) => {
                             empty_wait_since = None;
                             let pure_bypass = can_use_pure_integer_pcm(
@@ -1491,11 +1555,26 @@ impl AudioEngine {
     }
 
     pub fn seek_to_ms(&self, ms: u64) {
+        #[cfg(target_os = "android")]
+        let mut emit: Option<(bool, u64, u64, u64)> = None;
         if let Ok(g) = self.inner.lock() {
-            g.position_ms.store(ms, Ordering::Relaxed);
+            g.position_ms.store(ms, Ordering::SeqCst);
+            g.seek_target_ms.store(ms, Ordering::SeqCst);
             if let Ok(mut sr) = g.seek_request_ms.lock() {
                 *sr = Some(ms);
             }
+            g.seek_gen.fetch_add(1, Ordering::SeqCst);
+            #[cfg(target_os = "android")]
+            {
+                let playing = g.is_playing.load(Ordering::Relaxed) && !g.is_paused.load(Ordering::Relaxed);
+                let dur_ms = g.active_track.as_ref().map(|t| t.duration_ms).unwrap_or(0);
+                let seq = g.play_seq.load(Ordering::Relaxed);
+                emit = Some((playing, ms, dur_ms, seq));
+            }
+        }
+        #[cfg(target_os = "android")]
+        if let Some((playing, pos, dur, seq)) = emit {
+            crate::jni_bridge::emit_playback_state(playing, pos, dur, false, seq);
         }
     }
 
@@ -1660,6 +1739,11 @@ impl AudioEngine {
             active_dsp_list.push("DoP Packer (0x05/0xFA)".to_string());
         }
 
+        let is_usb_exclusive = g.usb_conn.is_some()
+            && matches!(g.output_mode, OutputMode::Auto | OutputMode::UsbExclusive);
+        let system_mixer_bypassed = is_usb_exclusive
+            || neg.map(|n| n.system_mixer_bypassed).unwrap_or(false);
+
         let bit_perfect_blockers = compute_bit_perfect_blockers(
             &g.dsp_config,
             &g.usb_exclusive_cfg.volume_control_mode,
@@ -1667,6 +1751,7 @@ impl AudioEngine {
             source_bits,
             is_dsd_track,
             neg,
+            system_mixer_bypassed,
         );
         let bit_perfect_active = neg.is_some() && bit_perfect_blockers.is_empty();
         let using_integer_pcm = g.using_integer_pcm.load(Ordering::Relaxed);
@@ -1677,7 +1762,6 @@ impl AudioEngine {
         } else {
             "64-bit Float".to_string()
         };
-        let system_mixer_bypassed = neg.map(|n| n.is_bit_perfect).unwrap_or(false);
         let format_negotiation_status = match neg {
             None => "waiting".to_string(),
             Some(n) if n.backend_label.contains("Fallback") => "fallback".to_string(),
@@ -1697,9 +1781,6 @@ impl AudioEngine {
         } else {
             "64-bit DSP (Active)".to_string()
         };
-
-        let is_usb_exclusive = g.usb_conn.is_some()
-            && matches!(g.output_mode, OutputMode::Auto | OutputMode::UsbExclusive);
 
         let output_mode = if let Some(usb) = &g.usb_conn {
             if matches!(g.output_mode, OutputMode::Auto | OutputMode::UsbExclusive) {
@@ -1882,6 +1963,8 @@ impl AudioEngine {
                 .map(|u| u.descriptor_tree.clone())
                 .unwrap_or_else(|| "No USB DAC connected.".to_string()),
             feedback_hz: g.telemetry.feedback_hz,
+            feedback_outliers_rejected: g.telemetry.feedback_outliers_rejected,
+            raw_feedback_hex: g.telemetry.last_raw_feedback_hex.clone(),
             urb_errors: g.telemetry.urb_errors,
             underruns: g.telemetry.underruns,
             active_alt_setting: g.telemetry.active_alt_setting,
@@ -1909,6 +1992,7 @@ mod play_seq_tests {
             is_raw_dsd: false,
             is_dop: false,
             is_bit_perfect: bp,
+            system_mixer_bypassed: true,
             backend_label: "FIIO QX13 · UAC2".to_string(),
             device_name: Some("FIIO QX13".to_string()),
         }
@@ -1964,7 +2048,7 @@ mod play_seq_tests {
         let cfg = DspConfig::default(); // bit_perfect = true
         let neg = usb_neg(96_000, 32, true);
         assert!(can_use_pure_integer_pcm(&cfg, "auto", 96_000, false, &neg));
-        let blockers = compute_bit_perfect_blockers(&cfg, "auto", 96_000, 24, false, Some(&neg));
+        let blockers = compute_bit_perfect_blockers(&cfg, "auto", 96_000, 24, false, Some(&neg), true);
         assert!(blockers.is_empty(), "expected no blockers, got {blockers:?}");
     }
 
@@ -1990,7 +2074,7 @@ mod play_seq_tests {
         let neg = usb_neg(48_000, 16, false);
 
         assert!(!can_use_pure_integer_pcm(&cfg, "auto", 44_100, false, &neg));
-        let blockers = compute_bit_perfect_blockers(&cfg, "auto", 44_100, 24, false, Some(&neg));
+        let blockers = compute_bit_perfect_blockers(&cfg, "auto", 44_100, 24, false, Some(&neg), false);
         for expected in [
             "EQ/DSP",
             "FIR Convolver",
@@ -2010,12 +2094,42 @@ mod play_seq_tests {
     }
 
     #[test]
+    fn usb_exclusive_with_peq_does_not_report_system_mixer_blocker() {
+        let mut cfg = DspConfig::default();
+        cfg.bit_perfect = false;
+        cfg.peq_enabled = true;
+        cfg.peq_filters.push(PeqFilterSpec {
+            enabled: true,
+            filter_type: crate::dsp::FilterType::Peaking,
+            freq_hz: 1000.0,
+            gain_db: 2.0,
+            q: 1.0,
+        });
+        let neg = usb_neg(96_000, 32, false);
+        assert!(neg.system_mixer_bypassed);
+        let blockers = compute_bit_perfect_blockers(
+            &cfg,
+            "auto",
+            96_000,
+            24,
+            false,
+            Some(&neg),
+            neg.system_mixer_bypassed,
+        );
+        assert!(blockers.iter().any(|b| b == "EQ/DSP"));
+        assert!(
+            !blockers.iter().any(|b| b == "System mixer"),
+            "USB Exclusive must never report System mixer blocker: {blockers:?}"
+        );
+    }
+
+    #[test]
     fn digital_volume_under_bit_perfect_disables_pure_bypass() {
         let mut cfg = DspConfig::default();
         cfg.digital_volume_db = -6.0;
         let neg = usb_neg(96_000, 32, true);
         assert!(!can_use_pure_integer_pcm(&cfg, "digital", 96_000, false, &neg));
-        let blockers = compute_bit_perfect_blockers(&cfg, "digital", 96_000, 24, false, Some(&neg));
+        let blockers = compute_bit_perfect_blockers(&cfg, "digital", 96_000, 24, false, Some(&neg), true);
         assert_eq!(blockers, vec!["Digital volume".to_string()]);
     }
 

@@ -93,6 +93,8 @@ pub enum DecodedChunk {
     PcmF64(Vec<f64>),
     /// Interleaved raw MSB-first 1-bit DSD bytes (1 byte per channel per slot).
     DsdRaw(Vec<u8>),
+    /// Boundary emitted immediately after decoder finishes seeking to `position_ms`.
+    SeekBarrier { position_ms: u64 },
     /// Boundary between current track and gaplessly preloaded next track.
     TrackBoundary {
         new_format: TrackFormat,
@@ -912,6 +914,13 @@ pub fn spawn_decoder_thread(
                         fade_done_frames = 0;
                         fade_total_frames = 0;
                         next_carry.clear();
+                        let _ = push_blocking(
+                            &mut producer,
+                            &stop_flag,
+                            DecodedChunk::SeekBarrier {
+                                position_ms: target_ms,
+                            },
+                        );
                     }
                 }
 

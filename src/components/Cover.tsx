@@ -467,7 +467,11 @@ export function Cover({
       key={redraw.nonce}
       ref={imageRef}
       source={{ uri: shown }}
-      style={[{ width: size, height: size, borderRadius }, edge, style as StyleProp<ImageStyle>]}
+      style={[
+        { width: size, height: size, borderRadius, backgroundColor: colors.surfaceHighlight },
+        edge,
+        style as StyleProp<ImageStyle>,
+      ]}
       contentFit={contentFit}
       transition={faded.done ? 0 : transition}
       recyclingKey={shown}
