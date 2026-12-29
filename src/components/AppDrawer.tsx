@@ -24,6 +24,7 @@ import { useScreenSize } from '@/hooks/useScreenSize';
 import { useT } from '@/i18n';
 import { haptic } from '@/lib/haptics';
 import { requestAddProfile } from '@/lib/loginIntent';
+import { isActiveProfile } from '@/lib/profileIdentity';
 import { pushOnce } from '@/lib/pushOnce';
 import { serverName } from '@/lib/serverLogo';
 import { useAudiophile } from '@/store/audiophile';
@@ -101,7 +102,9 @@ export function AppDrawer() {
   const handleAddAccount = () => {
     haptic('light');
     dismiss(() => {
-      requestAddProfile();
+      const st = useAuthStore.getState();
+      const current = st.profiles.find((p) => isActiveProfile(p, st)) ?? null;
+      requestAddProfile(current);
       void logout();
     });
   };

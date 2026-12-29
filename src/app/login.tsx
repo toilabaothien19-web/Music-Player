@@ -28,7 +28,7 @@ import { HTTPS_ONLY_TEXT, LOGIN_PROBLEM_TEXT, loginProblem } from '@/lib/loginEr
 import { accountLabel } from '@/lib/serverLogo';
 import { hasScheme, isPrivateHost } from '@/lib/serverUrls';
 import { ProfileAvatar } from '@/components/ProfileAvatar';
-import { consumeAddProfile } from '@/lib/loginIntent';
+import { clearReturnProfile, consumeAddProfile, peekReturnProfile } from '@/lib/loginIntent';
 import { avatarKey } from '@/store/avatars';
 import { PageModal } from '@/components/PageModal';
 import { useToast } from '@/store/toast';
@@ -163,6 +163,7 @@ export default function LoginScreen() {
   const setLanguage = useSettings((s) => s.setLanguage);
   // Flow for adding profile: home → choose server → credentials.
   const [step, setStep] = useState<'home' | 'server' | 'form'>(() => (consumeAddProfile() ? 'server' : 'home'));
+  const [returnProfile] = useState<Profile | null>(() => peekReturnProfile());
   // The local form can be reached straight from the first screen, and back
   // from it goes where it came from, not to a list it never passed through.
   const formFrom = useRef<'home' | 'server'>('server');
@@ -181,20 +182,66 @@ export default function LoginScreen() {
   const visible = profiles.slice(0, MAX_VISIBLE);
   const overflow = profiles.length > MAX_VISIBLE;
 
+  async function cancelToApp() {
+    if (!returnProfile) return;
+    clearReturnProfile();
+    try {
+      const mode = await switchProfile(returnProfile);
+      if (mode === 'offline' && isServer(returnProfile)) {
+        toast(t('Offline'));
+      }
+    } catch {
+      if (isServer(returnProfile)) {
+        toast(t("Couldn't sign in; check the account"));
+      }
+    }
+  }
+
   function goBack() {
     setError(null);
-    setStep((s) => (s === 'form' ? formFrom.current : 'home'));
+    if (step === 'form') {
+      setStep(formFrom.current);
+      return;
+    }
+    if (step === 'server' && returnProfile) {
+      void cancelToApp();
+      return;
+    }
+    if (step === 'home' && returnProfile) {
+      void cancelToApp();
+      return;
+    }
+    setStep('home');
   }
   // The system back walks the steps back like the arrow on screen does,
   // instead of leaving the app from the middle of adding a profile.
   useEffect(() => {
-    if (step === 'home') return;
+    if (step === 'home' && !returnProfile) return;
     const sub = BackHandler.addEventListener('hardwareBackPress', () => {
-      goBack();
+      setError(null);
+      if (step === 'form') {
+        setStep(formFrom.current);
+      } else if (returnProfile) {
+        void (async () => {
+          clearReturnProfile();
+          try {
+            const mode = await switchProfile(returnProfile);
+            if (mode === 'offline' && isServer(returnProfile)) {
+              toast(t('Offline'));
+            }
+          } catch {
+            if (isServer(returnProfile)) {
+              toast(t("Couldn't sign in; check the account"));
+            }
+          }
+        })();
+      } else {
+        setStep('home');
+      }
       return true;
     });
     return () => sub.remove();
-  }, [step]);
+  }, [step, returnProfile, switchProfile, t, toast]);
   function pickServer(key: ServerKey | 'local', from: 'home' | 'server' = 'server') {
     formFrom.current = from;
     setServer(key);
@@ -212,6 +259,7 @@ export default function LoginScreen() {
       toast(t('We need permission to read your device music.'));
       return;
     }
+    clearReturnProfile();
     await setOfflineSource({ mode: 'device' });
     await enterOffline();
   }
@@ -219,6 +267,7 @@ export default function LoginScreen() {
   async function startLocalFolder() {
     const uri = await pickFolder();
     if (!uri) return;
+    clearReturnProfile();
     await setOfflineSource({ mode: 'folder', uris: [uri] });
     await enterOffline();
   }
@@ -228,6 +277,7 @@ export default function LoginScreen() {
     setLoading(true);
     try {
       await login(serverUrl, username, password, server, !usingApiKey && supportsPlainAuth && plainAuth, usingApiKey);
+      clearReturnProfile();
     } catch (e) {
       const problem = loginProblem(e, t);
       // A newer version may be what fixes this, so its prompt stops waiting.
@@ -242,6 +292,7 @@ export default function LoginScreen() {
   }
 
   async function onProfileTap(p: Profile) {
+    clearReturnProfile();
     try {
       const mode = await switchProfile(p);
       // Server profile without network: entered its offline mode (downloads).
@@ -280,7 +331,18 @@ export default function LoginScreen() {
                   cannot read this screen cannot get past it to change the
                   language of it. In its own native name, so it is legible to
                   whoever is looking for it. */}
-              <View style={styles.topBar}>
+              <View style={[styles.topBar, returnProfile ? { justifyContent: 'space-between' } : null]}>
+                {returnProfile ? (
+                  <Pressable
+                    style={styles.backBtn}
+                    onPress={() => void cancelToApp()}
+                    hitSlop={12}
+                    accessibilityRole="button"
+                    accessibilityLabel={t('Back')}
+                  >
+                    <Icon name="chevron-back" size={26} color={colors.text} />
+                  </Pressable>
+                ) : null}
                 <Pressable
                   style={styles.langBtn}
                   accessibilityRole="button"
@@ -293,7 +355,7 @@ export default function LoginScreen() {
               </View>
               <View style={styles.hero}>
                 <Image source={APP_ICON} style={styles.appIcon} contentFit="cover" />
-                <Text style={styles.logo}>Resonus</Text>
+                <Text style={styles.logo}>Reresonus</Text>
               </View>
 
               {profiles.length > 0 ? (

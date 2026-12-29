@@ -274,6 +274,10 @@ function fireSleepTimer() {
 // ── Audio engine (expo-audio + optional Rust audiophile-core) ───────────────
 let audiophileActive = false;
 let audiophileQueuedNext: { index: number; id: string; uri: string } | null = null;
+/** Incremented on every load, queue start, stop, and manual skip. */
+let audiophilePlaySeq = 0;
+/** Incremented whenever the gapless preload is no longer the right next track. */
+let audiophileGaplessSeq = 1;
 
 const LOAD_WATCH_MS = 15_000;
 let loadWatchTimer: ReturnType<typeof setTimeout> | null = null;
@@ -368,11 +372,7 @@ function startLoadWatch(token: number, songId: string, engineLabel: string): voi
     if (!cur || cur.id !== songId) return;
     if (st.isPlaying && st.isBuffering && st.positionSec < 0.2) {
       if (audiophileActive) {
-        try {
-          audiophileNative?.stop?.();
-        } catch {
-          audiophileNative?.pause();
-        }
+        haltAudiophileEngine();
       }
       reportPlaybackFailure(
         'TIMEOUT',
@@ -423,9 +423,33 @@ export function activeDefaultAudioSessionId(): number | null {
   }
 }
 
+function publishAudiophileSession(song: Song | null | undefined, isPlaying: boolean): void {
+  if (!song || !audiophileNative) return;
+  const art = coverArtUrl(song.coverArt ?? (song.url ? undefined : song.albumId), 512, song._serverKey);
+  const artworkUrl = art && /^https?:\/\//i.test(art) ? art : undefined;
+  const durationSec = song.duration || usePlayerStore.getState().durationSec;
+  const meta = {
+    title: song.title || 'Reresonus',
+    artist: song.artist ?? '',
+    album: song.album ?? '',
+    isPlaying,
+    durationMs: Math.max(0, Math.round(durationSec * 1000)),
+    positionMs: Math.max(0, Math.round(usePlayerStore.getState().positionSec * 1000)),
+    ...(artworkUrl ? { artworkUrl } : {}),
+  };
+  try {
+    if (audiophileNative.updateMediaMetadata) audiophileNative.updateMediaMetadata(meta);
+    else audiophileNative.updateNotificationMetadata(meta.title, meta.artist, isPlaying);
+  } catch {
+    // Notification is optional. Playback must not depend on it.
+  }
+}
+
+let lastTransport = { action: '', at: 0 };
+
 registerAudiophilePlayerHandlers({
   onState: (e) => {
-    if (!audiophileActive) return;
+    if (!audiophileEventIsCurrent(e.playSeq)) return;
     const posSec = Math.max(0, e.positionMs / 1000);
     const durSec = e.durationMs > 0 ? e.durationMs / 1000 : usePlayerStore.getState().durationSec;
     if (e.isPlaying) clearLoadWatch();
@@ -449,14 +473,16 @@ registerAudiophilePlayerHandlers({
     }
   },
   onTransition: (e) => {
-    if (!audiophileActive) return;
+    if (!audiophileEventIsCurrent(e.playSeq)) return;
     clearLoadWatch();
     const queued = audiophileQueuedNext;
+    // Only the preload we asked Rust to gapless into may move the UI.
+    if (!queued || queued.uri !== e.uri) return;
     audiophileQueuedNext = null;
     const st = usePlayerStore.getState();
-    let idx = queued?.index ?? -1;
-    if (idx < 0 || st.queue[idx]?.id !== queued?.id) {
-      idx = st.queue.findIndex((s) => s.id === queued?.id || (!!s.url && s.url === e.uri));
+    let idx = queued.index;
+    if (st.queue[idx]?.id !== queued.id) {
+      idx = st.queue.findIndex((s) => s.id === queued.id);
     }
     if (idx < 0) return;
     const song = st.queue[idx];
@@ -475,10 +501,11 @@ registerAudiophilePlayerHandlers({
     syncAudiophileReplayGain(song);
     onTrackChanged(song);
     scheduleNextSource();
-    audiophileNative?.updateNotificationMetadata(song.title, song.artist ?? '', true);
+    publishAudiophileSession(song, true);
   },
   onError: (e) => {
-    if (!audiophileActive) return;
+    if (!audiophileEventIsCurrent(e.playSeq)) return;
+    if (e.code === 'SUPERSEDED') return;
     reportPlaybackFailure(e.code, e.message, 'audiophile-core');
   },
   onDacDetached: () => {
@@ -488,6 +515,36 @@ registerAudiophilePlayerHandlers({
     audiophileQueuedNext = null;
     usePlayerStore.setState({ isPlaying: false, isBuffering: false, playbackEngine: 'default' });
     useToast.getState().show(tg('USB DAC disconnected. Playback paused.'));
+  },
+  onTransport: (e) => {
+    if (!audiophileActive) return;
+    const action = e.action || '';
+    const now = Date.now();
+    if (action !== 'seek' && action === lastTransport.action && now - lastTransport.at < 350) return;
+    lastTransport = { action, at: now };
+    const player = usePlayerStore.getState();
+    if (action === 'play') {
+      if (!player.isPlaying) player.toggle();
+    } else if (action === 'pause') {
+      if (player.isPlaying) player.toggle();
+    } else if (action === 'next') {
+      player.next();
+    } else if (action === 'previous') {
+      player.previous();
+    } else if (action === 'seek') {
+      player.seekTo(Math.max(0, (e.value ?? 0) / 1000));
+    } else if (action === 'stop') {
+      // The service has already released its MediaSession. Pausing through
+      // `toggle` would publish metadata and start that session again.
+      if (player.isPlaying) {
+        try {
+          audiophileNative?.pause();
+        } catch {
+          // ignore
+        }
+        usePlayerStore.setState({ isPlaying: false });
+      }
+    }
   },
 });
 
@@ -1453,6 +1510,9 @@ async function loadIndex(index: number, autoplay: boolean): Promise<boolean> {
       index = target;
     }
   }
+  // This load owns playback from here. Stale ended/transition events from the
+  // track being left behind must not move the UI while the new source opens.
+  const playSeq = bumpAudiophileGeneration();
   cutCrossfade();
   pendingSeek = null;
   setStreamOffset(0);
@@ -1464,6 +1524,7 @@ async function loadIndex(index: number, autoplay: boolean): Promise<boolean> {
   const resumeSec = (await storedEpisodeResume(asked)) ?? 0;
   if (token !== loadToken) return true;
   if (remoteKind()) {
+    stopAudiophileNow();
     await remoteLoadIndex(index, autoplay, resumeSec);
     return true;
   }
@@ -1489,15 +1550,9 @@ async function loadIndex(index: number, autoplay: boolean): Promise<boolean> {
   if (shouldUseAudiophileEngine() && audiophileNative) {
     const raw = rawStreamUriFor(song);
     if (raw) {
-      try {
-        activePlayer()?.pause();
-      } catch {
-        // ignore
-      }
-      audiophileQueuedNext = null;
+      silenceDefaultPlayer();
       audiophileActive = true;
       syncAudiophileReplayGain(song);
-      audiophileNative.updateNotificationMetadata(song.title, song.artist ?? '', autoplay);
       appendPlaybackLog(`[audiophile-core] Play: ${sanitizeLogUrl(raw.uri)}`);
       usePlayerStore.setState({
         index,
@@ -1508,10 +1563,12 @@ async function loadIndex(index: number, autoplay: boolean): Promise<boolean> {
         playbackEngine: 'audiophile',
         playbackError: null,
       });
+      publishAudiophileSession(song, autoplay);
       if (autoplay) startLoadWatch(token, song.id, 'audiophile-core');
       else clearLoadWatch();
-      const res = await audiophileNative.play(raw.uri, raw.headers);
-      if (token !== loadToken) return true;
+      const res = await audiophileNative.play(raw.uri, raw.headers, playSeq);
+      if (token !== loadToken || playSeq !== audiophilePlaySeq) return true;
+      if (!res.ok && res.code === 'SUPERSEDED') return true;
       if (res.ok) {
         if (startSec > 0) audiophileNative.seekTo(startSec * 1000);
         if (!autoplay) audiophileNative.pause();
@@ -1532,16 +1589,9 @@ async function loadIndex(index: number, autoplay: boolean): Promise<boolean> {
       clearLoadWatch();
       audiophileActive = false;
     }
-  } else if (audiophileActive) {
-    clearLoadWatch();
-    audiophileActive = false;
-    audiophileQueuedNext = null;
-    try {
-      audiophileNative?.stop?.();
-    } catch {
-      audiophileNative?.pause();
-    }
   }
+  // expo-audio must not start while Rust is still sounding.
+  stopAudiophileNow();
   const p = ensurePlayer(activeIdx);
   // The player may have just been created, so the reset above had nothing to
   // reach: this source starts at the beginning either way.
@@ -2503,6 +2553,77 @@ function nextIndex(_manual: boolean): number | null {
  *  can be reordered between queueing it and getting there. */
 let queuedNext: { index: number; id: string } | null = null;
 
+function clearAudiophileGapless(): void {
+  audiophileQueuedNext = null;
+  audiophileGaplessSeq += 1;
+  const seq = audiophileGaplessSeq;
+  try {
+    audiophileNative?.noteNextSeq?.(seq);
+  } catch {
+    // ignore
+  }
+  try {
+    audiophileNative?.clearNextTrack?.();
+  } catch {
+    // ignore
+  }
+}
+
+function bumpAudiophileGeneration(): number {
+  audiophilePlaySeq += 1;
+  const seq = audiophilePlaySeq;
+  try {
+    audiophileNative?.notePlaySeq?.(seq);
+  } catch {
+    // ignore
+  }
+  clearAudiophileGapless();
+  return seq;
+}
+
+function audiophileEventIsCurrent(playSeq: number | undefined): boolean {
+  if (!audiophileActive) return false;
+  if (typeof playSeq === 'number' && playSeq !== audiophilePlaySeq) return false;
+  return true;
+}
+
+/** Pause and drop the queued expo-audio item before Rust takes the output. */
+function silenceDefaultPlayer(): void {
+  queuedNext = null;
+  const p = activePlayer();
+  if (!p) return;
+  try {
+    p.pause();
+  } catch {
+    // ignore
+  }
+  try {
+    p.clearNextSource();
+  } catch {
+    // ignore
+  }
+}
+
+/** Stop Rust before expo-audio (or a remote renderer) starts. Does not bump. */
+function stopAudiophileNow(): void {
+  audiophileActive = false;
+  clearAudiophileGapless();
+  try {
+    audiophileNative?.stop?.();
+  } catch {
+    try {
+      audiophileNative?.pause();
+    } catch {
+      // ignore
+    }
+  }
+}
+
+function haltAudiophileEngine(): void {
+  bumpAudiophileGeneration();
+  stopAudiophileNow();
+}
+
 /**
  * The song the player stopped at the end of, or null. A source queued behind a
  * finished one is not queued: the player takes it as the one to play now. With
@@ -2615,7 +2736,7 @@ function scheduleNextSource(force = false) {
   const ni = restartSelf ? st.index : gaplessReady() ? nextIndex(false) : null;
   const next = ni == null ? null : st.queue[ni];
   if (ni == null || !next || next.url) {
-    audiophileQueuedNext = null;
+    clearAudiophileGapless();
     if (queuedNext) {
       queuedNext = null;
       try {
@@ -2632,8 +2753,9 @@ function scheduleNextSource(force = false) {
     }
     const raw = rawStreamUriFor(next);
     if (raw) {
+      const seq = audiophileGaplessSeq;
       audiophileQueuedNext = { index: ni, id: next.id, uri: raw.uri };
-      void audiophileNative.prepareNext(raw.uri, raw.headers);
+      void audiophileNative.prepareNext(raw.uri, raw.headers, seq);
     }
     return;
   }
@@ -5234,6 +5356,7 @@ export const usePlayerStore = create<PlayerState>((set, get) => ({
     // A new queue takes the player over: the entry that was live finishes, and
     // the one that comes up here is the live one from now on.
     queueTakesOver = true;
+    bumpAudiophileGeneration();
     set({
       queue: queued,
       index: at,
@@ -5449,11 +5572,11 @@ export const usePlayerStore = create<PlayerState>((set, get) => ({
       if (get().isPlaying) {
         audiophileNative.pause();
         set({ isPlaying: false });
-        if (song) audiophileNative.updateNotificationMetadata(song.title, song.artist ?? '', false);
+        if (song) publishAudiophileSession(song, false);
       } else {
         audiophileNative.resume();
         set({ isPlaying: true });
-        if (song) audiophileNative.updateNotificationMetadata(song.title, song.artist ?? '', true);
+        if (song) publishAudiophileSession(song, true);
       }
       scheduleSync();
       return;
@@ -5534,6 +5657,7 @@ export const usePlayerStore = create<PlayerState>((set, get) => ({
     const ni = nextIndex(true);
     if (ni != null) {
       pushHistory();
+      bumpAudiophileGeneration();
       void loadIndex(ni, skipAutoplay(get().isPlaying));
       return;
     }
@@ -5560,6 +5684,7 @@ export const usePlayerStore = create<PlayerState>((set, get) => ({
     // Step backwards within the current queue as long as we're not at the first track.
     const pi = previousIndex();
     if (pi != null) {
+      bumpAudiophileGeneration();
       void loadIndex(pi, skipAutoplay(playing));
       return;
     }
@@ -5574,6 +5699,7 @@ export const usePlayerStore = create<PlayerState>((set, get) => ({
     while (entry && sameList(entry)) entry = playedHistory.pop();
     if (entry) {
       set(restoreSnapshot(entry, { restart: true }));
+      bumpAudiophileGeneration();
       void loadIndex(entry.index, skipAutoplay(playing));
       return;
     }
@@ -5657,6 +5783,7 @@ export const usePlayerStore = create<PlayerState>((set, get) => ({
     if (index < 0 || index >= queue.length) return;
     // Forward jump like any other: "previous" must be able to return.
     pushHistory();
+    bumpAudiophileGeneration();
     void loadIndex(index, kind === 'skip' ? skipAutoplay(get().isPlaying) : true);
   },
 
@@ -6058,17 +6185,7 @@ export const usePlayerStore = create<PlayerState>((set, get) => ({
     else if (remoteKind() === 'jukebox') void jukeboxDisconnect(true);
     cutCrossfade();
     clearLoadWatch();
-    audiophileActive = false;
-    audiophileQueuedNext = null;
-    try {
-      audiophileNative?.stop?.();
-    } catch {
-      try {
-        audiophileNative?.pause();
-      } catch {
-        // ignore
-      }
-    }
+    haltAudiophileEngine();
     try {
       activePlayer()?.pause();
     } catch {
@@ -6187,6 +6304,7 @@ usePlayerStore.subscribe((st, prev) => {
     // remembers its own), and it is what re-warms a cover the native cache
     // has since dropped.
     if (st.queue !== prev.queue) warmedArtwork.clear();
+    if (audiophileActive) clearAudiophileGapless();
     scheduleNextSource();
     // What is coming has moved, so the warming window has too. Queueing the
     // next source is not this: that hands the track to the player, which

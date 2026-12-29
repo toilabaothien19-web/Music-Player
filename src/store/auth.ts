@@ -18,7 +18,7 @@ import {
   type SubsonicAuth,
 } from '@/api/backend';
 import { renewedCredentials } from '@/lib/renewCredentials';
-import { accountChanged, planProfileRemoval, same, sameSource, serverProfileKey } from '@/lib/profileIdentity';
+import { accountChanged, canonicalServerKey, planProfileRemoval, same, sameServerKey, sameSource, serverProfileKey } from '@/lib/profileIdentity';
 import { primaryUrl } from '@/lib/serverUrls';
 import { bump, timed } from '@/lib/perfLog';
 import { clearLocalCatalog } from '@/lib/localLibrary';
@@ -476,7 +476,7 @@ export const useAuthStore = create<AuthState>((set, get) => ({
     const key = serverProfileKey(profile);
     const { auth, activeServerKeys } = get();
     const primary = auth ? serverProfileKey(auth) : null;
-    const current = new Set(activeServerKeys);
+    const current = new Set(activeServerKeys.map((k) => canonicalServerKey(k)));
     if (primary) current.add(primary);
     if (current.has(key)) {
       // The signed-in server stays. Turning the last extra off is just the
@@ -505,7 +505,7 @@ export const useAuthStore = create<AuthState>((set, get) => ({
     const { auth, offline, profiles, activeServerKeys } = get();
     if (!auth || offline) return [];
     const primaryKey = serverProfileKey(auth);
-    const wanted = new Set(activeServerKeys);
+    const wanted = new Set(activeServerKeys.map((k) => canonicalServerKey(k)));
     if (!wanted.has(primaryKey) && wanted.size === 0) return [auth];
     wanted.add(primaryKey);
     if (wanted.size <= 1) return [auth];
@@ -522,10 +522,10 @@ export const useAuthStore = create<AuthState>((set, get) => ({
   resolveAuthFor: (serverKey) => {
     const { auth, profiles } = get();
     if (!serverKey) return auth;
-    const active = get().getActiveServerAuths().find((a) => serverProfileKey(a) === serverKey);
+    const active = get().getActiveServerAuths().find((a) => sameServerKey(serverProfileKey(a), serverKey));
     if (active) return active;
     const saved = profiles.find(
-      (p): p is ServerProfile => p._type === 'server' && serverProfileKey(p) === serverKey,
+      (p): p is ServerProfile => p._type === 'server' && sameServerKey(serverProfileKey(p), serverKey),
     );
     return saved ?? auth;
   },
@@ -540,7 +540,7 @@ export const useAuthStore = create<AuthState>((set, get) => ({
     await setItem(PROFILES_KEY, JSON.stringify(plan.remaining));
     const dropped = profile._type === 'server' ? serverProfileKey(profile) : null;
     const activeServerKeys = dropped
-      ? get().activeServerKeys.filter((k) => k !== dropped)
+      ? get().activeServerKeys.filter((k) => !sameServerKey(k, dropped))
       : get().activeServerKeys;
     if (dropped) await setItem(ACTIVE_SERVERS_KEY, JSON.stringify(activeServerKeys));
     set({ profiles: plan.remaining, activeServerKeys });

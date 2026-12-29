@@ -775,6 +775,16 @@ pub fn create_chunk_ring(capacity: usize) -> (Producer<DecodedChunk>, Consumer<D
     RingBuffer::new(capacity)
 }
 
+fn elevate_decoder_priority() {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    unsafe {
+        let tid = libc::syscall(libc::SYS_gettid) as libc::id_t;
+        if libc::setpriority(libc::PRIO_PROCESS, tid, -10) != 0 {
+            let _ = libc::setpriority(libc::PRIO_PROCESS, 0, -10);
+        }
+    }
+}
+
 /// Spawns a background decoding loop supporting gapless handoff to `next_slot`
 /// and equal-power crossfade overlap mixing when `!bit_perfect && crossfade_ms > 0`.
 pub fn spawn_decoder_thread(
@@ -809,6 +819,7 @@ pub fn spawn_decoder_thread(
     thread::Builder::new()
         .name("audiophile-decoder".to_string())
         .spawn(move || {
+            elevate_decoder_priority();
             let mut played_frames: u64 = 0;
             let mut fading_next: Option<OpenTrack> = None;
             let mut fade_done_frames: u64 = 0;
@@ -950,6 +961,9 @@ pub fn spawn_decoder_thread(
                         }
                     }
                     Ok(None) => {
+                        if stop_flag.load(Ordering::Relaxed) {
+                            return;
+                        }
                         if let Some(next_owned) = fading_next.take() {
                             let boundary = DecodedChunk::TrackBoundary {
                                 new_format: next_owned.info.clone(),
@@ -989,6 +1003,9 @@ pub fn spawn_decoder_thread(
                             played_frames = 0;
                             current = next;
                         } else {
+                            if stop_flag.load(Ordering::Relaxed) {
+                                return;
+                            }
                             let _ = producer.push(DecodedChunk::EndOfStream);
                             return;
                         }

@@ -133,15 +133,19 @@ export interface PlaybackStateEvent {
   positionMs: number;
   durationMs: number;
   ended: boolean;
+  /** Monotonic play generation. Events from an older play are ignored. */
+  playSeq?: number;
 }
 
 export interface TrackTransitionEvent {
   uri: string;
+  playSeq?: number;
 }
 
 export interface PlaybackErrorEvent {
   code: string;
   message: string;
+  playSeq?: number;
 }
 
 export interface DacStateEvent {
@@ -151,14 +155,33 @@ export interface DacStateEvent {
   reason?: string;
 }
 
+export interface TransportCommandEvent {
+  action: string;
+  value?: number;
+}
+
 export interface NativeAudiophileCore {
   isNativeAvailable: () => boolean;
   detectDac: () => UsbDacInfo[];
   connectDac: (vidPid?: string | null) => Promise<UsbDacInfo | null>;
   disconnectDac: () => Promise<void>;
   setOutputMode: (mode: OutputMode) => void;
-  play: (uri: string, headers?: Record<string, string>) => Promise<{ ok: boolean; code?: string; error?: string }>;
-  prepareNext: (uri: string, headers?: Record<string, string>) => Promise<{ ok: boolean; code?: string; error?: string }>;
+  play: (
+    uri: string,
+    headers?: Record<string, string>,
+    playSeq?: number,
+  ) => Promise<{ ok: boolean; code?: string; error?: string }>;
+  prepareNext: (
+    uri: string,
+    headers?: Record<string, string>,
+    playSeq?: number,
+  ) => Promise<{ ok: boolean; code?: string; error?: string }>;
+  /** Publish the newest play generation before the matching `play` is queued. */
+  notePlaySeq?: (playSeq: number) => void;
+  /** Invalidate a gapless preload without touching the active play generation. */
+  noteNextSeq?: (nextSeq: number) => void;
+  /** Drop a preloaded gapless track without stopping the one that is playing. */
+  clearNextTrack?: () => void;
   stop: () => void;
   pause: () => void;
   resume: () => void;
@@ -269,6 +292,15 @@ export interface NativeAudiophileCore {
   saveLocalLrc: (audioPath: string, lrcText: string) => Promise<{ ok: boolean; path?: string; error?: string }>;
   copyToClipboard: (text: string) => void;
   updateNotificationMetadata: (title: string, artist: string, isPlaying: boolean) => void;
+  updateMediaMetadata: (meta: {
+    title: string;
+    artist: string;
+    album?: string;
+    isPlaying: boolean;
+    durationMs?: number;
+    positionMs?: number;
+    artworkUrl?: string;
+  }) => void;
   addListener: <T>(eventName: string, listener: (event: T) => void) => { remove: () => void };
 }
 
@@ -512,6 +544,7 @@ let playbackBridgeHandlers: {
   onTransition?: (e: TrackTransitionEvent) => void;
   onError?: (e: PlaybackErrorEvent) => void;
   onDacDetached?: () => void;
+  onTransport?: (e: TransportCommandEvent) => void;
 } = {};
 
 export function registerAudiophilePlayerHandlers(handlers: typeof playbackBridgeHandlers) {
@@ -818,6 +851,9 @@ export const useAudiophile = create<AudiophileState>((set, get) => ({
           const msg = e.message ?? 'Unknown engine error';
           set({ lastError: msg });
           appendPlaybackLog(`[engine] ${e.code ? `[${e.code}] ` : ''}${msg}`);
+        });
+        audiophileNative.addListener<TransportCommandEvent>('onTransportCommand', (e) => {
+          playbackBridgeHandlers.onTransport?.(e);
         });
       } catch {
         eventsWired = false;

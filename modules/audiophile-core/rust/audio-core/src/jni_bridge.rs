@@ -55,26 +55,27 @@ mod android {
         f(&mut env, cls_ref).unwrap_or(default)
     }
 
-    pub fn emit_playback_state(playing: bool, pos_ms: u64, dur_ms: u64, ended: bool) {
+    pub fn emit_playback_state(playing: bool, pos_ms: u64, dur_ms: u64, ended: bool, play_seq: u64) {
         with_bridge((), |env, cls| {
             let local = env.new_local_ref(cls.as_obj())?;
             let cls_obj = JClass::from(local);
             env.call_static_method(
                 cls_obj,
                 "onNativePlaybackState",
-                "(ZJJZ)V",
+                "(ZJJZJ)V",
                 &[
                     JValue::Bool(if playing { 1 } else { 0 }),
                     JValue::Long(pos_ms as i64),
                     JValue::Long(dur_ms as i64),
                     JValue::Bool(if ended { 1 } else { 0 }),
+                    JValue::Long(play_seq as i64),
                 ],
             )?;
             Ok(())
         });
     }
 
-    pub fn emit_track_transition(next_uri: &str) {
+    pub fn emit_track_transition(next_uri: &str, play_seq: u64) {
         with_bridge((), |env, cls| {
             let local = env.new_local_ref(cls.as_obj())?;
             let cls_obj = JClass::from(local);
@@ -82,14 +83,14 @@ mod android {
             env.call_static_method(
                 cls_obj,
                 "onNativeTrackTransition",
-                "(Ljava/lang/String;)V",
-                &[JValue::Object(&j_uri)],
+                "(Ljava/lang/String;J)V",
+                &[JValue::Object(&j_uri), JValue::Long(play_seq as i64)],
             )?;
             Ok(())
         });
     }
 
-    pub fn emit_playback_error(code: &str, message: &str) {
+    pub fn emit_playback_error(code: &str, message: &str, play_seq: u64) {
         with_bridge((), |env, cls| {
             let local = env.new_local_ref(cls.as_obj())?;
             let cls_obj = JClass::from(local);
@@ -98,8 +99,12 @@ mod android {
             env.call_static_method(
                 cls_obj,
                 "onNativePlaybackError",
-                "(Ljava/lang/String;Ljava/lang/String;)V",
-                &[JValue::Object(&j_code), JValue::Object(&j_msg)],
+                "(Ljava/lang/String;Ljava/lang/String;J)V",
+                &[
+                    JValue::Object(&j_code),
+                    JValue::Object(&j_msg),
+                    JValue::Long(play_seq as i64),
+                ],
             )?;
             Ok(())
         });
@@ -299,11 +304,43 @@ mod android {
         _class: JClass,
         uri: JString,
         headers_json: JString,
+        play_seq: jlong,
     ) -> jstring {
         let u = get_string(&mut env, uri);
         let h = parse_headers(&get_string(&mut env, headers_json));
-        let err = engine().play(&u, h).err().map(|e| e.encode_wire()).unwrap_or_default();
+        let seq = play_seq.max(0) as u64;
+        let err = engine()
+            .play(&u, h, seq)
+            .err()
+            .map(|e| e.encode_wire())
+            .unwrap_or_default();
         env.new_string(err).unwrap().into_raw()
+    }
+
+    #[no_mangle]
+    pub extern "system" fn Java_expo_modules_audiophilecore_NativeAudioCore_nativeNotePlaySeq(
+        _env: JNIEnv,
+        _class: JClass,
+        play_seq: jlong,
+    ) {
+        engine().note_play_seq(play_seq.max(0) as u64);
+    }
+
+    #[no_mangle]
+    pub extern "system" fn Java_expo_modules_audiophilecore_NativeAudioCore_nativeNoteNextSeq(
+        _env: JNIEnv,
+        _class: JClass,
+        next_seq: jlong,
+    ) {
+        engine().note_next_seq(next_seq.max(0) as u64);
+    }
+
+    #[no_mangle]
+    pub extern "system" fn Java_expo_modules_audiophilecore_NativeAudioCore_nativeClearNext(
+        _env: JNIEnv,
+        _class: JClass,
+    ) {
+        engine().clear_next();
     }
 
     #[no_mangle]
@@ -312,11 +349,13 @@ mod android {
         _class: JClass,
         uri: JString,
         headers_json: JString,
+        play_seq: jlong,
     ) -> jstring {
         let u = get_string(&mut env, uri);
         let h = parse_headers(&get_string(&mut env, headers_json));
+        let seq = play_seq.max(0) as u64;
         let err = engine()
-            .prepare_next(&u, h)
+            .prepare_next(&u, h, seq)
             .err()
             .map(|e| e.encode_wire())
             .unwrap_or_default();

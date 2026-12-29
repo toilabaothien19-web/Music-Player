@@ -5,7 +5,7 @@
      `src/i18n/context.jsonc`, and where a string shows up is read off the
      code, so both are fixed at the source and this page follows. -->
 
-Every string the app can show, under the screen it shows up on. 1502 of them.
+Every string the app can show, under the screen it shows up on. 1504 of them.
 The second column is only filled in where the English is ambiguous on its own.
 If one tripped you up and the column is empty, that is worth telling us, and
 the answer goes into `src/i18n/context.jsonc` where the next translator of the
@@ -1956,6 +1956,8 @@ you are actually typing into, which is easier than reading it here.
 | `“{name}” will no longer be available offline.` | The line under that title. `{name}` is the album, artist or playlist |
 | `“{title}” added to the Jam` | Notice |
 | `{count} songs added to the Jam` | Notice, always more than one |
+| `{hz} · {bits}-bit` |  |
+| `{hz} · {src}-bit ({usb}-bit USB)` |  |
 | `{n} columns` | The other options in that menu: cards, this many across. `{n}` is 2, 3 or 4, so it is always plural |
 | `{n} episodes couldn't be downloaded` | Toast after a show's download: how many the publisher would not give |
 | `{n} episodes deleted` | Toast after clearing a show's downloads: how many files went |

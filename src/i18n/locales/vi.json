@@ -1246,6 +1246,8 @@
   "Audio output mode": "Chế độ đầu ra âm thanh",
   "Output device": "Thiết bị đầu ra",
   "Output format": "Định dạng đầu ra",
+  "{hz} · {bits}-bit": "{hz} · {bits}-bit",
+  "{hz} · {src}-bit ({usb}-bit USB)": "{hz} · {src}-bit ({usb}-bit USB)",
   "Managed by Android mixer": "Quản lý bởi bộ trộn Android",
   "Feedback clock": "Xung đồng hồ phản hồi",
   "URB errors": "Lỗi URB",

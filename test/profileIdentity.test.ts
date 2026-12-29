@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 
 import type { SubsonicAuth } from '@/api/subsonic';
-import { accountChanged, isActiveProfile } from '@/lib/profileIdentity';
+import { accountChanged, canonicalServerKey, isActiveProfile, sameServerKey, serverProfileKey } from '@/lib/profileIdentity';
 import type { Profile } from '@/store/auth';
 
 const juan: SubsonicAuth = { serverUrl: 'https://a.example', username: 'juan', token: 't', salt: 's' };
@@ -58,5 +58,19 @@ describe('accountChanged', () => {
   });
   it('and when signed out', () => {
     assert.equal(accountChanged(null, [server], juan, change).auth, null);
+  });
+});
+
+describe('serverProfileKey', () => {
+  it('ignores scheme case, host case, and a trailing slash', () => {
+    const a = serverProfileKey({
+      serverUrl: 'HTTPS://Music.Example/jellyfin/',
+      username: 'guest',
+    });
+    const b = canonicalServerKey('https://music.example/jellyfin|guest');
+    assert.equal(a, b);
+    assert.equal(sameServerKey(a, 'https://music.example/jellyfin/|guest'), true);
+    assert.equal(sameServerKey(a, 'https://other.example|guest'), false);
+    assert.equal(canonicalServerKey('all'), 'all');
   });
 });
