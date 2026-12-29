@@ -5,7 +5,7 @@
      `src/i18n/context.jsonc`, and where a string shows up is read off the
      code, so both are fixed at the source and this page follows. -->
 
-Every string the app can show, under the screen it shows up on. 1543 of them.
+Every string the app can show, under the screen it shows up on. 1551 of them.
 The second column is only filled in where the English is ambiguous on its own.
 If one tripped you up and the column is empty, that is worth telling us, and
 the answer goes into `src/i18n/context.jsonc` where the next translator of the
@@ -268,6 +268,8 @@ you are actually typing into, which is easier than reading it here.
 | `Source` | The music source (which server, or local). Not source code |
 | `Source audio information` |  |
 | `Speaker delay` | Title and row: makes up for a Bluetooth speaker that sounds late in a Jam |
+| `Stale (>2s · nominal fallback)` |  |
+| `Stale (>2s)` |  |
 | `Start a Jam` | Title of the sheet |
 | `Start Jam` | Button |
 | `Start mix` | Start an auto-generated radio mix from this song |
@@ -804,6 +806,8 @@ you are actually typing into, which is easier than reading it here.
 | `Slower` | Button that lowers the playback speed by 0.01. Read by screen readers only |
 | `Source` | The music source (which server, or local). Not source code |
 | `Source audio information` |  |
+| `Stale (>2s · nominal fallback)` |  |
+| `Stale (>2s)` |  |
 | `Stations` | Internet radio stations, as a section and a filter. Not the artist radios on Home, which are called Radio(s) |
 | `Status` |  |
 | `Stream mode` |  |
@@ -1202,6 +1206,8 @@ you are actually typing into, which is easier than reading it here.
 | String | What it is |
 | --- | --- |
 | `{used} of {limit}` | Space the song cache takes of what it is allowed, such as 1.2 GB of 5 GB |
+| `Cache size` |  |
+| `Cache songs you play` |  |
 | `Cached {date}` | Under a cached song: when it was saved on the phone |
 | `Cached songs` |  |
 | `Cached songs will be removed from this device. Your downloads stay.` |  |
@@ -1210,6 +1216,7 @@ you are actually typing into, which is easier than reading it here.
 | `Clear song cache?` |  |
 | `Nothing cached yet` |  |
 | `Played {date}` | Under a cached song: the last time it was played |
+| `Pre-cache next track` |  |
 | `Remove from cache` |  |
 | `Song cache cleared` |  |
 | `Songs you stream will show up here.` |  |
@@ -1251,6 +1258,7 @@ you are actually typing into, which is easier than reading it here.
 | `Download codec` |  |
 | `Download over Wi-Fi only` |  |
 | `Download quality` |  |
+| `Download the next track in the queue in the background for instant gapless playback on unstable networks.` |  |
 | `Downloading` | Section header over the download settings. A heading, not something happening right now |
 | `Downloads` | In the storage bar: the room the downloaded songs take |
 | `Downloads & offline` |  |
@@ -1270,6 +1278,7 @@ you are actually typing into, which is easier than reading it here.
 | `Pending changes` | A line of the storage breakdown: favourites and edits made offline, waiting to go up to the server |
 | `Playlist covers` | One line of the storage breakdown in Settings › Downloads: how much room the playlist cover images take. It is a size, not a setting |
 | `Podcast subscriptions` | Settings › Downloads storage breakdown: the SQLite index of the shows kept on the phone (feeds, what was read, hearts). The episode files are counted with Downloads |
+| `Pre-cache next track` |  |
 | `Radio station art` | A line of the storage breakdown: the pictures of radio stations. A size, not a setting |
 | `Simultaneous downloads` | How many songs download at the same time |
 | `Song cache` | Copies of streamed songs the app keeps by itself and deletes to make room. Not the same as Downloads, which the person chose |
@@ -1838,6 +1847,7 @@ you are actually typing into, which is easier than reading it here.
 | `64-bit float internal pipeline · 100% bypassed when Bit-Perfect is active.` |  |
 | `Active` | Label showing which custom font is currently applied |
 | `Adaptive` |  |
+| `ADPF hint session` |  |
 | `Android mixer` |  |
 | `Audio is currently playing without USB Exclusive routing. Connect a USB DAC to engage direct output.` |  |
 | `Background buffer` |  |
@@ -1869,6 +1879,8 @@ you are actually typing into, which is easier than reading it here.
 | `Invalid` |  |
 | `No USB device recognized` |  |
 | `Not routed` |  |
+| `One UI background keep-alive` |  |
+| `One UI keep-alive` |  |
 | `Open battery settings` |  |
 | `Output bit depth` |  |
 | `Output format` |  |
@@ -1885,6 +1897,7 @@ you are actually typing into, which is easier than reading it here.
 | `Signal monitor` |  |
 | `Signal path` |  |
 | `Signal statistics reset` |  |
+| `Silent audio anchor + Android 14+ ADPF hint to prevent background stutter on Samsung One UI` |  |
 | `Smooth volume handoff` |  |
 | `Source file` |  |
 | `Standby` |  |

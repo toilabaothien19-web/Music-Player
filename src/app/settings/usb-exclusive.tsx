@@ -109,6 +109,8 @@ export default function UsbExclusiveScreen() {
   const setDelayedUsbLink = useAudiophile((s) => s.setDelayedUsbLink);
   const usbPromptWhenClosed = useAudiophile((s) => s.usbPromptWhenClosed);
   const setUsbPromptWhenClosed = useAudiophile((s) => s.setUsbPromptWhenClosed);
+  const oneUiKeepAliveEnabled = useAudiophile((s) => s.oneUiKeepAliveEnabled);
+  const setOneUiKeepAliveEnabled = useAudiophile((s) => s.setOneUiKeepAliveEnabled);
   const testToneEnabled = useAudiophile((s) => s.testToneEnabled);
   const toggleTestTone = useAudiophile((s) => s.toggleTestTone);
   const resetSignalStats = useAudiophile((s) => s.resetSignalStats);
@@ -612,6 +614,20 @@ export default function UsbExclusiveScreen() {
               thumbColor={colors.knob}
             />
           </View>
+          <View style={styles.toggleRow}>
+            <View style={styles.flex1}>
+              <Text style={styles.rowLabel}>{t('One UI background keep-alive')}</Text>
+              <Text style={styles.subtle}>
+                {t('Silent audio anchor + Android 14+ ADPF hint to prevent background stutter on Samsung One UI')}
+              </Text>
+            </View>
+            <Switch
+              value={oneUiKeepAliveEnabled}
+              onValueChange={setOneUiKeepAliveEnabled}
+              trackColor={{ false: colors.control, true: colors.accent }}
+              thumbColor={colors.knob}
+            />
+          </View>
         </View>
 
         {/* 11. Signal Monitor */}
@@ -668,6 +684,18 @@ export default function UsbExclusiveScreen() {
               <Text style={styles.kvKey}>WakeLock</Text>
               <Text style={[styles.kvVal, battery.wakeLockActive && styles.textGreen]}>
                 {battery.wakeLockActive ? t('Active') : t('Released')}
+              </Text>
+            </View>
+            <View style={styles.kvRow}>
+              <Text style={styles.kvKey}>{t('ADPF hint session')}</Text>
+              <Text style={[styles.kvVal, battery.adpfSessionActive && styles.textGreen]}>
+                {battery.adpfSessionActive ? t('Active') : t('Idle')}
+              </Text>
+            </View>
+            <View style={styles.kvRow}>
+              <Text style={styles.kvKey}>{t('One UI keep-alive')}</Text>
+              <Text style={[styles.kvVal, battery.silentKeepAliveActive && styles.textGreen]}>
+                {battery.silentKeepAliveActive ? t('Active') : t('Idle')}
               </Text>
             </View>
           </View>

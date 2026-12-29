@@ -1070,6 +1070,8 @@ interface SettingsState extends Omit<AutoSetters, CustomSetter> {
   downloadLosslessOnly: boolean;
   /** Keep a copy of streamed songs on the phone, evicted by size (#180). */
   songCache: boolean;
+  /** Pre-cache the next track in the queue for instant gapless playback on unstable networks. */
+  precacheNextTrack: boolean;
   /** Ceiling of that cache, in GB. */
   songCacheLimitGb: number;
   language: Language;
@@ -1623,6 +1625,7 @@ const DEFAULTS = {
   streamLosslessOnly: false,
   downloadLosslessOnly: false,
   songCache: false,
+  precacheNextTrack: true,
   songCacheLimitGb: 4,
   // The phone's, until one is picked and saved (see LANG_KEY).
   language: (matchLanguage(systemLocale(), LANGUAGES.map((l) => l.code)) ?? 'en') as Language,

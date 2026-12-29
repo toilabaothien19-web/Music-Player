@@ -86,6 +86,7 @@ class AudiophilePlaybackService : Service() {
       ACTION_STOP -> {
         releaseLocks()
         releaseSession()
+        notifyServiceStopped()
         isServiceRunning = false
         stopForeground(STOP_FOREGROUND_REMOVE)
         stopSelf()
@@ -137,6 +138,7 @@ class AudiophilePlaybackService : Service() {
   override fun onDestroy() {
     releaseLocks()
     releaseSession()
+    notifyServiceStopped()
     artExecutor.shutdownNow()
     isServiceRunning = false
     if (instance === this) instance = null
@@ -416,8 +418,19 @@ class AudiophilePlaybackService : Service() {
     var onTransport: ((action: String, value: Long?) -> Unit)? = null
 
     @Volatile
+    var onServiceStopped: (() -> Unit)? = null
+
+    @Volatile
     var activeVolumeProvider: VolumeProviderCompat? = null
       private set
+
+    fun notifyServiceStopped() {
+      try {
+        onServiceStopped?.invoke()
+      } catch (_: Throwable) {
+        // ignore
+      }
+    }
 
     fun setVolumeProvider(provider: VolumeProviderCompat?) {
       activeVolumeProvider = provider

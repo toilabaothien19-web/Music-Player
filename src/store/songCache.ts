@@ -16,7 +16,7 @@ import { Paths } from 'expo-file-system';
 import * as FileSystem from 'expo-file-system/legacy';
 import { create } from 'zustand';
 
-import type { Song, SubsonicAuth } from '@/api/backend';
+import { streamHeaders, type Song, type SubsonicAuth } from '@/api/backend';
 import { header, isErrorBody } from '@/lib/errorBody';
 import { hashKey } from '@/lib/localLibrary';
 import { lookupBySong, storageSongKey } from '@/lib/mediaKey';
@@ -94,7 +94,7 @@ let running = false;
 /** Bumped by `clear`, so a fetch that outlived it doesn't write into the void. */
 let generation = 0;
 
-function cacheKeyFor(song: { id: string; _serverKey?: string }): string {
+export function cacheKeyFor(song: { id: string; _serverKey?: string }): string {
   const auth = useAuthStore.getState().auth;
   const primaryKey = auth ? serverProfileKey(auth) : undefined;
   return storageSongKey(song.id, song._serverKey, primaryKey);
@@ -124,9 +124,10 @@ function plain(song: Song): Song {
 
 async function fetchOne(song: Song, target: Target): Promise<void> {
   const { auth, offline, resolveAuthFor } = useAuthStore.getState();
-  if (!auth || offline || !useSettings.getState().songCache || !cacheable(song)) return;
+  const { songCache, precacheNextTrack, downloadWifiOnly } = useSettings.getState();
+  if (!auth || offline || (!songCache && !precacheNextTrack) || !cacheable(song)) return;
   // Silently, unlike a download: nobody asked for this one.
-  if (useSettings.getState().downloadWifiOnly && useNetworkType.getState().cellular) return;
+  if (downloadWifiOnly && useNetworkType.getState().cellular) return;
   if (freeBytes() < MIN_FREE_BYTES) return;
   const targetAuth = song._serverKey ? (resolveAuthFor(song._serverKey) ?? auth) : auth;
   const dir = songCacheDir(targetAuth);
@@ -136,7 +137,9 @@ async function fetchOne(song: Song, target: Target): Promise<void> {
   await FileSystem.makeDirectoryAsync(`${dir}files/`, { intermediates: true }).catch(() => {});
   const file = `${dir}files/${hashKey(entryKey)}.${ext}`;
   try {
-    const res = await FileSystem.downloadAsync(url, file);
+    const reqHeaders = streamHeaders(targetAuth);
+    const opts = Object.keys(reqHeaders).length > 0 ? { headers: reqHeaders } : undefined;
+    const res = await FileSystem.downloadAsync(url, file, opts);
     netTally('stream.view (cache)', Number(header(res.headers, 'content-length')) || 0);
     if (res.status !== 200 || isErrorBody(res.headers)) throw new Error(`HTTP ${res.status}`);
     // Measured rather than taken from the header: a copy cut short would be
@@ -206,7 +209,7 @@ export const useSongCache = create<SongCacheState>((set, get) => ({
   },
 
   want: (songs, targetFor) => {
-    keep = new Set(songs.map((s) => s.id));
+    keep = new Set(songs.map((s) => cacheKeyFor(s)));
     wanted = songs.filter(cacheable).map((song) => ({ song, target: targetFor(song) }));
     void run();
   },

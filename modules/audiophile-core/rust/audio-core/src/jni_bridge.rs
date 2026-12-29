@@ -110,6 +110,23 @@ mod android {
         });
     }
 
+    pub fn emit_playback_thread(tid: i32, is_usb_exclusive: bool) {
+        with_bridge((), |env, cls| {
+            let local = env.new_local_ref(cls.as_obj())?;
+            let cls_obj = JClass::from(local);
+            env.call_static_method(
+                cls_obj,
+                "onNativePlaybackThread",
+                "(IZ)V",
+                &[
+                    JValue::Int(tid),
+                    JValue::Bool(if is_usb_exclusive { 1 } else { 0 }),
+                ],
+            )?;
+            Ok(())
+        });
+    }
+
     pub fn direct_audio_track_open(
         sample_rate: i32,
         channels: i32,
