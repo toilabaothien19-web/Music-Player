@@ -1534,21 +1534,24 @@ const TRANSCODE_TO: Record<string, { container: string; codec: string }> = {
 };
 
 /**
- * Streaming URL (`/Audio/{id}/universal`): the server serves the file as-is
- * if the container is supported and fits within the max bitrate, otherwise
- * transcodes to `format`. `maxBitRate` in kbps, as in Subsonic.
+ * Streaming URL.
+ *
+ * Original / DirectPlay (`maxBitRate <= 0` or `format === 'raw'`) is the file
+ * itself: `/Audio/{id}/stream?static=true`. That response carries
+ * `Accept-Ranges: bytes`, so ExoPlayer can reconnect a `Range` through a
+ * Cloudflare Tunnel. `/Audio/{id}/universal` is only used when a bitrate cap
+ * asks for a transcode.
+ *
+ * Jellyfin's access token is `jfToken` (`token` stays empty after login). The
+ * query sends it as `api_key`, which is the form a tunnelled player puts on
+ * the URL, and as `ApiKey`, which 10.8–10.11 accept (#229).
  *
  * `format` used to be ignored here, which quietly turned every choice into mp3
- * (#82): a download set to Opus arrived as an mp3 named `.opus`, at the right
- * bitrate, with the app showing the codec that had been asked for rather than
- * the one that came. Left empty it is still mp3, which is what "server
- * default" amounts to on a server that transcodes to whatever it is told.
+ * (#82). Left empty, a transcode is still mp3.
  *
- * `timeOffset` (seconds) asks the server to start the stream partway into the
- * track, which is the only way to move around inside a transcode: it is being
- * made as it is sent, so there is nothing behind or ahead to jump to. Jellyfin
- * takes it as `StartTimeTicks` and it was being dropped here, so every seek in
- * a transcoded track started it over (#117).
+ * `timeOffset` (seconds) starts a transcode partway in (`StartTimeTicks`). A
+ * static file does not need it: the player seeks with `Range`. Dropping the
+ * offset used to restart every seek in a transcoded track (#117).
  */
 export function streamUrl(
   auth: SubsonicAuth,
@@ -1557,13 +1560,9 @@ export function streamUrl(
   timeOffset = 0,
   format = '',
 ): string {
-  if (format === 'raw' && maxBitRate <= 0) {
-    return buildUrl(auth, `/Audio/${id}/stream`, {
-      static: 'true',
-      ApiKey: auth.jfToken,
-      UserId: auth.jfUserId,
-      DeviceId: auth.jfDeviceId,
-    });
+  if (maxBitRate <= 0 || format === 'raw') {
+    const key = encodeURIComponent(auth.jfToken || auth.token);
+    return `${auth.serverUrl}/Audio/${encodeURIComponent(id)}/stream?static=true&api_key=${key}&ApiKey=${key}`;
   }
   const target = TRANSCODE_TO[format] ?? TRANSCODE_TO.mp3;
   return buildUrl(auth, `/Audio/${id}/universal`, {

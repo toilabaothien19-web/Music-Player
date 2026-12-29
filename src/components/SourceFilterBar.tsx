@@ -1,11 +1,12 @@
 /**
- * Compact horizontal source filter chips for Home and Library when multiple
- * sources exist (2+ active servers or server + on-device music/downloads).
+ * Compact horizontal source filter chips for Home, Library, and Search when
+ * multiple sources exist (2+ active servers or server + on-device music).
  */
-import { useEffect } from 'react';
-import { Pressable, ScrollView, Text, View } from 'react-native';
+import { useEffect, useRef } from 'react';
+import { ScrollView, View } from 'react-native';
 import { useShallow } from 'zustand/react/shallow';
 
+import { FilterChip, useReduceMotion } from '@/components/FilterMotion';
 import { useT } from '@/i18n';
 import { haptic } from '@/lib/haptics';
 import { serverProfileKey } from '@/lib/profileIdentity';
@@ -14,7 +15,10 @@ import { useAuthStore } from '@/store/auth';
 import { anyDownloads, useDownloads } from '@/store/downloads';
 import { useLibraryMirror } from '@/store/libraryMirror';
 import { useSourceFilter } from '@/store/sourceFilter';
-import { colors, fontSize, radius, spacing, themed, useTheme } from '@/theme';
+import { colors, spacing, themed, useTheme } from '@/theme';
+
+/** Joining keys with `|` is wrong: a key is already `url|username`. */
+const KEY_SEP = '\u0001';
 
 function dotColor(state: string | undefined): string {
   switch (state) {
@@ -33,57 +37,70 @@ function dotColor(state: string | undefined): string {
 export function SourceFilterBar({ stylePaddingHorizontal }: { stylePaddingHorizontal?: number }) {
   useTheme();
   const t = useT();
+  const reduce = useReduceMotion();
   const offline = useAuthStore((s) => s.offline);
   const hasDownloads = useDownloads(anyDownloads);
   const serverStatus = useLibraryMirror((s) => s.serverStatus);
   const source = useSourceFilter((s) => s.source);
   const setSource = useSourceFilter((s) => s.setSource);
+  const scrollRef = useRef<ScrollView>(null);
+  const chipX = useRef<Record<string, number>>({});
 
   const activeServers = useAuthStore(useShallow((s) => s.getActiveServerAuths()));
-  const serverKeysKey = activeServers.map((a) => serverProfileKey(a)).join('|');
+  const activeKeys = activeServers.map((a) => serverProfileKey(a));
+  const activeKeysId = activeKeys.join(KEY_SEP);
   const includeLocal = useAuthStore((s) => s.includeLocalSource);
   const showLocal = (offline || hasDownloads) && includeLocal !== false;
   const totalSources = activeServers.length + (showLocal ? 1 : 0);
 
-  // Reset filter automatically if the chosen server is turned off or removed.
+  // Drop a filter whose server was turned off. Compare the whole key: splitting
+  // on `|` turned `https://host|user` into two fragments and reset every tap
+  // back to All sources.
   useEffect(() => {
     if (source === 'all') return;
-    if (source === 'local' && !showLocal) {
-      setSource('all');
+    if (source === 'local') {
+      if (!showLocal) setSource('all');
       return;
     }
-    const valid = serverKeysKey ? serverKeysKey.split('|') : [];
-    if (source !== 'local' && !valid.includes(source)) {
-      setSource('all');
-    }
-  }, [source, showLocal, serverKeysKey, setSource]);
+    const valid = activeKeysId ? activeKeysId.split(KEY_SEP) : [];
+    if (!valid.includes(source)) setSource('all');
+  }, [source, showLocal, activeKeysId, setSource]);
 
-  // Only show the bar when there is more than one source to filter between.
+  useEffect(() => {
+    const x = chipX.current[source];
+    if (x == null) return;
+    scrollRef.current?.scrollTo({ x: Math.max(0, x - spacing.lg), animated: !reduce });
+  }, [source, reduce, activeKeysId, showLocal]);
+
   if (totalSources <= 1) return null;
 
   return (
     <ScrollView
+      ref={scrollRef}
       horizontal
+      nestedScrollEnabled
+      keyboardShouldPersistTaps="handled"
       showsHorizontalScrollIndicator={false}
       style={styles.row}
+      pointerEvents="auto"
       contentContainerStyle={[
         styles.content,
         stylePaddingHorizontal != null ? { paddingHorizontal: stylePaddingHorizontal } : null,
       ]}
     >
-      <Pressable
-        accessibilityRole="button"
-        accessibilityState={{ selected: source === 'all' }}
+      <FilterChip
+        label={t('All sources')}
+        active={source === 'all'}
+        size="sm"
+        idleTextColor={colors.textSecondary}
+        onLayoutX={(x) => {
+          chipX.current.all = x;
+        }}
         onPress={() => {
           haptic('light');
           setSource('all');
         }}
-        style={[styles.chip, source === 'all' && styles.chipActive]}
-      >
-        <Text style={[styles.chipText, source === 'all' && styles.chipTextActive]}>
-          {t('All sources')}
-        </Text>
-      </Pressable>
+      />
 
       {activeServers.map((srv) => {
         const key = serverProfileKey(srv);
@@ -91,52 +108,52 @@ export function SourceFilterBar({ stylePaddingHorizontal }: { stylePaddingHorizo
         const status = serverStatus[key];
         const label = `${serverName(srv.serverType)} · ${srv.username}`;
         return (
-          <Pressable
+          <FilterChip
             key={key}
-            accessibilityRole="button"
-            accessibilityState={{ selected: active }}
+            label={label}
+            active={active}
+            size="sm"
+            maxWidth={180}
+            idleTextColor={colors.textSecondary}
+            onLayoutX={(x) => {
+              chipX.current[key] = x;
+            }}
+            leading={
+              <View
+                style={[
+                  styles.dot,
+                  { backgroundColor: active ? colors.onAccent : dotColor(status?.state) },
+                ]}
+              />
+            }
             onPress={() => {
               haptic('light');
               setSource(active ? 'all' : key);
             }}
-            style={[styles.chip, active && styles.chipActive]}
-          >
-            <View
-              style={[
-                styles.dot,
-                { backgroundColor: active ? colors.onAccent : dotColor(status?.state) },
-              ]}
-            />
-            <Text
-              style={[styles.chipText, active && styles.chipTextActive]}
-              numberOfLines={1}
-            >
-              {label}
-            </Text>
-          </Pressable>
+          />
         );
       })}
 
       {showLocal ? (
-        <Pressable
-          accessibilityRole="button"
-          accessibilityState={{ selected: source === 'local' }}
+        <FilterChip
+          label={t('On this device')}
+          active={source === 'local'}
+          size="sm"
+          idleTextColor={colors.textSecondary}
+          onLayoutX={(x) => {
+            chipX.current.local = x;
+          }}
           onPress={() => {
             haptic('light');
             setSource(source === 'local' ? 'all' : 'local');
           }}
-          style={[styles.chip, source === 'local' && styles.chipActive]}
-        >
-          <Text style={[styles.chipText, source === 'local' && styles.chipTextActive]}>
-            {t('On this device')}
-          </Text>
-        </Pressable>
+        />
       ) : null}
     </ScrollView>
   );
 }
 
-const styles = themed((colors) => ({
+const styles = themed(() => ({
   row: {
     flexGrow: 0,
     marginBottom: spacing.sm,
@@ -147,31 +164,9 @@ const styles = themed((colors) => ({
     gap: spacing.xs + 2,
     paddingHorizontal: spacing.lg,
   },
-  chip: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 6,
-    paddingVertical: 5,
-    paddingHorizontal: 12,
-    borderRadius: radius.pill,
-    backgroundColor: colors.cardHighlight,
-    maxWidth: 180,
-  },
-  chipActive: {
-    backgroundColor: colors.accent,
-  },
   dot: {
     width: 6,
     height: 6,
     borderRadius: 3,
-  },
-  chipText: {
-    color: colors.textSecondary,
-    fontSize: fontSize.xs,
-    fontWeight: '600',
-    flexShrink: 1,
-  },
-  chipTextActive: {
-    color: colors.onAccent,
   },
 }));
