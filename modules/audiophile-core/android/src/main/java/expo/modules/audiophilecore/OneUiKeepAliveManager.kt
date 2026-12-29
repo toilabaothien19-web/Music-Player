@@ -200,6 +200,11 @@ class OneUiKeepAliveManager(context: Context) {
     silentTrack = null
     silentTrackActive = false
     try {
+      track.setVolume(0.0f)
+    } catch (_: Throwable) {
+      // ignore
+    }
+    try {
       track.pause()
     } catch (_: Throwable) {
       // ignore

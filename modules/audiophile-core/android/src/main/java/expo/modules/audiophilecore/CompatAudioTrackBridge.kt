@@ -53,6 +53,13 @@ class CompatAudioTrackBridge {
 
   fun write(interleavedI32: IntArray): Int {
     val t = track ?: return -1
+    if (t.playState != AudioTrack.PLAYSTATE_PLAYING) {
+      try {
+        t.play()
+      } catch (_: Throwable) {
+        // ignore
+      }
+    }
     return if (encoding == AudioFormat.ENCODING_PCM_32BIT) {
       val bytes = ByteArray(interleavedI32.size * 4)
       var off = 0

@@ -10,6 +10,7 @@ import { requireOptionalNativeModule } from 'expo-modules-core';
 import { Platform } from 'react-native';
 import { create } from 'zustand';
 
+import { tg } from '@/i18n';
 import { getAudioRoute, subscribeAudioRoute } from '@/lib/audioRoute';
 import {
   findDevicePreset,
@@ -128,6 +129,8 @@ export interface DiagnosticsInfo {
   uacVersion: string;
   descriptorTree: string;
   feedbackHz: number;
+  feedbackOutliersRejected?: number;
+  rawFeedbackHex?: string;
   urbErrors: number;
   underruns: number;
   activeAltSetting: number | null;
@@ -867,7 +870,24 @@ export const useAudiophile = create<AudiophileState>((set, get) => ({
             get().syncActiveOutputDevice(true);
             get().refreshTelemetry();
             playbackBridgeHandlers.onDacDetached?.();
-          } else if (e.attached && !e.connected && get().autoSwitchUsbDac && e.dac) {
+          } else if (e.reason === 'replug_needed') {
+            try {
+              useToast.getState().show(
+                tg(
+                  'Unplug and replug your USB DAC once so Android USB HAL can detect it',
+                ),
+              );
+            } catch {
+              // ignore if toast store not ready
+            }
+            get().refreshTelemetry();
+          } else if (
+            e.attached &&
+            !e.connected &&
+            get().autoSwitchUsbDac &&
+            (get().outputMode === 'auto' || get().outputMode === 'usb_exclusive') &&
+            e.dac
+          ) {
             void get().connectDac(e.dac.vidPid);
           } else {
             set({ connectedDac: null });
@@ -907,12 +927,26 @@ export const useAudiophile = create<AudiophileState>((set, get) => ({
 
   setOutputMode: (mode) => {
     const prev = get().outputMode;
-    set({ outputMode: mode });
+    const leavingUsbExclusive =
+      get().connectedDac != null && mode !== 'auto' && mode !== 'usb_exclusive';
+    if (leavingUsbExclusive) {
+      set({ outputMode: mode, connectedDac: null });
+    } else {
+      set({ outputMode: mode });
+    }
     audiophileNative?.setOutputMode(mode);
     persistPrefs(get());
     get().refreshTelemetry();
     if (prev !== mode) {
-      playbackBridgeHandlers.onOutputRouteChanged?.('output_mode_changed');
+      if (leavingUsbExclusive) {
+        // Give the Linux kernel ~300ms to finish re-binding snd-usb-audio before
+        // DirectAudioTrackBridge queries USB audio output devices.
+        setTimeout(() => {
+          playbackBridgeHandlers.onOutputRouteChanged?.('output_mode_changed');
+        }, 300);
+      } else {
+        playbackBridgeHandlers.onOutputRouteChanged?.('output_mode_changed');
+      }
     }
   },
 

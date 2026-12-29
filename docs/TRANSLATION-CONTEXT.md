@@ -5,7 +5,7 @@
      `src/i18n/context.jsonc`, and where a string shows up is read off the
      code, so both are fixed at the source and this page follows. -->
 
-Every string the app can show, under the screen it shows up on. 1551 of them.
+Every string the app can show, under the screen it shows up on. 1554 of them.
 The second column is only filled in where the English is ambiguous on its own.
 If one tripped you up and the column is empty, that is worth telling us, and
 the answer goes into `src/i18n/context.jsonc` where the next translator of the
@@ -28,7 +28,10 @@ you are actually typing into, which is easier than reading it here.
 | --- | --- |
 | `Couldn't load the album.` | Error on the screen, with a Retry button |
 | `Disc {n}` | Heading over the songs of one disc of a multi-disc album. `{n}` is its number |
+| `Discover more` |  |
 | `More from {artist}` | Heading under an album: their other records. `{artist}` is the name |
+| `Similar albums` |  |
+| `Similar artists` | Related artists |
 
 ## Animated artwork url
 
@@ -2243,6 +2246,7 @@ you are actually typing into, which is easier than reading it here.
 | `Unexpected server response` |  |
 | `Unknown album` | Fallback when the file and the server have no album |
 | `Unknown artist` | Fallback when the file and the server have no artist |
+| `Unplug and replug your USB DAC once so Android USB HAL can detect it` |  |
 | `USB DAC disconnected. Playback paused.` |  |
 | `USB Exclusive Mode` |  |
 | `View` | Title of the menu that chooses how a collection is drawn, and the label of the button that opens it. A noun: what you are looking at, not the verb |

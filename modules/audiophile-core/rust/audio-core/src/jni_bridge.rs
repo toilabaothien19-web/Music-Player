@@ -772,6 +772,47 @@ mod android {
     ) {
         engine().reset_signal_stats();
     }
+
+    #[no_mangle]
+    pub extern "system" fn Java_expo_modules_audiophilecore_NativeAudioCore_nativeRebindKernelUsbDriver(
+        env: JNIEnv,
+        _class: JClass,
+        fd: jint,
+        interfaces: jni::objects::JIntArray,
+    ) -> jint {
+        if fd < 0 {
+            return 0;
+        }
+        let Ok(len) = env.get_array_length(&interfaces) else {
+            return 0;
+        };
+        if len <= 0 {
+            return 0;
+        }
+        let mut if_ids = vec![0i32; len as usize];
+        if env.get_int_array_region(&interfaces, 0, &mut if_ids).is_err() {
+            return 0;
+        }
+        let mut rebound: jint = 0;
+        for ifno in if_ids {
+            let mut cmd = crate::usb_ioctl::UsbDevFsIoctl {
+                ifno,
+                ioctl_code: crate::usb_ioctl::USBDEVFS_CONNECT as i32,
+                data: std::ptr::null_mut(),
+            };
+            let rc = unsafe {
+                libc::ioctl(
+                    fd,
+                    crate::usb_ioctl::USBDEVFS_IOCTL as _,
+                    &mut cmd as *mut crate::usb_ioctl::UsbDevFsIoctl,
+                )
+            };
+            if rc >= 0 {
+                rebound += 1;
+            }
+        }
+        rebound
+    }
 }
 
 #[cfg(target_os = "android")]

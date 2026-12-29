@@ -184,6 +184,13 @@ class DirectAudioTrackBridge(private val context: Context) {
   fun write(interleavedI32: IntArray): Int {
     val t = track ?: return -1
     val fmt = activeFormat ?: return -1
+    if (t.playState != AudioTrack.PLAYSTATE_PLAYING) {
+      try {
+        t.play()
+      } catch (_: Throwable) {
+        // ignore
+      }
+    }
     return when {
       fmt.encoding == AudioFormat.ENCODING_PCM_FLOAT -> {
         val floats = FloatArray(interleavedI32.size) { interleavedI32[it] / 2_147_483_648f }

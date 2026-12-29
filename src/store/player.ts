@@ -127,7 +127,16 @@ import {
   jukeboxSetVolume,
   jukeboxSyncUpcoming,
 } from './jukebox';
+import {
+  artistKeyOf,
+  buildCoOccurrenceMap,
+  buildDiverseMix,
+  genresOfSong,
+  scoreCandidateSong,
+  type MultiSignalContext,
+} from '@/lib/similarity';
 import { useLastPlayed } from './lastPlayed';
+import { useLibraryMirror } from './libraryMirror';
 import { offLocalNetwork, useNetworkType } from './networkType';
 import { useOfflineQueue } from './offlineQueue';
 import { usePlayCounts } from './playCounts';
@@ -137,6 +146,7 @@ import { isIncognito } from './incognito';
 import { ratingsReady, songsToShuffle, songWanted } from './ratings';
 import { activeArtworkEndpoint, scrobbleThresholdSec, useSettings, type TranscodeFormat } from './settings';
 import { cachedUriFor, cacheKeyFor, useSongCache } from './songCache';
+import { useSourceFilter } from './sourceFilter';
 import { useToast } from './toast';
 import {
   initUpnp,
@@ -469,7 +479,14 @@ function preservePauseForRouteChange(toastMsg?: string): void {
 registerAudiophilePlayerHandlers({
   onState: (e) => {
     if (!audiophileEventIsCurrent(e.playSeq)) return;
-    const posSec = Math.max(0, e.positionMs / 1000);
+    let posSec = Math.max(0, e.positionMs / 1000);
+    if (pendingSeek) {
+      if (Math.abs(posSec - pendingSeek.sec) < 1.5 || Date.now() - pendingSeek.at > 2000) {
+        pendingSeek = null;
+      } else {
+        posSec = pendingSeek.sec;
+      }
+    }
     const durSec = e.durationMs > 0 ? e.durationMs / 1000 : usePlayerStore.getState().durationSec;
     if (e.isPlaying) clearLoadWatch();
     usePlayerStore.setState({
@@ -2318,47 +2335,109 @@ async function genreCandidates(auth: SubsonicAuth, seed: Song): Promise<Song[]> 
  * Only the random tiers honour the library filter, because only `getRandomSongs`
  * takes a folder and a song does not say which library it came from (#39).
  */
-async function radioCandidates(auth: SubsonicAuth, seed: Song, have: Set<string>): Promise<Song[]> {
-  const picked: Song[] = [];
-  const seen = new Set(have);
-  const perArtist = new Map<string, number>();
-
-  /** Adds what fits from a pool, in random order and respecting the cap. */
-  const take = (songs: Song[]) => {
-    for (const s of dealt(songs)) {
-      if (picked.length >= BATCH_SIZE) return;
-      if (s.url || seen.has(s.id) || !songWanted(s, seed.artistId)) continue;
-      const artist = s.artistId ?? s.artist ?? '';
-      const n = perArtist.get(artist) ?? 0;
-      if (n >= MAX_PER_ARTIST) continue;
-      perArtist.set(artist, n + 1);
-      seen.add(s.id);
-      picked.push(s);
-    }
-  };
-
-  const affinity = await Promise.all([
+async function radioCandidates(
+  auth: SubsonicAuth,
+  seed: Song,
+  have: Set<string>,
+  prevArtistKey?: string,
+): Promise<Song[]> {
+  const [serverSimilar, similarArtistsSongs, seedTop, genreSongs, randomSongs] = await Promise.all([
     getSimilarSongs(auth, seed.id, 30).catch(() => [] as Song[]),
     similarArtistCandidates(auth, seed).catch(() => [] as Song[]),
     seed.artist
-      ? getTopSongs(auth, seed.artist, 20).catch(() => [] as Song[])
+      ? getTopSongs(auth, seed.artist, 12).catch(() => [] as Song[])
       : Promise.resolve([] as Song[]),
+    genreCandidates(auth, seed).catch(() => [] as Song[]),
+    getRandomSongs(50).catch(() => [] as Song[]),
   ]);
-  take(affinity.flat());
 
-  for (const tier of [() => genreCandidates(auth, seed), () => getRandomSongs(50)]) {
-    if (picked.length >= BATCH_SIZE) break;
+  const poolSeen = new Set<string>(have);
+  const rawCandidates: Song[] = [];
+  const addRaw = (songs: Song[]) => {
+    for (const s of songs) {
+      if (!s?.id || s.url || poolSeen.has(s.id) || !songWanted(s, seed.artistId)) continue;
+      poolSeen.add(s.id);
+      rawCandidates.push(s);
+    }
+  };
+
+  addRaw(serverSimilar);
+  addRaw(similarArtistsSongs);
+  addRaw(seedTop);
+  addRaw(genreSongs);
+  addRaw(randomSongs);
+
+  const seedKey = artistKeyOf(seed);
+  const nonSeedArtists = new Set(
+    rawCandidates.map((s) => artistKeyOf(s)).filter((k) => k && k !== seedKey),
+  );
+
+  // Pull Unified Local DB songs + playlist/favorites co-occurrence whenever
+  // server results are sparse or collapse to a single artist (e.g. Jellyfin).
+  const needsUnifiedBoost = rawCandidates.length < 12 || nonSeedArtists.size < 3;
+  let coOccurringArtistScores: Map<string, number> | undefined;
+  if (needsUnifiedBoost) {
     try {
-      take(await tier());
+      const source = useSourceFilter.getState().source;
+      const [unifiedSongs, playlistIdsMap] = await Promise.all([
+        useLibraryMirror.getState().getUnifiedSongs(source).catch(() => [] as Song[]),
+        useLibraryMirror.getState().playlistSongIds().catch(() => new Map<string, string[]>()),
+      ]);
+      const byId = new Map<string, Song>();
+      for (const s of unifiedSongs) {
+        if (s.id) byId.set(s.id, s);
+      }
+      const plLists: Song[][] = [];
+      for (const ids of playlistIdsMap.values()) {
+        const list: Song[] = [];
+        for (const id of ids) {
+          const s = byId.get(id);
+          if (s) list.push(s);
+        }
+        if (list.length > 0) plLists.push(list);
+      }
+      const starred = unifiedSongs.filter((s) => !!s.starred);
+      coOccurringArtistScores = buildCoOccurrenceMap(seedKey, plLists, starred);
+      addRaw(unifiedSongs);
     } catch {
-      continue; // this tier failed; the next one might work
+      // Unified DB optional fallback
     }
   }
+
+  const recentArtistKeys = new Set<string>();
+  for (const entry of usePlayHistory.getState().entries.slice(0, 40)) {
+    const k = artistKeyOf(entry.song);
+    if (k && k !== seedKey) recentArtistKeys.add(k);
+  }
+
+  const ctx: MultiSignalContext = {
+    seedArtistId: seed.artistId,
+    seedArtistName: seed.artist,
+    seedGenres: genresOfSong(seed),
+    seedYear: seed.year,
+    serverSimilarSongIds: new Set(serverSimilar.map((s) => s.id)),
+    coOccurringArtistScores,
+    recentArtistKeys,
+  };
+
+  const scored = rawCandidates.map((song) => ({
+    song,
+    score: scoreCandidateSong(song, ctx),
+  }));
+
+  const maxSeedRatio = Math.min(0.3, 2 / Math.max(1, BATCH_SIZE));
+  const picked = buildDiverseMix(scored, {
+    seedArtistId: seed.artistId,
+    seedArtistName: seed.artist,
+    targetCount: BATCH_SIZE,
+    maxSeedRatio,
+    maxPerOtherArtist: MAX_PER_ARTIST,
+    prevArtistKey,
+  });
+
   if (picked.length > 0) return picked;
 
-  // Nothing at all: on a library small or homogeneous enough, the per-artist
-  // cap can eat every candidate there was. A batch by one artist beats the mix
-  // going silent.
+  // Nothing at all: on a library small or homogeneous enough, fallback to random.
   const anything = await getRandomSongs(50).catch(() => [] as Song[]);
   return anything.filter((s) => !s.url && !have.has(s.id)).slice(0, BATCH_SIZE);
 }
@@ -2577,7 +2656,7 @@ async function fetchAutoplay(
     // The backup tiers (artist, genre) only in radio: normal autoplay
     // behaves as before.
     similar = radioMode
-      ? await radioCandidates(auth, seed, new Set([seed.id, ...queue.map((s) => s.id)]))
+      ? await radioCandidates(auth, seed, new Set([seed.id, ...queue.map((s) => s.id)]), artistKeyOf(last))
       : (await getSimilarSongs(auth, last.id, 20)).filter((s) => songWanted(s));
   } catch {
     return false; // without autoplay: playback will stop at the end, as before
@@ -5783,6 +5862,8 @@ export const usePlayerStore = create<PlayerState>((set, get) => ({
     // Like Spotify: past a few seconds, "previous" restarts the song. In
     // "always" mode (YouTube-style) it always goes to the previous track, no restart.
     if (useSettings.getState().previousButtonMode !== 'always' && positionSec > 3) {
+      pendingSeek = { sec: 0, at: Date.now() };
+      set({ positionSec: 0 });
       get().seekTo(0);
       return;
     }

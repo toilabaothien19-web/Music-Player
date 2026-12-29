@@ -1549,5 +1549,8 @@
   "ADPF hint session": "ADPF hint session",
   "One UI keep-alive": "One UI keep-alive",
   "Pre-cache next track": "Pre-cache next track",
-  "Download the next track in the queue in the background for instant gapless playback on unstable networks.": "Download the next track in the queue in the background for instant gapless playback on unstable networks."
+  "Download the next track in the queue in the background for instant gapless playback on unstable networks.": "Download the next track in the queue in the background for instant gapless playback on unstable networks.",
+  "Unplug and replug your USB DAC once so Android USB HAL can detect it": "Unplug and replug your USB DAC once so Android USB HAL can detect it",
+  "Similar albums": "Similar albums",
+  "Discover more": "Discover more"
 }

@@ -129,6 +129,7 @@ pub const USBDEVFS_IOCTL: u64 = ioc(
     size_of::<UsbDevFsIoctl>(),
 );
 pub const USBDEVFS_DISCONNECT: u64 = ioc(IOC_NONE, USBDEVFS_MAGIC, 22, 0);
+pub const USBDEVFS_CONNECT: u64 = ioc(IOC_NONE, USBDEVFS_MAGIC, 23, 0);
 
 /// Converts dB attenuation (e.g. `-20.0`) into UAC signed 8.8 fixed-point (`1/256 dB`).
 pub fn db_to_uac_volume_i16(db: f32) -> i16 {
@@ -162,6 +163,7 @@ mod tests {
         assert_eq!(USBDEVFS_CLAIMINTERFACE, 0x8004_550F);
         assert_eq!(USBDEVFS_IOCTL, 0xC010_5512);
         assert_eq!(USBDEVFS_DISCONNECT, 0x0000_5516);
+        assert_eq!(USBDEVFS_CONNECT, 0x0000_5517);
     }
 
     #[test]

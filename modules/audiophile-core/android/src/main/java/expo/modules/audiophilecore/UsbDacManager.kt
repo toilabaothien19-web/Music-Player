@@ -10,7 +10,11 @@ import android.hardware.usb.UsbDevice
 import android.hardware.usb.UsbDeviceConnection
 import android.hardware.usb.UsbInterface
 import android.hardware.usb.UsbManager
+import android.media.AudioDeviceInfo
+import android.media.AudioManager
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import org.json.JSONObject
 
 /**
@@ -293,9 +297,16 @@ class UsbDacManager(
     onComplete(info, null)
   }
 
-  fun disconnect() {
+  fun isConnected(): Boolean = activeConnection != null
+
+  fun disconnect(expectHalRebind: Boolean = false) {
     val dev = activeDevice
     if (NativeAudioCore.isLoaded) {
+      try {
+        NativeAudioCore.nativeStop()
+      } catch (_: Throwable) {
+        // ignore
+      }
       try {
         NativeAudioCore.nativeDetachUsbDac()
       } catch (_: Throwable) {
@@ -306,10 +317,37 @@ class UsbDacManager(
     releaseConnection()
     if (dev != null) {
       onDacEvent(true, false, deviceToMap(dev, false), "disconnected")
+      if (expectHalRebind) {
+        checkUsbAudioHalAvailableAfterRelease(dev, 550L)
+      }
+    }
+  }
+
+  private fun checkUsbAudioHalAvailableAfterRelease(device: UsbDevice, delayMs: Long) {
+    try {
+      Handler(Looper.getMainLooper()).postDelayed({
+        try {
+          if (activeConnection != null) return@postDelayed
+          val am = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return@postDelayed
+          val outputs = am.getDevices(AudioManager.GET_DEVICES_OUTPUTS)
+          val hasUsbAudio = outputs.any {
+            it.type == AudioDeviceInfo.TYPE_USB_DEVICE ||
+              it.type == AudioDeviceInfo.TYPE_USB_HEADSET
+          }
+          if (!hasUsbAudio) {
+            onDacEvent(true, false, deviceToMap(device, false), "replug_needed")
+          }
+        } catch (_: Throwable) {
+          // ignore
+        }
+      }, delayMs)
+    } catch (_: Throwable) {
+      // ignore
     }
   }
 
   private fun releaseClaimed(conn: UsbDeviceConnection) {
+    val ifIds = claimedInterfaces.map { it.id }.distinct().toIntArray()
     for (iface in claimedInterfaces) {
       try {
         conn.releaseInterface(iface)
@@ -318,6 +356,13 @@ class UsbDacManager(
       }
     }
     claimedInterfaces.clear()
+    if (ifIds.isNotEmpty() && NativeAudioCore.isLoaded) {
+      try {
+        NativeAudioCore.nativeRebindKernelUsbDriver(conn.fileDescriptor, ifIds)
+      } catch (_: Throwable) {
+        // ignore
+      }
+    }
     try {
       conn.close()
     } catch (_: Throwable) {

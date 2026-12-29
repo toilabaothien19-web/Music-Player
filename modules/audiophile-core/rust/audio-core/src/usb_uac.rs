@@ -770,14 +770,13 @@ pub fn parse_uac2_clock_range_response(buf: &[u8]) -> (Vec<u32>, Vec<ClockRateRa
 
 /// Decodes UAC2 16.16 fixed-point asynchronous feedback endpoint value into sample rate (Hz).
 ///
-/// For USB High-Speed, `bInterval` = 1 corresponds to 1 microframe (8000 packets/sec).
-/// In general, `packets_per_sec = 8000 / 2^(bInterval - 1)`.
-pub fn decode_feedback_uac2_16_16(bytes: [u8; 4], b_interval: u8) -> f64 {
+/// Per USB 2.0 §5.12.4.2 / UAC2 High-Speed (and Linux `sound/usb/endpoint.c`), the 16.16 value
+/// on an Asynchronous Feedback EP is always expressed as samples per 125 µs microframe
+/// (8000 microframes/sec). `bInterval` only controls the host polling period and must NOT
+/// divide the rate value.
+pub fn decode_feedback_uac2_16_16(bytes: [u8; 4], _b_interval: u8) -> f64 {
     let raw = u32::from_le_bytes(bytes);
-    let samples_per_packet = (raw as f64) / 65_536.0;
-    let shift = b_interval.saturating_sub(1).min(6) as u32;
-    let packets_per_sec = 8_000.0 / ((1u32 << shift) as f64);
-    samples_per_packet * packets_per_sec
+    (raw as f64 / 65_536.0) * 8_000.0
 }
 
 /// Decodes UAC1 10.14 fixed-point asynchronous feedback endpoint value into sample rate (Hz).
@@ -1019,15 +1018,21 @@ mod tests {
 
     #[test]
     fn decodes_uac2_16_16_and_uac1_10_14_feedback_accurately() {
-        // UAC2 HS bInterval=1 -> 8000 microframes/sec
+        // UAC2 HS 16.16 feedback is always samples per 125us microframe (8000/s)
+        // regardless of bInterval (USB 2.0 §5.12.4.2 / Linux sound/usb/endpoint.c).
         for &rate in &[44_100u32, 48_000, 96_000, 192_000, 384_000] {
             let q16 = ((rate as f64 / 8_000.0) * 65_536.0).round() as u32;
-            let decoded = decode_feedback_uac2_16_16(q16.to_le_bytes(), 1);
-            assert!(
-                (decoded - rate as f64).abs() < 0.25,
-                "UAC2 rate {rate} decoded as {decoded}"
-            );
+            for &b_interval in &[1u8, 2, 4] {
+                let decoded = decode_feedback_uac2_16_16(q16.to_le_bytes(), b_interval);
+                assert!(
+                    (decoded - rate as f64).abs() < 0.25,
+                    "UAC2 rate {rate} @ bInterval={b_interval} decoded as {decoded}"
+                );
+            }
         }
+        // Explicit regression check: 96 kHz (12 << 16) with bInterval=4 (e.g. FIIO QX13)
+        let q16_96k = 12u32 << 16;
+        assert!((decode_feedback_uac2_16_16(q16_96k.to_le_bytes(), 4) - 96_000.0).abs() < 1e-6);
 
         // UAC1 FS -> 1000 frames/sec
         for &rate in &[44_100u32, 48_000, 96_000] {

@@ -277,6 +277,14 @@ class AudiophileCoreModule : Module() {
     }
 
     Function("setOutputMode") { mode: String ->
+      val leaveUsbExclusive = mode != "auto" && mode != "usb_exclusive"
+      if (leaveUsbExclusive && usbManager?.isConnected() == true) {
+        try {
+          usbManager?.disconnect(expectHalRebind = (mode == "android_direct"))
+        } catch (_: Throwable) {
+          // ignore
+        }
+      }
       if (NativeAudioCore.isLoaded) {
         NativeAudioCore.nativeSetOutputMode(mode)
       }

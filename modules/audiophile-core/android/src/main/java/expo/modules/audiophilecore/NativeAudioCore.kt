@@ -253,4 +253,5 @@ object NativeAudioCore {
   @JvmStatic external fun nativeReadAudioTags(path: String): String
   @JvmStatic external fun nativeWriteAudioTags(path: String, payloadJson: String): String
   @JvmStatic external fun nativeSaveSiblingLrc(audioPath: String, lrcText: String): String
+  @JvmStatic external fun nativeRebindKernelUsbDriver(fd: Int, interfaces: IntArray): Int
 }

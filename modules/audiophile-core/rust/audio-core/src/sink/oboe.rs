@@ -135,6 +135,7 @@ pub struct OboeSink {
     underruns: u64,
     #[cfg(target_os = "android")]
     opensl_bridge_active: bool,
+    paused: bool,
 }
 
 unsafe impl Send for OboeSink {}
@@ -154,6 +155,7 @@ impl OboeSink {
             underruns: 0,
             #[cfg(target_os = "android")]
             opensl_bridge_active: false,
+            paused: false,
         }
     }
 
@@ -204,6 +206,7 @@ impl OboeSink {
             let actual_rate = (vt.get_sample_rate)(stream) as u32;
             self.aaudio_stream = stream;
             self.active_backend = ActiveOboeBackend::Aaudio;
+            self.paused = false;
             self.sample_rate = if actual_rate > 0 {
                 actual_rate
             } else {
@@ -219,6 +222,7 @@ impl OboeSink {
                 is_raw_dsd: false,
                 is_dop: false,
                 is_bit_perfect: cfg.bit_perfect && self.sample_rate == cfg.sample_rate,
+                system_mixer_bypassed: false,
                 backend_label: "AAudio (Oboe)".to_string(),
                 device_name: None,
             })
@@ -257,6 +261,7 @@ impl OboeSink {
                 is_raw_dsd: false,
                 is_dop: false,
                 is_bit_perfect: false,
+                system_mixer_bypassed: false,
                 backend_label: "OpenSL ES (Oboe)".to_string(),
                 device_name: None,
             })
@@ -303,6 +308,10 @@ impl AudioSink for OboeSink {
                         return Err("AAudio stream closed".to_string());
                     }
                     let vt = self.aaudio.as_ref().unwrap();
+                    if self.paused {
+                        let _ = (vt.request_start)(self.aaudio_stream);
+                        self.paused = false;
+                    }
                     let timeout_ns = 100_000_000i64; // 100ms
                     let written = if self.bit_depth <= 16 {
                         let pcm16: Vec<i16> =
@@ -350,6 +359,7 @@ impl AudioSink for OboeSink {
     fn pause(&mut self) {
         match self.active_backend {
             ActiveOboeBackend::Aaudio => {
+                self.paused = true;
                 #[cfg(target_os = "android")]
                 unsafe {
                     if !self.aaudio_stream.is_null() {
