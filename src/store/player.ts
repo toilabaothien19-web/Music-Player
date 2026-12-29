@@ -768,11 +768,13 @@ export function localSourceFor(song: Song): string | undefined {
  * to the original. `always` is for when there is no stream to compare with.
  */
 function cachedSourceFor(song: Song, always: boolean): string | undefined {
-  const cached = cachedUriFor(song)
-    ? Object.values(useSongCache.getState().entries).find((e) => e.uri === cachedUriFor(song))
+  const cachedUri = cachedUriFor(song);
+  const cached = cachedUri
+    ? Object.values(useSongCache.getState().entries).find((e) => e.uri === cachedUri)
     : undefined;
   if (!cached) return undefined;
   if (always || !cached.bitRate) return cached.uri;
+  if (audiophileActive || shouldUseAudiophileEngine()) return undefined;
   const { bitRate } = streamTargetFor(song);
   return bitRate > 0 && cached.bitRate >= bitRate ? cached.uri : undefined;
 }
@@ -4064,6 +4066,7 @@ function onStatus(status: AudioStatus, live = false) {
   }
   noteEpisodeBeat(status, prev.isPlaying && !status.playing);
   maybeScrobbleThreshold(positionSec, status.playing);
+  maybePrecacheNext(positionSec, nextDurationSec, status.playing);
   maybeDetectStall(intendPlay, buffering, positionSec);
   // Queue sync with the server.
   if (status.playing) {

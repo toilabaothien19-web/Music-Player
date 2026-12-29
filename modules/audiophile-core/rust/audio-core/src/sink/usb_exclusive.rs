@@ -1359,8 +1359,3 @@ mod tests {
         assert!(max_frames * ch * subslot <= max_pkt);
     }
 }
-
-ax_frames * ch * subslot <= max_pkt);
-    }
-}
-

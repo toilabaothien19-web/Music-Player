@@ -124,9 +124,10 @@ function plain(song: Song): Song {
 
 async function fetchOne(song: Song, target: Target): Promise<void> {
   const { auth, offline, resolveAuthFor } = useAuthStore.getState();
-  if (!auth || offline || !useSettings.getState().songCache || !cacheable(song)) return;
+  const { songCache, precacheNextTrack, downloadWifiOnly } = useSettings.getState();
+  if (!auth || offline || (!songCache && !precacheNextTrack) || !cacheable(song)) return;
   // Silently, unlike a download: nobody asked for this one.
-  if (useSettings.getState().downloadWifiOnly && useNetworkType.getState().cellular) return;
+  if (downloadWifiOnly && useNetworkType.getState().cellular) return;
   if (freeBytes() < MIN_FREE_BYTES) return;
   const targetAuth = song._serverKey ? (resolveAuthFor(song._serverKey) ?? auth) : auth;
   const dir = songCacheDir(targetAuth);
@@ -136,7 +137,9 @@ async function fetchOne(song: Song, target: Target): Promise<void> {
   await FileSystem.makeDirectoryAsync(`${dir}files/`, { intermediates: true }).catch(() => {});
   const file = `${dir}files/${hashKey(entryKey)}.${ext}`;
   try {
-    const res = await FileSystem.downloadAsync(url, file);
+    const reqHeaders = streamHeaders(targetAuth);
+    const opts = Object.keys(reqHeaders).length > 0 ? { headers: reqHeaders } : undefined;
+    const res = await FileSystem.downloadAsync(url, file, opts);
     netTally('stream.view (cache)', Number(header(res.headers, 'content-length')) || 0);
     if (res.status !== 200 || isErrorBody(res.headers)) throw new Error(`HTTP ${res.status}`);
     // Measured rather than taken from the header: a copy cut short would be

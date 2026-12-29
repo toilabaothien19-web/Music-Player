@@ -421,6 +421,8 @@ pub fn parse_usb_descriptors(raw: &[u8]) -> Result<UsbAudioDescriptor, String> {
                             rate_ranges: Vec::new(),
                             out_endpoint: None,
                             feedback_endpoint: None,
+                            implicit_feedback_interface: None,
+                            implicit_feedback_bpf: 0,
                         });
                         cur_as_idx = Some(idx);
                     } else {

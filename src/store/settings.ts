@@ -1625,6 +1625,7 @@ const DEFAULTS = {
   streamLosslessOnly: false,
   downloadLosslessOnly: false,
   songCache: false,
+  precacheNextTrack: true,
   songCacheLimitGb: 4,
   // The phone's, until one is picked and saved (see LANG_KEY).
   language: (matchLanguage(systemLocale(), LANGUAGES.map((l) => l.code)) ?? 'en') as Language,

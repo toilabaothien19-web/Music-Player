@@ -89,6 +89,7 @@ export interface SignalPathInfo {
   isRawDsd: boolean;
   feedbackHz: number;
   feedbackRateHz: number;
+  feedbackStale?: boolean;
   hardwareVolumeDb: number;
   urbErrors: number;
   underruns: number;
@@ -117,6 +118,8 @@ export interface BatteryDiagnosticsInfo {
   foregroundServiceActive: boolean;
   wakeLockActive: boolean;
   androidSdkInt: number;
+  adpfSessionActive?: boolean;
+  silentKeepAliveActive?: boolean;
 }
 
 export interface DiagnosticsInfo {
@@ -854,6 +857,10 @@ export const useAudiophile = create<AudiophileState>((set, get) => ({
             get().detectDacs();
             get().syncActiveOutputDevice(true);
             get().refreshTelemetry();
+            const curMode = get().outputMode;
+            if (get().autoSwitchUsbDac && (curMode === 'auto' || curMode === 'usb_exclusive')) {
+              playbackBridgeHandlers.onOutputRouteChanged?.('dac_connected');
+            }
           } else if (e.reason === 'detached') {
             set({ connectedDac: null });
             get().detectDacs();
@@ -899,10 +906,14 @@ export const useAudiophile = create<AudiophileState>((set, get) => ({
   },
 
   setOutputMode: (mode) => {
+    const prev = get().outputMode;
     set({ outputMode: mode });
     audiophileNative?.setOutputMode(mode);
     persistPrefs(get());
     get().refreshTelemetry();
+    if (prev !== mode) {
+      playbackBridgeHandlers.onOutputRouteChanged?.('output_mode_changed');
+    }
   },
 
   setAutoSwitchUsbDac: (on) => {

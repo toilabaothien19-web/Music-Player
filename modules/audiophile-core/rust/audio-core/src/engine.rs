@@ -1421,6 +1421,9 @@ impl AudioEngine {
                 }
 
                 sink.close();
+                if tid_reported {
+                    notify_playback_thread(0, false);
+                }
                 pb_playing.store(false, Ordering::SeqCst);
             })
             .expect("Failed to spawn playback thread");

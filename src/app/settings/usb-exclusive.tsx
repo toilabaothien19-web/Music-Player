@@ -109,6 +109,8 @@ export default function UsbExclusiveScreen() {
   const setDelayedUsbLink = useAudiophile((s) => s.setDelayedUsbLink);
   const usbPromptWhenClosed = useAudiophile((s) => s.usbPromptWhenClosed);
   const setUsbPromptWhenClosed = useAudiophile((s) => s.setUsbPromptWhenClosed);
+  const oneUiKeepAliveEnabled = useAudiophile((s) => s.oneUiKeepAliveEnabled);
+  const setOneUiKeepAliveEnabled = useAudiophile((s) => s.setOneUiKeepAliveEnabled);
   const testToneEnabled = useAudiophile((s) => s.testToneEnabled);
   const toggleTestTone = useAudiophile((s) => s.toggleTestTone);
   const resetSignalStats = useAudiophile((s) => s.resetSignalStats);
