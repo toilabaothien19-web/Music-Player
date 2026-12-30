@@ -1,4 +1,4 @@
-/** Unit tests for Japanese Romaji (offline Kana + online dt=rm + cache + Kanji safety) and lyrics quality scoring. */
+/** Unit tests for Japanese Romaji (offline Kana + online dt=rm with ||| delimiter, binary-split fallback, v2 cache & Kanji safety) and lyrics quality scoring. */
 import assert from 'node:assert/strict';
 import { beforeEach, describe, it } from 'node:test';
 
@@ -11,6 +11,7 @@ import {
   kanaToRomaji,
   parseGoogleRomajiResponse,
   resolveLyricsRomaji,
+  ROMAJI_CACHE_VERSION,
   romajiCacheKey,
   safeOfflineRomaji,
   type RomajiCacheStorage,
@@ -60,42 +61,58 @@ describe('japaneseRomaji', () => {
     assert.equal(safeOfflineRomaji(''), undefined);
   });
 
-  it('parses Google Translate dt=rm multi-line payloads cleanly and drops leaked Kanji/Kana', () => {
-    const payload = [
+  it('namespaces cache keys with v2 version prefix to bypass stale v1 entries', () => {
+    const key = romajiCacheKey('track-1', ['行く先が正しいかどうかも']);
+    assert.ok(key.startsWith(`${ROMAJI_CACHE_VERSION}_track-1_`));
+    assert.equal(ROMAJI_CACHE_VERSION, 'v2');
+  });
+
+  it('splits accurately when Google dt=rm collapses all newlines but preserves ||| delimiter', () => {
+    const collapsedNewlines = [
       [
         [
           null,
           null,
           null,
-          'Iku saki ga tadashii ka dou ka mo\nInochi no kachi wa douka shite iku\n行ku先ga正shii',
+          'Iku saki ga tadashii ka dou ka mo ||| Inochi no kachi wa douka shite iku ||| 行ku先ga正shii',
         ],
       ],
     ];
-    assert.deepEqual(parseGoogleRomajiResponse(payload, 3), [
-      'Iku saki ga tadashii ka dou ka mo',
-      'Inochi no kachi wa douka shite iku',
-      undefined,
-    ]);
-
-    const splitEntries = [
+    assert.deepEqual(
+      parseGoogleRomajiResponse(collapsedNewlines, 3, [
+        '行く先が正しいかどうかも',
+        '命の価値はどうかしていく',
+        '行く先が正しい',
+      ]),
       [
-        [null, null, null, 'Iku saki ga tadashii ka dou ka mo\n'],
-        [null, null, null, 'Inochi no kachi wa douka shite iku'],
+        'Iku saki ga tadashii ka dou ka mo',
+        'Inochi no kachi wa douka shite iku',
+        undefined,
       ],
+    );
+
+    // Mismatched response without ||| or \n must return null (never dump into line 0)
+    const strippedDelimiters = [
+      [[null, null, null, 'Iku saki ga tadashii ka dou ka mo Inochi no kachi wa douka shite iku']],
     ];
-    assert.deepEqual(parseGoogleRomajiResponse(splitEntries, 2), [
-      'Iku saki ga tadashii ka dou ka mo',
-      'Inochi no kachi wa douka shite iku',
-    ]);
+    assert.equal(parseGoogleRomajiResponse(strippedDelimiters, 2), null);
   });
 
-  it('chunks long lyrics while preserving original indices', () => {
+  it('drops abnormally long (> 8x source) Romaji outputs', () => {
+    const payload = [
+      [[null, null, null, 'Iku saki ga tadashii ka dou ka mo Inochi no kachi wa douka shite iku']],
+    ];
+    assert.deepEqual(parseGoogleRomajiResponse(payload, 1, ['光']), [undefined]);
+  });
+
+  it('chunks long lyrics accounting for ||| separator length while preserving original indices', () => {
     const items = [
       { index: 0, text: 'あ'.repeat(10) },
       { index: 2, text: 'い'.repeat(10) },
       { index: 5, text: 'う'.repeat(10) },
     ];
-    const chunks = chunkRomajiLines(items, 21);
+    // LINE_SEP is '\n ||| \n' (length 7): 10 + 7 + 10 = 27 fits in 28, third overflows
+    const chunks = chunkRomajiLines(items, 28);
     assert.equal(chunks.length, 2);
     assert.deepEqual(
       chunks[0].map((c) => c.index),
@@ -107,14 +124,60 @@ describe('japaneseRomaji', () => {
     );
   });
 
-  it('fetches online once, persists to disk & memory cache, and keeps existing translations untouched', async () => {
+  it('binary-splits automatically when Google strips ||| and never dumps whole song into line 0', async () => {
+    const storage = createMemoryStorage();
+    const lineMap: Record<string, string> = {
+      '行く先が正しいかどうかも': 'Iku saki ga tadashii ka dou ka mo',
+      '命の価値はどうかしていく': 'Inochi no kachi wa douka shite iku',
+      '夜明け前の光': 'Yoake mae no hikari',
+      '走り出す風': 'Hashiridasu kaze',
+    };
+    const queries: string[] = [];
+    const mockFetch: typeof fetch = async (input) => {
+      const url = new URL(String(input));
+      const q = url.searchParams.get('q') ?? '';
+      queries.push(q);
+      const parts = q.split(/\s*\|\|\|\s*/).map((p) => p.trim());
+      if (parts.length > 1) {
+        // Simulate Google stripping BOTH newlines AND ||| delimiters on multi-line batches.
+        const merged = parts.map((p) => lineMap[p] ?? '').join(' ');
+        return new Response(JSON.stringify([[[null, null, null, merged]]]), { status: 200 });
+      }
+      const rom = lineMap[parts[0]] ?? '';
+      return new Response(JSON.stringify([[[null, null, null, rom]]]), { status: 200 });
+    };
+
+    const lines = [
+      { value: '行く先が正しいかどうかも' },
+      { value: '命の価値はどうかしていく' },
+      { value: '夜明け前の光' },
+      { value: '走り出す風' },
+    ];
+
+    const res = await resolveLyricsRomaji({
+      songId: 'split-track',
+      lines,
+      storage,
+      fetchImpl: mockFetch,
+    });
+    // Must have split from 4 -> 2+2 -> 1+1+1+1 = 7 requests total
+    assert.equal(queries.length, 7);
+    assert.deepEqual(res, [
+      'Iku saki ga tadashii ka dou ka mo',
+      'Inochi no kachi wa douka shite iku',
+      'Yoake mae no hikari',
+      'Hashiridasu kaze',
+    ]);
+  });
+
+  it('fetches online once with ||| delimiter, persists to v2 cache, and keeps existing translations untouched', async () => {
     const storage = createMemoryStorage();
     let fetchCalls = 0;
     const mockFetch: typeof fetch = async (input) => {
       fetchCalls++;
-      const url = String(input);
-      assert.ok(url.includes('translate.googleapis.com/translate_a/single'));
-      assert.ok(url.includes('dt=rm'));
+      const url = new URL(String(input));
+      assert.ok(url.toString().includes('translate.googleapis.com/translate_a/single'));
+      assert.ok(url.searchParams.get('q')?.includes('|||'));
       return new Response(
         JSON.stringify([
           [
@@ -122,7 +185,7 @@ describe('japaneseRomaji', () => {
               null,
               null,
               null,
-              'Iku saki ga tadashii ka dou ka mo\nInochi no kachi wa douka shite iku',
+              'Iku saki ga tadashii ka dou ka mo ||| Inochi no kachi wa douka shite iku',
             ],
           ],
         ]),

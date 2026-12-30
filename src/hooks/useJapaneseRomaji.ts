@@ -11,17 +11,24 @@ import {
   getInitialRomajiLines,
   hasJapaneseKanji,
   resolveLyricsRomaji,
+  ROMAJI_CACHE_VERSION,
   romajiCacheKey,
   type RomajiCacheStorage,
 } from '@/lib/japaneseRomaji';
 
 const ROMAJI_CACHE_DIR =
-  (FileSystem.documentDirectory ?? FileSystem.cacheDirectory ?? '') + 'romaji-cache/';
+  (FileSystem.documentDirectory ?? FileSystem.cacheDirectory ?? '') +
+  `romaji-cache/${ROMAJI_CACHE_VERSION}/`;
 
 let dirReady = false;
 
 async function ensureCacheDir(): Promise<boolean> {
-  if (!ROMAJI_CACHE_DIR || ROMAJI_CACHE_DIR === 'romaji-cache/') return false;
+  if (
+    !ROMAJI_CACHE_DIR ||
+    ROMAJI_CACHE_DIR === `romaji-cache/${ROMAJI_CACHE_VERSION}/`
+  ) {
+    return false;
+  }
   if (dirReady) return true;
   try {
     await FileSystem.makeDirectoryAsync(ROMAJI_CACHE_DIR, { intermediates: true });

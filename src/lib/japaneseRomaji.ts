@@ -302,7 +302,14 @@ function setMemoryCache(key: string, value: (string | undefined)[]): void {
   }
 }
 
-/** Deterministic FNV-1a 32-bit hex hash combining songId and lyric lines. */
+export const ROMAJI_CACHE_VERSION = 'v2';
+const LINE_SEP = '\n ||| \n';
+const LINE_SEP_SPLIT_RE = /\s*\|\|\|\s*/;
+const MAX_CONCURRENCY = 4;
+const MAX_LENGTH_RATIO = 8;
+const MIN_LENGTH_GUARD = 24;
+
+/** Deterministic FNV-1a 32-bit hex hash combining version, songId, and lyric lines. */
 export function romajiCacheKey(songId: string, lines: readonly string[]): string {
   const safeId = (songId || 'unknown').replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 64);
   const text = lines.join('\n');
@@ -311,7 +318,7 @@ export function romajiCacheKey(songId: string, lines: readonly string[]): string
     hash ^= text.charCodeAt(i);
     hash = Math.imul(hash, 0x01000193);
   }
-  return `${safeId}_${(hash >>> 0).toString(16).padStart(8, '0')}`;
+  return `${ROMAJI_CACHE_VERSION}_${safeId}_${(hash >>> 0).toString(16).padStart(8, '0')}`;
 }
 
 export interface RomajiChunkItem {
@@ -319,7 +326,7 @@ export interface RomajiChunkItem {
   text: string;
 }
 
-/** Groups indexed lines into chunks whose newline-joined length stays <= `maxChars`. */
+/** Groups indexed lines into chunks whose separator-joined length stays <= `maxChars`. */
 export function chunkRomajiLines(
   items: readonly RomajiChunkItem[],
   maxChars = DEFAULT_MAX_CHUNK_CHARS,
@@ -330,7 +337,8 @@ export function chunkRomajiLines(
   let currentLen = 0;
 
   for (const item of items) {
-    const addLen = current.length === 0 ? item.text.length : item.text.length + 1;
+    const addLen =
+      current.length === 0 ? item.text.length : item.text.length + LINE_SEP.length;
     if (current.length > 0 && currentLen + addLen > limit) {
       chunks.push(current);
       current = [item];
@@ -344,27 +352,40 @@ export function chunkRomajiLines(
   return chunks;
 }
 
-function sanitizeRomajiOutput(raw: string | null | undefined): string | undefined {
+function sanitizeRomajiOutput(
+  raw: string | null | undefined,
+  sourceLine?: string,
+): string | undefined {
   if (typeof raw !== 'string') return undefined;
   const cleaned = raw.replace(/\s+/g, ' ').trim();
   if (!cleaned) return undefined;
   if (hasJapaneseKanji(cleaned) || hasJapaneseKana(cleaned)) return undefined;
+  if (sourceLine !== undefined) {
+    const srcLen = sourceLine.replace(/\s+/g, '').length;
+    const maxLen = Math.max(MIN_LENGTH_GUARD, srcLen * MAX_LENGTH_RATIO);
+    if (srcLen > 0 && cleaned.length > maxLen) return undefined;
+  }
   return cleaned;
 }
 
 /**
  * Parses Google Translate `translate_a/single?...&dt=rm` JSON payloads into
- * per-line Romaji strings aligned with `expectedCount`. Any empty line or line
- * still containing Kanji/Kana becomes `undefined`.
+ * per-line Romaji strings aligned 1-1 with `expectedCount`.
+ *
+ * Returns `null` when the parsed line count does not match `expectedCount`
+ * (so callers can trigger a binary-split fallback rather than dumping the
+ * entire song into line 0). Any empty line, leftover Kanji/Kana, or line with
+ * abnormal length (> 8x source) becomes `undefined`.
  */
 export function parseGoogleRomajiResponse(
   payload: unknown,
   expectedCount: number,
-): (string | undefined)[] {
-  const empty = (): (string | undefined)[] => Array.from({ length: expectedCount }, () => undefined);
-  if (expectedCount <= 0 || !Array.isArray(payload)) return empty();
+  sourceLines?: readonly string[],
+): (string | undefined)[] | null {
+  if (expectedCount <= 0) return [];
+  if (!Array.isArray(payload)) return null;
   const segments = payload[0];
-  if (!Array.isArray(segments) || segments.length === 0) return empty();
+  if (!Array.isArray(segments) || segments.length === 0) return null;
 
   const rawEntries: string[] = [];
   for (const entry of segments) {
@@ -372,21 +393,29 @@ export function parseGoogleRomajiResponse(
       rawEntries.push(entry[3]);
     }
   }
-  if (rawEntries.length === 0) return empty();
+  if (rawEntries.length === 0) return null;
 
   const joined = rawEntries.join('');
+  if (expectedCount === 1) {
+    return [sanitizeRomajiOutput(joined.replace(LINE_SEP_SPLIT_RE, ' '), sourceLines?.[0])];
+  }
+
   let parts: string[];
-  if (joined.includes('\n')) {
+  if (joined.includes('|||')) {
+    parts = joined.split(LINE_SEP_SPLIT_RE);
+  } else if (joined.includes('\n')) {
     parts = joined.split(/\r?\n/);
   } else if (rawEntries.length === expectedCount) {
     parts = rawEntries;
-  } else if (expectedCount === 1) {
-    parts = [joined];
   } else {
-    parts = rawEntries;
+    return null;
   }
 
-  return Array.from({ length: expectedCount }, (_, i) => sanitizeRomajiOutput(parts[i]));
+  if (parts.length !== expectedCount) {
+    return null;
+  }
+
+  return parts.map((part, i) => sanitizeRomajiOutput(part, sourceLines?.[i]));
 }
 
 function maskTranslations(
@@ -397,7 +426,7 @@ function maskTranslations(
     if (line.translation) return undefined;
     const candidate = cached[i];
     if (typeof candidate === 'string') {
-      return sanitizeRomajiOutput(candidate);
+      return sanitizeRomajiOutput(candidate, line.value);
     }
     return safeOfflineRomaji(line.value);
   });
@@ -421,12 +450,43 @@ export function getInitialRomajiLines(
   return lines.map((l) => (l.translation ? undefined : safeOfflineRomaji(l.value)));
 }
 
+function createConcurrencyLimiter(limit: number) {
+  let active = 0;
+  const queue: (() => void)[] = [];
+
+  const next = () => {
+    active--;
+    const wake = queue.shift();
+    if (wake) wake();
+  };
+
+  return async function run<T>(task: () => Promise<T>): Promise<T> {
+    if (active >= limit) {
+      await new Promise<void>((resolve) => {
+        queue.push(resolve);
+      });
+    }
+    active++;
+    try {
+      return await task();
+    } finally {
+      next();
+    }
+  };
+}
+
+type FetchChunkResult =
+  | { kind: 'ok'; values: (string | undefined)[] }
+  | { kind: 'mismatch' }
+  | { kind: 'error' };
+
 async function fetchRomajiChunk(
   chunk: readonly RomajiChunkItem[],
   fetchImpl: typeof fetch,
   timeoutMs: number,
-): Promise<(string | undefined)[] | null> {
-  const joined = chunk.map((c) => c.text).join('\n');
+): Promise<FetchChunkResult> {
+  const sanitizedLines = chunk.map((c) => c.text.replace(/\|\|\|/g, ' '));
+  const joined = sanitizedLines.join(LINE_SEP);
   const url = `${GOOGLE_ROMAJI_ENDPOINT}${encodeURIComponent(joined)}`;
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
@@ -435,14 +495,41 @@ async function fetchRomajiChunk(
       method: 'GET',
       signal: controller.signal,
     });
-    if (!res.ok) return null;
+    if (!res.ok) return { kind: 'error' };
     const data: unknown = await res.json();
-    return parseGoogleRomajiResponse(data, chunk.length);
+    const parsed = parseGoogleRomajiResponse(data, chunk.length, sanitizedLines);
+    if (parsed === null) return { kind: 'mismatch' };
+    return { kind: 'ok', values: parsed };
   } catch {
-    return null;
+    return { kind: 'error' };
   } finally {
     clearTimeout(timer);
   }
+}
+
+async function resolveChunkWithFallback(
+  chunk: readonly RomajiChunkItem[],
+  fetchImpl: typeof fetch,
+  timeoutMs: number,
+  runLimited: <T>(task: () => Promise<T>) => Promise<T>,
+): Promise<{ anySuccess: boolean; values: (string | undefined)[] }> {
+  // Only guard the leaf HTTP fetch with the concurrency limiter (never the recursive wait).
+  const res = await runLimited(() => fetchRomajiChunk(chunk, fetchImpl, timeoutMs));
+  if (res.kind === 'ok') {
+    return { anySuccess: true, values: res.values };
+  }
+  if (res.kind === 'error' || chunk.length <= 1) {
+    return { anySuccess: false, values: Array.from({ length: chunk.length }, () => undefined) };
+  }
+  const mid = Math.floor(chunk.length / 2);
+  const [left, right] = await Promise.all([
+    resolveChunkWithFallback(chunk.slice(0, mid), fetchImpl, timeoutMs, runLimited),
+    resolveChunkWithFallback(chunk.slice(mid), fetchImpl, timeoutMs, runLimited),
+  ]);
+  return {
+    anySuccess: left.anySuccess || right.anySuccess,
+    values: [...left.values, ...right.values],
+  };
 }
 
 export interface ResolveLyricsRomajiParams {
@@ -458,8 +545,9 @@ export interface ResolveLyricsRomajiParams {
  * Resolves Romaji for all lines of a song:
  * - Pure-Kana lines convert synchronously offline.
  * - Kanji lines read from memory cache, then persistent disk cache, then batch
- *   fetch online (chunked, timeout-guarded). Never caches failed fetches and
- *   never returns strings with leftover Kanji/Kana.
+ *   fetch online using ` ||| ` delimiters with binary-split fallback (max 4
+ *   concurrent requests). Never caches failed fetches, never merges lines into
+ *   line 0, and never returns strings with leftover Kanji/Kana.
  */
 export async function resolveLyricsRomaji(
   params: ResolveLyricsRomajiParams,
@@ -502,8 +590,10 @@ export async function resolveLyricsRomaji(
         if (raw) {
           const parsed: unknown = JSON.parse(raw);
           if (Array.isArray(parsed) && parsed.length === lines.length) {
-            const sanitized = parsed.map((entry) =>
-              typeof entry === 'string' ? sanitizeRomajiOutput(entry) : undefined,
+            const sanitized = parsed.map((entry, i) =>
+              typeof entry === 'string'
+                ? sanitizeRomajiOutput(entry, lines[i]?.value)
+                : undefined,
             );
             setMemoryCache(key, sanitized);
             return sanitized;
@@ -518,13 +608,19 @@ export async function resolveLyricsRomaji(
     if (typeof fetchImpl !== 'function') return result;
 
     const chunks = chunkRomajiLines(needed, maxChunkChars);
+    const runLimited = createConcurrencyLimiter(MAX_CONCURRENCY);
+    const outcomes = await Promise.all(
+      chunks.map((chunk) => resolveChunkWithFallback(chunk, fetchImpl, timeoutMs, runLimited)),
+    );
+
     let anySuccess = false;
-    for (const chunk of chunks) {
-      const parsed = await fetchRomajiChunk(chunk, fetchImpl, timeoutMs);
-      if (!parsed) continue;
+    for (let c = 0; c < chunks.length; c++) {
+      const outcome = outcomes[c];
+      if (!outcome.anySuccess) continue;
       anySuccess = true;
+      const chunk = chunks[c];
       for (let i = 0; i < chunk.length; i++) {
-        const rom = sanitizeRomajiOutput(parsed[i]);
+        const rom = sanitizeRomajiOutput(outcome.values[i], lines[chunk[i].index]?.value);
         if (rom) result[chunk[i].index] = rom;
       }
     }
