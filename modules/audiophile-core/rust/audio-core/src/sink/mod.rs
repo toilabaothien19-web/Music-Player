@@ -83,6 +83,8 @@ pub struct SinkTelemetry {
     pub iso_total_urbs: u32,
     pub buffer_waterline_ms: u32,
     pub has_hardware_volume: bool,
+    pub device_name: Option<String>,
+    pub system_mixer_bypassed: Option<bool>,
 }
 
 impl Default for SinkTelemetry {
@@ -101,6 +103,8 @@ impl Default for SinkTelemetry {
             iso_total_urbs: 0,
             buffer_waterline_ms: 0,
             has_hardware_volume: false,
+            device_name: None,
+            system_mixer_bypassed: None,
         }
     }
 }

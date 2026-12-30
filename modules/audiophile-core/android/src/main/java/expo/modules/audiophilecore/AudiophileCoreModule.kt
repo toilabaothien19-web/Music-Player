@@ -32,6 +32,8 @@ class AudiophileCoreModule : Module() {
   private val onPlaybackThread = ThreadLocal<Boolean>()
   private var lastTitle: String = "Reresonus"
   private var lastArtist: String = "Audiophile Engine"
+  @Volatile
+  private var currentOutputMode: String = "auto"
 
   private fun noteSeq(playSeq: Double?) {
     val seq = playSeq?.toLong() ?: return
@@ -277,10 +279,12 @@ class AudiophileCoreModule : Module() {
     }
 
     Function("setOutputMode") { mode: String ->
-      val leaveUsbExclusive = mode != "auto" && mode != "usb_exclusive"
-      if (leaveUsbExclusive && usbManager?.isConnected() == true) {
+      val wasExclusive = currentOutputMode == "usb_exclusive" || (usbManager?.isConnected() == true)
+      currentOutputMode = mode
+      usbManager?.setOutputMode(mode)
+      if (mode != "usb_exclusive" && usbManager?.isConnected() == true) {
         try {
-          usbManager?.disconnect(expectHalRebind = (mode == "android_direct"))
+          usbManager?.disconnect(expectHalRebind = (mode == "android_direct" && wasExclusive))
         } catch (_: Throwable) {
           // ignore
         }

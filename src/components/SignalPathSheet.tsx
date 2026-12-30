@@ -171,10 +171,12 @@ export function SignalPathSheet({
       ? t('Transcoded ({rate} kbps)', { rate: target.bitRate })
       : t('DirectPlay / Original');
 
-  const isUsbActive =
-    isAudiophile && (!!connectedDac || signalPath.outputMode.toUpperCase().includes('USB'));
+  const isUsbExclusiveActive =
+    isAudiophile && signalPath.outputMode.toUpperCase().includes('USB EXCLUSIVE');
+  const isUsbHalActive =
+    isAudiophile && signalPath.outputMode.toUpperCase().includes('USB HAL');
 
-  const sessionLabel = isUsbActive
+  const sessionLabel = isUsbExclusiveActive
     ? t('USB Exclusive FD (usbdevfs)')
     : isAudiophile
       ? signalPath.audioSessionId > 0
@@ -188,9 +190,11 @@ export function SignalPathSheet({
   const look = audioRoute ? routeLook(audioRoute.kind) : null;
   const outputDeviceName = (() => {
     if (isRemote) return t('Remote renderer');
-    if (isUsbActive && connectedDac?.productName) return connectedDac.productName;
+    if (isUsbExclusiveActive && connectedDac?.productName) return connectedDac.productName;
     if (isAudiophile && signalPath.outputDeviceName && signalPath.outputDeviceName !== '—') {
-      return signalPath.outputDeviceName;
+      return signalPath.outputDeviceName === 'Phone speaker'
+        ? t('Phone speaker')
+        : signalPath.outputDeviceName;
     }
     if (look) return audioRoute?.name || t(look.fallback);
     return t('Phone speaker');
@@ -202,11 +206,12 @@ export function SignalPathSheet({
       ? signalPath.outputMode
       : 'DEFAULT ANDROID PLAYER';
 
-  const outputIconName: 'headset-outline' | 'bluetooth' | 'volume-high-outline' = isUsbActive
-    ? 'headset-outline'
-    : audioRoute?.kind === 'bluetooth'
-      ? 'bluetooth'
-      : 'volume-high-outline';
+  const outputIconName: 'headset-outline' | 'bluetooth' | 'volume-high-outline' =
+    isUsbExclusiveActive || (isUsbHalActive && signalPath.systemMixerBypassed)
+      ? 'headset-outline'
+      : audioRoute?.kind === 'bluetooth'
+        ? 'bluetooth'
+        : 'volume-high-outline';
 
   const lineColor = bitPerfectReal
     ? 'rgba(34,197,94,0.55)'
@@ -235,7 +240,9 @@ export function SignalPathSheet({
   const feedbackHz = signalPath.feedbackRateHz > 0
     ? signalPath.feedbackRateHz
     : signalPath.feedbackHz;
-  const volDb = isUsbActive ? (signalPath.hardwareVolumeDb ?? hardwareVolumeDb) : hardwareVolumeDb;
+  const volDb = isUsbExclusiveActive
+    ? (signalPath.hardwareVolumeDb ?? hardwareVolumeDb)
+    : hardwareVolumeDb;
   const volPct = dbToVolumePercent(volDb);
 
   const dspList = isAudiophile ? (signalPath.activeDspList ?? []) : [];
@@ -311,7 +318,7 @@ export function SignalPathSheet({
       : '—';
 
   const mixerBypassed = isAudiophile && !!signalPath.systemMixerBypassed;
-  const volMapMode = signalPath.volumeMappingMode || (isUsbActive ? 'hardware_dac' : 'digital');
+  const volMapMode = signalPath.volumeMappingMode || (isUsbExclusiveActive ? 'hardware_dac' : 'digital');
   const systemVolumeText = !isAudiophile
     ? t('Managed by Android mixer')
     : volMapMode === 'fixed_100'
@@ -572,7 +579,7 @@ export function SignalPathSheet({
               }
               accent={bitPerfectReal ? 'green' : isWarning ? 'amber' : undefined}
             />
-            {isUsbActive ? (
+            {isUsbExclusiveActive ? (
               <>
                 <TimelineRow
                   label={t('Feedback clock')}

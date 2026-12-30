@@ -63,7 +63,14 @@ fn iso_ring(version: UacVersion, b_interval: u8, fg_ms: u32, bg_ms: u32) -> (usi
 }
 
 fn is_fatal_usb_errno(errno: Option<i32>) -> bool {
-    matches!(errno, Some(e) if e == libc::ENODEV || e == libc::ESHUTDOWN)
+    matches!(
+        errno,
+        Some(e) if e == libc::ENODEV || e == libc::ESHUTDOWN || e == libc::ENXIO
+    )
+}
+
+fn is_retryable_submit_errno(errno: Option<i32>) -> bool {
+    matches!(errno, Some(e) if e == libc::EBUSY || e == libc::EAGAIN)
 }
 
 /// Compacts a pending sample/byte buffer once enough prefix elements have been consumed
@@ -632,10 +639,21 @@ impl UsbExclusiveSink {
             urb.usercontext = (0xF000 + idx) as *mut c_void;
             let urb_ptr = slot.urb_arg();
 
-            if self.ioctl_raw(USBDEVFS_SUBMITURB, urb_ptr).is_ok() {
-                self.fb_urbs[idx].in_flight = true;
-            } else {
-                self.urb_errors += 1;
+            match self.ioctl_raw_with_errno(USBDEVFS_SUBMITURB, urb_ptr) {
+                Ok(_) => {
+                    self.fb_urbs[idx].in_flight = true;
+                }
+                Err((errno, _)) if is_retryable_submit_errno(errno) => {
+                    // Feedback endpoint temporarily busy; next reap will retry cleanly.
+                }
+                Err((errno, _)) => {
+                    self.urb_errors += 1;
+                    if is_fatal_usb_errno(errno) {
+                        self.usb_dead = true;
+                        self.detached = true;
+                        break;
+                    }
+                }
             }
         }
     }
@@ -806,6 +824,133 @@ impl UsbExclusiveSink {
     fn force_clear_in_flight(&mut self) {
         for slot in self.out_urbs.iter_mut().chain(self.fb_urbs.iter_mut()) {
             slot.in_flight = false;
+        }
+    }
+
+    fn drain_urbs(&mut self) {
+        let prev = self.draining;
+        self.draining = true;
+        self.discard_all_urbs();
+        self.draining = prev;
+    }
+
+    /// Submits an already-packed OUT URB slot, handling transient `EBUSY`/`EAGAIN`
+    /// caused by Samsung One UI background throttling or xHCI ISO ring contention.
+    ///
+    /// Retries up to 6 times after reaping/short-polling, then runs a single
+    /// soft-recovery (`drain_urbs -> alt 0 -> active alt -> feedback URBs`) before
+    /// counting an error or failing the stream.
+    fn submit_out_urb(&mut self, slot_idx: usize) -> Result<(), String> {
+        if self.detached || self.usb_dead {
+            return Err("USB DAC detached".to_string());
+        }
+        if slot_idx >= self.out_urbs.len() {
+            return Err("Invalid USB URB slot".to_string());
+        }
+
+        let urb_ptr = self.out_urbs[slot_idx].urb_arg();
+        let mut last_err = match self.ioctl_raw_with_errno(USBDEVFS_SUBMITURB, urb_ptr) {
+            Ok(_) => return Ok(()),
+            Err((errno, msg)) if is_retryable_submit_errno(errno) => msg,
+            Err((errno, msg)) => {
+                self.urb_errors += 1;
+                if is_fatal_usb_errno(errno)
+                    || msg.contains("No such device")
+                    || msg.contains("os error 19")
+                    || msg.contains("Shutdown")
+                {
+                    self.usb_dead = true;
+                    self.detached = true;
+                }
+                return Err(msg);
+            }
+        };
+
+        // Transient EBUSY/EAGAIN: reap and retry without incrementing urb_errors.
+        for _ in 0..6 {
+            let before = self.out_urbs.iter().filter(|u| u.in_flight).count();
+            self.reap_completed_urbs();
+            if self.detached || self.usb_dead {
+                return Err("USB DAC detached".to_string());
+            }
+            if let Err(e) = self.poll_usb(5) {
+                if self.detached || self.usb_dead {
+                    return Err(e);
+                }
+            }
+            self.reap_completed_urbs();
+            if self.detached || self.usb_dead {
+                return Err("USB DAC detached".to_string());
+            }
+            let after = self.out_urbs.iter().filter(|u| u.in_flight).count();
+            if after >= before {
+                std::thread::sleep(std::time::Duration::from_millis(3));
+            }
+            let urb_ptr = self.out_urbs[slot_idx].urb_arg();
+            match self.ioctl_raw_with_errno(USBDEVFS_SUBMITURB, urb_ptr) {
+                Ok(_) => return Ok(()),
+                Err((errno, msg)) if is_retryable_submit_errno(errno) => {
+                    last_err = msg;
+                    continue;
+                }
+                Err((errno, msg)) => {
+                    self.urb_errors += 1;
+                    if is_fatal_usb_errno(errno)
+                        || msg.contains("No such device")
+                        || msg.contains("os error 19")
+                        || msg.contains("Shutdown")
+                    {
+                        self.usb_dead = true;
+                        self.detached = true;
+                    }
+                    return Err(msg);
+                }
+            }
+        }
+
+        // One-shot soft recovery if the xHCI ISO endpoint stayed EBUSY across retries.
+        if let Some(alt) = self.active_alt.clone() {
+            self.drain_urbs();
+            if self.detached || self.usb_dead {
+                self.urb_errors += 1;
+                return Err("USB DAC detached".to_string());
+            }
+            let _ = self.set_interface(alt.interface_num, 0);
+            if let Err(e) = self.set_interface(alt.interface_num, alt.alt_setting) {
+                self.urb_errors += 1;
+                return Err(format!("USB soft-recovery set_interface failed: {e}"));
+            }
+            if let Some((in_if, in_alt)) = alt.implicit_feedback_interface {
+                self.implicit_fb_ready = self.set_interface(in_if, in_alt).is_ok();
+            }
+            self.submit_feedback_urbs(&alt);
+            let urb_ptr = {
+                let slot = &mut self.out_urbs[slot_idx];
+                let urb = slot.urb_mut();
+                urb.status = 0;
+                urb.actual_length = 0;
+                urb.error_count = 0;
+                urb.start_frame = 0;
+                slot.urb_arg()
+            };
+            match self.ioctl_raw_with_errno(USBDEVFS_SUBMITURB, urb_ptr) {
+                Ok(_) => Ok(()),
+                Err((errno, msg)) => {
+                    self.urb_errors += 1;
+                    if is_fatal_usb_errno(errno)
+                        || msg.contains("No such device")
+                        || msg.contains("os error 19")
+                        || msg.contains("Shutdown")
+                    {
+                        self.usb_dead = true;
+                        self.detached = true;
+                    }
+                    Err(msg)
+                }
+            }
+        } else {
+            self.urb_errors += 1;
+            Err(last_err)
         }
     }
 
@@ -1198,9 +1343,8 @@ impl AudioSink for UsbExclusiveSink {
             urb.error_count = 0;
             urb.signr = 0;
             urb.usercontext = slot_idx as *mut c_void;
-            let urb_ptr = slot.urb_arg();
 
-            match self.ioctl_raw(USBDEVFS_SUBMITURB, urb_ptr) {
+            match self.submit_out_urb(slot_idx) {
                 Ok(_) => {
                     self.feedback_tracker = next_tracker;
                     self.pending_read_off += total_urb_frames * ch;
@@ -1212,12 +1356,6 @@ impl AudioSink for UsbExclusiveSink {
                     self.next_urb_idx = self.next_urb_idx.wrapping_add(1);
                 }
                 Err(e) => {
-                    self.urb_errors += 1;
-                    if e.contains("No such device") || e.contains("os error 19") || e.contains("Shutdown")
-                    {
-                        self.usb_dead = true;
-                        self.detached = true;
-                    }
                     compact_pending_vec(&mut self.pending_pcm, &mut self.pending_read_off, 4096 * ch);
                     return Err(e);
                 }
@@ -1296,9 +1434,8 @@ impl AudioSink for UsbExclusiveSink {
             urb.error_count = 0;
             urb.signr = 0;
             urb.usercontext = slot_idx as *mut c_void;
-            let urb_ptr = slot.urb_arg();
 
-            match self.ioctl_raw(USBDEVFS_SUBMITURB, urb_ptr) {
+            match self.submit_out_urb(slot_idx) {
                 Ok(_) => {
                     self.pending_dsd_read_off += urb_bytes;
                     self.out_urbs[slot_idx].in_flight = true;
@@ -1309,12 +1446,6 @@ impl AudioSink for UsbExclusiveSink {
                     self.next_urb_idx = self.next_urb_idx.wrapping_add(1);
                 }
                 Err(e) => {
-                    self.urb_errors += 1;
-                    if e.contains("No such device") || e.contains("os error 19") || e.contains("Shutdown")
-                    {
-                        self.usb_dead = true;
-                        self.detached = true;
-                    }
                     compact_pending_vec(&mut self.pending_dsd, &mut self.pending_dsd_read_off, 65_536);
                     return Err(e);
                 }
@@ -1440,6 +1571,12 @@ impl AudioSink for UsbExclusiveSink {
             iso_total_urbs,
             buffer_waterline_ms,
             has_hardware_volume: self.descriptor.has_volume_control(),
+            device_name: if self.device_name.is_empty() {
+                None
+            } else {
+                Some(self.device_name.clone())
+            },
+            system_mixer_bypassed: Some(true),
         }
     }
 }
@@ -1613,5 +1750,22 @@ mod tests {
         let mut reconstructed = emitted;
         reconstructed.extend_from_slice(&pending[read_off..]);
         assert_eq!(reconstructed, expected);
+    }
+
+    #[test]
+    fn errno_classification_distinguishes_retryable_and_fatal() {
+        assert!(is_retryable_submit_errno(Some(libc::EBUSY)));
+        assert!(is_retryable_submit_errno(Some(libc::EAGAIN)));
+        assert!(!is_retryable_submit_errno(Some(libc::ENODEV)));
+        assert!(!is_retryable_submit_errno(Some(libc::ESHUTDOWN)));
+        assert!(!is_retryable_submit_errno(Some(libc::ENXIO)));
+        assert!(!is_retryable_submit_errno(None));
+
+        assert!(is_fatal_usb_errno(Some(libc::ENODEV)));
+        assert!(is_fatal_usb_errno(Some(libc::ESHUTDOWN)));
+        assert!(is_fatal_usb_errno(Some(libc::ENXIO)));
+        assert!(!is_fatal_usb_errno(Some(libc::EBUSY)));
+        assert!(!is_fatal_usb_errno(Some(libc::EAGAIN)));
+        assert!(!is_fatal_usb_errno(None));
     }
 }

@@ -40,6 +40,8 @@ class UsbDacManager(
   private var activeHasVolCtrl: Boolean = false
   @Volatile
   private var volumeControlMode: String = "auto"
+  @Volatile
+  private var currentOutputMode: String = "auto"
   private val claimedInterfaces = mutableListOf<UsbInterface>()
   private var pendingPermissionCallback: ((Boolean, UsbDevice?) -> Unit)? = null
   private var receiverRegistered = false
@@ -47,6 +49,12 @@ class UsbDacManager(
   fun configureVolumeControlMode(mode: String) {
     volumeControlMode = mode
   }
+
+  fun setOutputMode(mode: String) {
+    currentOutputMode = mode
+  }
+
+  fun isExclusiveModeAllowed(): Boolean = currentOutputMode == "usb_exclusive"
 
   private val usbReceiver = object : BroadcastReceiver() {
     override fun onReceive(ctx: Context?, intent: Intent?) {
@@ -68,7 +76,14 @@ class UsbDacManager(
           }
           UsbManager.ACTION_USB_DEVICE_ATTACHED -> {
             if (device != null && isUsbAudioDevice(device)) {
-              onDacEvent(true, false, deviceToMap(device, false), "attached")
+              if (isExclusiveModeAllowed()) {
+                onDacEvent(true, false, deviceToMap(device, false), "attached")
+              } else {
+                NativeAudioCore.appendDiagnosticLog(
+                  "[USB] Attached ${formatVidPid(device)} (${device.productName}); auto-claim blocked (mode=$currentOutputMode)",
+                )
+                onDacEvent(true, false, deviceToMap(device, false), "attached_passive")
+              }
             }
           }
           UsbManager.ACTION_USB_DEVICE_DETACHED -> {
@@ -142,6 +157,13 @@ class UsbDacManager(
   }
 
   fun connect(vidPid: String?, onComplete: (Map<String, Any?>?, String?) -> Unit) {
+    if (!isExclusiveModeAllowed()) {
+      NativeAudioCore.appendDiagnosticLog(
+        "[USB] connect($vidPid) blocked because outputMode=$currentOutputMode",
+      )
+      onComplete(null, "USB Exclusive connect blocked outside usb_exclusive mode")
+      return
+    }
     val mgr = usbManager
     if (mgr == null) {
       onComplete(null, "USB Host service is unavailable on this device")
@@ -301,24 +323,30 @@ class UsbDacManager(
 
   fun disconnect(expectHalRebind: Boolean = false) {
     val dev = activeDevice
-    if (NativeAudioCore.isLoaded) {
-      try {
-        NativeAudioCore.nativeStop()
-      } catch (_: Throwable) {
-        // ignore
+    val hadConn = activeConnection != null || dev != null
+    NativeAudioCore.appendDiagnosticLog(
+      "[USB] disconnect(expectHalRebind=$expectHalRebind, hadConn=$hadConn, dev=${dev?.productName ?: "none"})",
+    )
+    if (hadConn) {
+      if (NativeAudioCore.isLoaded) {
+        try {
+          NativeAudioCore.nativeStop()
+        } catch (_: Throwable) {
+          // ignore
+        }
+        try {
+          NativeAudioCore.nativeDetachUsbDac()
+        } catch (_: Throwable) {
+          // ignore
+        }
       }
-      try {
-        NativeAudioCore.nativeDetachUsbDac()
-      } catch (_: Throwable) {
-        // ignore
-      }
-    }
-    AudiophilePlaybackService.stop(context)
-    releaseConnection()
-    if (dev != null) {
-      onDacEvent(true, false, deviceToMap(dev, false), "disconnected")
-      if (expectHalRebind) {
-        checkUsbAudioHalAvailableAfterRelease(dev, 550L)
+      AudiophilePlaybackService.stop(context)
+      releaseConnection()
+      if (dev != null) {
+        onDacEvent(true, false, deviceToMap(dev, false), "disconnected")
+        if (expectHalRebind) {
+          checkUsbAudioHalAvailableAfterRelease(dev, 1250L)
+        }
       }
     }
   }
@@ -335,7 +363,14 @@ class UsbDacManager(
               it.type == AudioDeviceInfo.TYPE_USB_HEADSET
           }
           if (!hasUsbAudio) {
+            NativeAudioCore.appendDiagnosticLog(
+              "[USB-HAL] No TYPE_USB_DEVICE in AudioManager ${delayMs}ms after releasing usbdevfs; replug DAC once",
+            )
             onDacEvent(true, false, deviceToMap(device, false), "replug_needed")
+          } else {
+            NativeAudioCore.appendDiagnosticLog(
+              "[USB-HAL] USB audio device visible in AudioManager ${delayMs}ms after releasing usbdevfs",
+            )
           }
         } catch (_: Throwable) {
           // ignore
@@ -358,9 +393,14 @@ class UsbDacManager(
     claimedInterfaces.clear()
     if (ifIds.isNotEmpty() && NativeAudioCore.isLoaded) {
       try {
-        NativeAudioCore.nativeRebindKernelUsbDriver(conn.fileDescriptor, ifIds)
-      } catch (_: Throwable) {
-        // ignore
+        val rebound = NativeAudioCore.nativeRebindKernelUsbDriver(conn.fileDescriptor, ifIds)
+        NativeAudioCore.appendDiagnosticLog(
+          "[USB] Released ${ifIds.size} iface(s) [${ifIds.joinToString(",")}], USBDEVFS_CONNECT rebound=$rebound",
+        )
+      } catch (t: Throwable) {
+        NativeAudioCore.appendDiagnosticLog(
+          "[USB] nativeRebindKernelUsbDriver failed: ${t.javaClass.simpleName}: ${t.message}",
+        )
       }
     }
     try {

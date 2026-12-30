@@ -19,7 +19,7 @@ import {
   upsertDevicePreset,
   type DeviceEqPreset,
 } from '@/lib/deviceEq';
-import { appendPlaybackLog } from '@/lib/playbackLog';
+import { appendPlaybackLog, getPlaybackLogs, mergeSanitizedLogs } from '@/lib/playbackLog';
 import { getItem, setItem } from '@/lib/storage';
 import { useToast } from '@/store/toast';
 
@@ -861,7 +861,7 @@ export const useAudiophile = create<AudiophileState>((set, get) => ({
             get().syncActiveOutputDevice(true);
             get().refreshTelemetry();
             const curMode = get().outputMode;
-            if (get().autoSwitchUsbDac && (curMode === 'auto' || curMode === 'usb_exclusive')) {
+            if (get().autoSwitchUsbDac && curMode === 'usb_exclusive') {
               playbackBridgeHandlers.onOutputRouteChanged?.('dac_connected');
             }
           } else if (e.reason === 'detached') {
@@ -871,6 +871,9 @@ export const useAudiophile = create<AudiophileState>((set, get) => ({
             get().refreshTelemetry();
             playbackBridgeHandlers.onDacDetached?.();
           } else if (e.reason === 'replug_needed') {
+            appendPlaybackLog(
+              '[usb-hal] USB DAC not detected by Android USB HAL after releasing usbdevfs — unplug and replug DAC once',
+            );
             try {
               useToast.getState().show(
                 tg(
@@ -882,13 +885,18 @@ export const useAudiophile = create<AudiophileState>((set, get) => ({
             }
             get().refreshTelemetry();
           } else if (
+            e.reason === 'attached' &&
             e.attached &&
             !e.connected &&
             get().autoSwitchUsbDac &&
-            (get().outputMode === 'auto' || get().outputMode === 'usb_exclusive') &&
+            get().outputMode === 'usb_exclusive' &&
             e.dac
           ) {
             void get().connectDac(e.dac.vidPid);
+          } else if (e.reason === 'attached_passive') {
+            get().detectDacs();
+            get().syncActiveOutputDevice(false);
+            get().refreshTelemetry();
           } else {
             set({ connectedDac: null });
             get().detectDacs();
@@ -928,8 +936,8 @@ export const useAudiophile = create<AudiophileState>((set, get) => ({
   setOutputMode: (mode) => {
     const prev = get().outputMode;
     const leavingUsbExclusive =
-      get().connectedDac != null && mode !== 'auto' && mode !== 'usb_exclusive';
-    if (leavingUsbExclusive) {
+      (get().connectedDac != null || prev === 'usb_exclusive') && mode !== 'usb_exclusive';
+    if (mode !== 'usb_exclusive') {
       set({ outputMode: mode, connectedDac: null });
     } else {
       set({ outputMode: mode });
@@ -938,12 +946,12 @@ export const useAudiophile = create<AudiophileState>((set, get) => ({
     persistPrefs(get());
     get().refreshTelemetry();
     if (prev !== mode) {
-      if (leavingUsbExclusive) {
-        // Give the Linux kernel ~300ms to finish re-binding snd-usb-audio before
+      if (leavingUsbExclusive && mode === 'android_direct') {
+        // Give the Linux kernel ~600ms to finish re-binding snd-usb-audio before
         // DirectAudioTrackBridge queries USB audio output devices.
         setTimeout(() => {
           playbackBridgeHandlers.onOutputRouteChanged?.('output_mode_changed');
-        }, 300);
+        }, 600);
       } else {
         playbackBridgeHandlers.onOutputRouteChanged?.('output_mode_changed');
       }
@@ -1356,6 +1364,11 @@ export const useAudiophile = create<AudiophileState>((set, get) => ({
   connectDac: async (vidPid) => {
     if (!audiophileNative) return null;
     try {
+      if (get().outputMode !== 'usb_exclusive') {
+        set({ outputMode: 'usb_exclusive' });
+        audiophileNative.setOutputMode('usb_exclusive');
+        persistPrefs(get());
+      }
       const info = await audiophileNative.connectDac(vidPid ?? null);
       if (info) {
         set({
@@ -1409,15 +1422,20 @@ export const useAudiophile = create<AudiophileState>((set, get) => ({
   copyDiagnosticsLog: () => {
     const diag = get().diagnostics;
     const sp = get().signalPath;
+    const mergedLogs = mergeSanitizedLogs(getPlaybackLogs(), diag.recentLogs ?? []);
     const log = [
-      `Signal Path: ${sp.sourceFormat} (${sp.sourceSampleRate} Hz / ${sp.sourceBitDepth}-bit) -> ${sp.decoder} -> ${sp.dspStatus} -> ${sp.outputMode} -> ${sp.outputBackend} (${sp.outputSampleRate} Hz / ${sp.outputBitDepth}-bit)`,
+      `Signal Path: ${sp.sourceFormat} (${sp.sourceSampleRate} Hz / ${sp.sourceBitDepth}-bit) -> ${sp.decoder} -> ${sp.dspStatus} -> ${sp.outputMode} -> ${sp.outputDeviceName} (${sp.outputSampleRate} Hz / ${sp.outputBitDepth}-bit)`,
+      `Mixer Bypassed: ${sp.systemMixerBypassed} | Bit-Perfect Active: ${sp.bitPerfectActive} | Session ID: ${sp.audioSessionId}`,
       `Feedback Hz: ${sp.feedbackHz.toFixed(2)} | URB Errors: ${sp.urbErrors} | Underruns: ${sp.underruns}`,
       `UAC Version: ${diag.uacVersion}`,
       diag.lastError ? `Last Error: ${diag.lastError}` : '',
       '',
       diag.descriptorTree,
+      '',
+      '--- Recent Diagnostics Log ---',
+      ...(mergedLogs.length > 0 ? mergedLogs : ['(empty)']),
     ]
-      .filter(Boolean)
+      .filter((line, idx, arr) => !(line === '' && arr[idx - 1] === ''))
       .join('\n');
     try {
       audiophileNative?.copyToClipboard(log);
