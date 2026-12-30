@@ -51,6 +51,23 @@ class AudiophileCoreModule : Module() {
   @Volatile
   private var duckedViaHardware: Boolean = false
 
+  private fun clearAudioFocusDucking() {
+    if (!audioFocusDucked) return
+    val wasHw = duckedViaHardware
+    audioFocusDucked = false
+    duckedViaHardware = false
+    if (NativeAudioCore.isLoaded) {
+      try {
+        NativeAudioCore.nativeSetDigitalVolumeDb(currentDigitalVolumeDb)
+        if (wasHw && usbManager?.isConnected() == true) {
+          NativeAudioCore.nativeSetHardwareVolumeDb(currentHardwareVolumeDb)
+        }
+      } catch (_: Throwable) {
+        // ignore if native core already torn down
+      }
+    }
+  }
+
   private fun noteSeq(playSeq: Double?) {
     val seq = playSeq?.toLong() ?: return
     if (seq <= 0L) return
@@ -142,6 +159,7 @@ class AudiophileCoreModule : Module() {
             if (initDb != null) currentHardwareVolumeDb = initDb.coerceIn(-127f, 0f)
             volumeController?.onDacConnectionChanged(true, initDb)
           } else {
+            clearAudioFocusDucking()
             AudiophilePlaybackService.setVolumeProvider(null)
             volumeController?.onDacConnectionChanged(false, null)
             keepAliveManager?.onUsbDetached()
@@ -166,6 +184,7 @@ class AudiophileCoreModule : Module() {
           )
         }
         AudiophilePlaybackService.onServiceStopped = {
+          clearAudioFocusDucking()
           volumeController?.onPlaybackThread(0, false)
           volumeController?.onPlaybackChanged(false)
           keepAliveManager?.release()
@@ -196,20 +215,12 @@ class AudiophileCoreModule : Module() {
               else -> false
             }
           } else {
-            val wasHw = duckedViaHardware
-            audioFocusDucked = false
-            duckedViaHardware = false
-            if (NativeAudioCore.isLoaded) {
-              if (wasHw) {
-                NativeAudioCore.nativeSetHardwareVolumeDb(currentHardwareVolumeDb)
-              } else {
-                NativeAudioCore.nativeSetDigitalVolumeDb(currentDigitalVolumeDb)
-              }
-            }
+            clearAudioFocusDucking()
             true
           }
         }
         AudiophilePlaybackService.onTaskRemovedCleanup = {
+          clearAudioFocusDucking()
           AudiophilePlaybackService.setVolumeProvider(null)
           try {
             volumeController?.onPlaybackThread(0, false)
@@ -398,6 +409,7 @@ class AudiophileCoreModule : Module() {
     }
 
     AsyncFunction("disconnectDac") { promise: Promise ->
+      clearAudioFocusDucking()
       AudiophilePlaybackService.setVolumeProvider(null)
       volumeController?.onDacConnectionChanged(false, null)
       usbManager?.disconnect()
@@ -406,6 +418,9 @@ class AudiophileCoreModule : Module() {
 
     Function("setOutputMode") { mode: String ->
       val wasExclusive = currentOutputMode == "usb_exclusive" || (usbManager?.isConnected() == true)
+      if (currentOutputMode != mode) {
+        clearAudioFocusDucking()
+      }
       currentOutputMode = mode
       usbManager?.setOutputMode(mode)
       volumeController?.setOutputMode(mode)
@@ -445,6 +460,7 @@ class AudiophileCoreModule : Module() {
             promise.resolve(mapOf("ok" to false, "code" to "SUPERSEDED", "error" to "stale play"))
             return@execute
           }
+          clearAudioFocusDucking()
           val err = NativeAudioCore.nativePlay(uri, headersJson, seq)
           if (seq > 0L && seq != latestPlaySeq.get()) {
             promise.resolve(mapOf("ok" to false, "code" to "SUPERSEDED", "error" to "stale play"))
@@ -531,6 +547,7 @@ class AudiophileCoreModule : Module() {
     }
 
     Function("stop") {
+      clearAudioFocusDucking()
       volumeController?.onPlaybackThread(0, false)
       volumeController?.onPlaybackChanged(false)
       AudiophilePlaybackService.setVolumeProvider(null)
@@ -549,6 +566,7 @@ class AudiophileCoreModule : Module() {
     }
 
     Function("pause") {
+      clearAudioFocusDucking()
       volumeController?.onPlaybackChanged(false)
       AudiophilePlaybackService.setVolumeProvider(null)
       if (NativeAudioCore.isLoaded) {
@@ -615,6 +633,9 @@ class AudiophileCoreModule : Module() {
 
     Function("setBitPerfect") { enabled: Boolean ->
       currentBitPerfect = enabled
+      if (enabled && audioFocusDucked && !duckedViaHardware) {
+        clearAudioFocusDucking()
+      }
       if (NativeAudioCore.isLoaded) {
         NativeAudioCore.nativeSetBitPerfect(enabled)
       }
@@ -742,6 +763,9 @@ class AudiophileCoreModule : Module() {
       delayedUsbLink: Boolean,
       smoothVolumeHandoff: Boolean,
       volumeControlMode: String ->
+      if (currentVolumeControlMode != volumeControlMode && (volumeControlMode == "fixed_100" || audioFocusDucked)) {
+        clearAudioFocusDucking()
+      }
       currentVolumeControlMode = volumeControlMode
       volumeController?.setVolumeControlMode(volumeControlMode)
       usbManager?.configureVolumeControlMode(volumeControlMode)

@@ -33,13 +33,41 @@ pub const NUM_OUT_URBS: usize = 8;
 pub const PACKETS_PER_URB: usize = 8;
 pub const FEEDBACK_URBS: usize = 2;
 
+/// Pluggable low-level USB transport used by `UsbExclusiveSink`.
+/// Production Android/Linux code always uses `RealFd(fd)`; integration tests
+/// inject a deterministic mock to verify URB packing, EBUSY retry, soft-recovery,
+/// feedback tracking, and hot-unplug teardown without physical hardware.
+pub trait UsbIoctlTransport: Send {
+    fn ioctl(&mut self, req: u64, arg: *mut c_void) -> Result<i32, (Option<i32>, String)>;
+    fn poll_out(&mut self, timeout_ms: i32) -> Result<(), (Option<i32>, String)>;
+}
+
+enum UsbTransport {
+    RealFd(i32),
+    Mock(std::sync::Mutex<Box<dyn UsbIoctlTransport>>),
+}
+
+impl UsbTransport {
+    fn is_valid(&self) -> bool {
+        match self {
+            UsbTransport::RealFd(fd) => *fd >= 0,
+            UsbTransport::Mock(_) => true,
+        }
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    fn is_mock(&self) -> bool {
+        matches!(self, UsbTransport::Mock(_))
+    }
+}
+
 /// How many OUT URBs and packets to keep in flight.
 ///
 /// UAC2 `bInterval = 1` is 125 µs, so 8×8 is only ~8 ms and Samsung's
 /// background cgroup underruns it the moment the app leaves the foreground.
 /// 16 URBs × 48 or 64 packets is 96–128 ms. UAC1 stays at 8–12 × 8 (1 ms)
 /// packets. `fg_buffer_ms` / `bg_buffer_ms` pick the point inside that window.
-fn iso_ring(version: UacVersion, b_interval: u8, fg_ms: u32, bg_ms: u32) -> (usize, usize) {
+pub fn iso_ring(version: UacVersion, b_interval: u8, fg_ms: u32, bg_ms: u32) -> (usize, usize) {
     match version {
         UacVersion::Uac2 => {
             let shift = b_interval.saturating_sub(1).min(6);
@@ -62,20 +90,20 @@ fn iso_ring(version: UacVersion, b_interval: u8, fg_ms: u32, bg_ms: u32) -> (usi
     }
 }
 
-fn is_fatal_usb_errno(errno: Option<i32>) -> bool {
+pub fn is_fatal_usb_errno(errno: Option<i32>) -> bool {
     matches!(
         errno,
-        Some(e) if e == libc::ENODEV || e == libc::ESHUTDOWN || e == libc::ENXIO
+        Some(e) if e == libc::ENODEV || e == libc::ESHUTDOWN || e == libc::ENXIO || e == libc::EBADF
     )
 }
 
-fn is_retryable_submit_errno(errno: Option<i32>) -> bool {
+pub fn is_retryable_submit_errno(errno: Option<i32>) -> bool {
     matches!(errno, Some(e) if e == libc::EBUSY || e == libc::EAGAIN)
 }
 
 /// Compacts a pending sample/byte buffer once enough prefix elements have been consumed
 /// or when all buffered elements are drained.
-fn compact_pending_vec<T>(buf: &mut Vec<T>, read_off: &mut usize, min_drain_elems: usize) {
+pub fn compact_pending_vec<T>(buf: &mut Vec<T>, read_off: &mut usize, min_drain_elems: usize) {
     if *read_off >= buf.len() {
         buf.clear();
         *read_off = 0;
@@ -89,7 +117,7 @@ fn compact_pending_vec<T>(buf: &mut Vec<T>, read_off: &mut usize, min_drain_elem
 ///
 /// Returns `None` when `avail_frames` is smaller than the full URB demand so callers hold
 /// residual frames in `pending_pcm` instead of emitting runt packets or partial URBs.
-fn plan_pcm_urb_packets(
+pub fn plan_pcm_urb_packets(
     tracker: Option<&FeedbackTracker>,
     n_pkts: usize,
     max_frames: usize,
@@ -119,7 +147,7 @@ fn plan_pcm_urb_packets(
 
 /// Packs a planned sequence of full packets sequentially from `pending[read_off..]`
 /// into `out_buf`, returning `(pkt_byte_sizes, total_bytes)`.
-fn pack_planned_pcm_urb(
+pub fn pack_planned_pcm_urb(
     pending: &[i32],
     read_off: usize,
     pkt_frames: &[usize],
@@ -248,7 +276,7 @@ impl Default for UsbExclusiveConfig {
 }
 
 pub struct UsbExclusiveSink {
-    fd: i32,
+    transport: UsbTransport,
     descriptor: UsbAudioDescriptor,
     config: UsbExclusiveConfig,
     active_alt: Option<AudioStreamingAltSetting>,
@@ -302,9 +330,39 @@ impl UsbExclusiveSink {
         if fd < 0 {
             return Err("Invalid USB file descriptor".to_string());
         }
+        Self::with_transport(
+            UsbTransport::RealFd(fd),
+            raw_descriptors,
+            device_name,
+            config,
+        )
+    }
+
+    /// Constructs a `UsbExclusiveSink` backed by a deterministic mock transport
+    /// for integration testing and stress simulation without physical USB hardware.
+    pub fn with_mock_transport(
+        raw_descriptors: &[u8],
+        device_name: String,
+        config: UsbExclusiveConfig,
+        mock: Box<dyn UsbIoctlTransport>,
+    ) -> Result<Self, String> {
+        Self::with_transport(
+            UsbTransport::Mock(std::sync::Mutex::new(mock)),
+            raw_descriptors,
+            device_name,
+            config,
+        )
+    }
+
+    fn with_transport(
+        transport: UsbTransport,
+        raw_descriptors: &[u8],
+        device_name: String,
+        config: UsbExclusiveConfig,
+    ) -> Result<Self, String> {
         let descriptor = parse_usb_descriptors(raw_descriptors)?;
         let mut sink = Self {
-            fd,
+            transport,
             descriptor,
             config: UsbExclusiveConfig {
                 fg_buffer_ms: config.fg_buffer_ms.clamp(50, 500),
@@ -382,7 +440,7 @@ impl UsbExclusiveSink {
             return Ok(descriptor);
         }
         let mut probe = Self {
-            fd,
+            transport: UsbTransport::RealFd(fd),
             descriptor,
             config: UsbExclusiveConfig::default(),
             active_alt: None,
@@ -435,28 +493,47 @@ impl UsbExclusiveSink {
     }
 
     pub fn mark_detached(&mut self) {
-        self.detached = true;
         self.clear_pending_buffers();
         self.discard_all_urbs();
+        self.detached = true;
     }
 
-    #[cfg(any(target_os = "linux", target_os = "android"))]
-    fn ioctl_raw_with_errno(&self, req: u64, arg: *mut c_void) -> Result<i32, (Option<i32>, String)> {
-        if self.detached || self.fd < 0 {
+    fn ioctl_transport(
+        &self,
+        req: u64,
+        arg: *mut c_void,
+        allow_when_detached: bool,
+    ) -> Result<i32, (Option<i32>, String)> {
+        if (!allow_when_detached && self.detached) || !self.transport.is_valid() {
             return Err((None, "USB device detached".to_string()));
         }
-        let rc = unsafe { libc::ioctl(self.fd, req as _, arg) };
-        if rc < 0 {
-            let err = std::io::Error::last_os_error();
-            Err((err.raw_os_error(), format!("usbdevfs ioctl 0x{req:X} failed: {err}")))
-        } else {
-            Ok(rc)
+        match &self.transport {
+            UsbTransport::Mock(m) => {
+                let mut guard = m.lock().unwrap_or_else(|e| e.into_inner());
+                guard.ioctl(req, arg)
+            }
+            UsbTransport::RealFd(fd) => {
+                #[cfg(any(target_os = "linux", target_os = "android"))]
+                {
+                    let rc = unsafe { libc::ioctl(*fd, req as _, arg) };
+                    if rc < 0 {
+                        let err = std::io::Error::last_os_error();
+                        Err((err.raw_os_error(), format!("usbdevfs ioctl 0x{req:X} failed: {err}")))
+                    } else {
+                        Ok(rc)
+                    }
+                }
+                #[cfg(not(any(target_os = "linux", target_os = "android")))]
+                {
+                    let _ = (fd, req, arg);
+                    Err((None, "usbdevfs is only available on Linux/Android".to_string()))
+                }
+            }
         }
     }
 
-    #[cfg(not(any(target_os = "linux", target_os = "android")))]
-    fn ioctl_raw_with_errno(&self, _req: u64, _arg: *mut c_void) -> Result<i32, (Option<i32>, String)> {
-        Err((None, "usbdevfs is only available on Linux/Android".to_string()))
+    fn ioctl_raw_with_errno(&self, req: u64, arg: *mut c_void) -> Result<i32, (Option<i32>, String)> {
+        self.ioctl_transport(req, arg, false)
     }
 
     fn ioctl_raw(&self, req: u64, arg: *mut c_void) -> Result<i32, String> {
@@ -659,19 +736,26 @@ impl UsbExclusiveSink {
     }
 
     fn reap_completed_urbs(&mut self) {
-        if self.detached || self.fd < 0 {
-            return;
+        let _ = self.reap_urbs_inner(false);
+    }
+
+    fn reap_urbs_inner(&mut self, allow_when_detached: bool) -> bool {
+        if (!allow_when_detached && self.detached) || !self.transport.is_valid() {
+            return false;
         }
+        let mut saw_fatal = false;
         loop {
             let mut reaped_ptr: *mut c_void = std::ptr::null_mut();
-            match self.ioctl_raw_with_errno(
+            match self.ioctl_transport(
                 USBDEVFS_REAPURBNDELAY,
                 &mut reaped_ptr as *mut _ as *mut c_void,
+                allow_when_detached,
             ) {
                 Ok(_) if !reaped_ptr.is_null() => {}
                 Err((errno, _)) if is_fatal_usb_errno(errno) => {
                     self.usb_dead = true;
                     self.detached = true;
+                    saw_fatal = true;
                     break;
                 }
                 _ => break,
@@ -754,11 +838,12 @@ impl UsbExclusiveSink {
         }
         // A discard is waiting for every URB to come back. Resubmitting
         // feedback here would keep `in_flight` true forever.
-        if !self.draining {
+        if !self.draining && !self.detached && !self.usb_dead {
             if let Some(alt) = self.active_alt.clone() {
                 self.submit_feedback_urbs(&alt);
             }
         }
+        saw_fatal
     }
 
     /// `USBDEVFS_DISCARDURB` only asks the kernel to cancel. The URB buffer
@@ -766,25 +851,26 @@ impl UsbExclusiveSink {
     /// before that is a use-after-free on the next completion (SIGSEGV after
     /// a few track changes).
     fn discard_all_urbs(&mut self) {
-        if self.fd < 0 {
+        if !self.transport.is_valid() {
+            self.force_clear_in_flight();
             return;
         }
         #[cfg(any(target_os = "linux", target_os = "android"))]
-        {
+        let run_discard = true;
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        let run_discard = self.transport.is_mock();
+
+        if run_discard {
             for idx in 0..self.out_urbs.len() {
                 if self.out_urbs[idx].in_flight {
                     let ptr = self.out_urbs[idx].urb_arg();
-                    unsafe {
-                        libc::ioctl(self.fd, USBDEVFS_DISCARDURB as _, ptr);
-                    }
+                    let _ = self.ioctl_transport(USBDEVFS_DISCARDURB, ptr, true);
                 }
             }
             for idx in 0..self.fb_urbs.len() {
                 if self.fb_urbs[idx].in_flight {
                     let ptr = self.fb_urbs[idx].urb_arg();
-                    unsafe {
-                        libc::ioctl(self.fd, USBDEVFS_DISCARDURB as _, ptr);
-                    }
+                    let _ = self.ioctl_transport(USBDEVFS_DISCARDURB, ptr, true);
                 }
             }
             let started = std::time::Instant::now();
@@ -794,25 +880,37 @@ impl UsbExclusiveSink {
                 if !self.any_urb_in_flight() {
                     break;
                 }
-                self.reap_completed_urbs();
+                let fatal = self.reap_urbs_inner(true);
                 if !self.any_urb_in_flight() {
                     break;
                 }
-                let gone = self.detached || self.usb_dead;
-                if gone && started.elapsed() >= std::time::Duration::from_millis(500) {
+                if fatal {
                     self.force_clear_in_flight();
                     break;
                 }
-                if self.poll_usb(20).is_err() && started.elapsed() >= std::time::Duration::from_millis(500)
-                {
+                if self.detached || self.usb_dead {
+                    if started.elapsed() >= std::time::Duration::from_millis(50) {
+                        self.force_clear_in_flight();
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(2));
+                    continue;
+                }
+                if self.poll_usb(20).is_err() {
+                    if self.detached || self.usb_dead
+                        || started.elapsed() >= std::time::Duration::from_millis(500)
+                    {
+                        self.force_clear_in_flight();
+                        break;
+                    }
+                }
+                if started.elapsed() >= std::time::Duration::from_millis(500) {
                     self.force_clear_in_flight();
                     break;
                 }
             }
             self.draining = was_draining;
-        }
-        #[cfg(not(any(target_os = "linux", target_os = "android")))]
-        {
+        } else {
             self.force_clear_in_flight();
         }
     }
@@ -987,41 +1085,61 @@ impl UsbExclusiveSink {
     }
 
     fn poll_usb(&mut self, timeout_ms: i32) -> Result<(), String> {
-        if self.detached || self.usb_dead || self.fd < 0 {
+        if self.detached || self.usb_dead || !self.transport.is_valid() {
             return Err("USB DAC detached".to_string());
         }
-        #[cfg(any(target_os = "linux", target_os = "android"))]
-        {
-            let mut pfd = libc::pollfd {
-                fd: self.fd,
-                events: libc::POLLOUT,
-                revents: 0,
-            };
-            let rc = unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
-            if rc < 0 {
-                let err = std::io::Error::last_os_error();
-                let errno = err.raw_os_error();
-                if errno == Some(libc::EINTR) {
-                    return Ok(());
+        match &self.transport {
+            UsbTransport::Mock(m) => {
+                let res = {
+                    let mut guard = m.lock().unwrap_or_else(|e| e.into_inner());
+                    guard.poll_out(timeout_ms)
+                };
+                match res {
+                    Ok(()) => Ok(()),
+                    Err((errno, msg)) => {
+                        if is_fatal_usb_errno(errno) {
+                            self.usb_dead = true;
+                            self.detached = true;
+                        }
+                        Err(msg)
+                    }
                 }
-                if is_fatal_usb_errno(errno) {
-                    self.usb_dead = true;
-                    self.detached = true;
-                    return Err(format!("USB device gone: {err}"));
+            }
+            UsbTransport::RealFd(fd) => {
+                #[cfg(any(target_os = "linux", target_os = "android"))]
+                {
+                    let mut pfd = libc::pollfd {
+                        fd: *fd,
+                        events: libc::POLLOUT,
+                        revents: 0,
+                    };
+                    let rc = unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
+                    if rc < 0 {
+                        let err = std::io::Error::last_os_error();
+                        let errno = err.raw_os_error();
+                        if errno == Some(libc::EINTR) {
+                            return Ok(());
+                        }
+                        if is_fatal_usb_errno(errno) {
+                            self.usb_dead = true;
+                            self.detached = true;
+                            return Err(format!("USB device gone: {err}"));
+                        }
+                        return Err(format!("usb poll failed: {err}"));
+                    }
+                    if pfd.revents & (libc::POLLHUP | libc::POLLNVAL) != 0 {
+                        self.usb_dead = true;
+                        self.detached = true;
+                        return Err("USB device disconnected".to_string());
+                    }
+                    Ok(())
                 }
-                return Err(format!("usb poll failed: {err}"));
+                #[cfg(not(any(target_os = "linux", target_os = "android")))]
+                {
+                    let _ = (fd, timeout_ms);
+                    Err("usbdevfs is only available on Linux/Android".to_string())
+                }
             }
-            if pfd.revents & (libc::POLLHUP | libc::POLLNVAL) != 0 {
-                self.usb_dead = true;
-                self.detached = true;
-                return Err("USB device disconnected".to_string());
-            }
-            Ok(())
-        }
-        #[cfg(not(any(target_os = "linux", target_os = "android")))]
-        {
-            let _ = timeout_ms;
-            Err("usbdevfs is only available on Linux/Android".to_string())
         }
     }
 

@@ -309,6 +309,9 @@ impl<R: Read + Seek> DsdReader<R> {
             self.dsf_block_valid = 0;
             return Ok(false);
         }
+        if read_total < needed {
+            self.dsf_block_buf[read_total..].fill(0);
+        }
         self.dsf_block_offset = 0;
         self.dsf_block_valid = read_total / ch;
         Ok(self.dsf_block_valid > 0)
@@ -356,11 +359,21 @@ impl<R: Read + Seek> DsdReader<R> {
             }
             DsdContainer::Dff => {
                 let want_bytes = target * ch;
-                let n = self
-                    .reader
-                    .read(&mut out[..want_bytes])
-                    .map_err(|e| e.to_string())?;
-                let frames = n / ch;
+                let mut read_total = 0usize;
+                while read_total < want_bytes {
+                    let n = self
+                        .reader
+                        .read(&mut out[read_total..want_bytes])
+                        .map_err(|e| e.to_string())?;
+                    if n == 0 {
+                        break;
+                    }
+                    read_total += n;
+                    if read_total > 0 && read_total % ch == 0 {
+                        break;
+                    }
+                }
+                let frames = read_total / ch;
                 self.byte_pos_per_ch += frames as u64;
                 Ok(frames)
             }

@@ -62,7 +62,10 @@ impl AudioSink for AudioTrackSink {
         #[cfg(target_os = "android")]
         {
             let n = crate::jni_bridge::compat_audio_track_write(interleaved);
-            Ok(if n >= 0 { (n as usize) / ch } else { 0 })
+            if n < 0 {
+                return Err(format!("CompatAudioTrackBridge write error: {n}"));
+            }
+            Ok((n as usize) / ch)
         }
         #[cfg(not(target_os = "android"))]
         {
