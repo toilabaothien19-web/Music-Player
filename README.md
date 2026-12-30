@@ -1,8 +1,8 @@
 <p align="center">
-  <img src="./assets/images/icon-transparent.png" width="120" alt="Resonus icon" />
+  <img src="./assets/images/icon-transparent.png" width="120" alt="Resonus Extended icon" />
 </p>
 
-<h1 align="center">Resonus</h1>
+<h1 align="center">Resonus Extended</h1>
 
 <p align="center">
   A clean music player for your self-hosted server, and your local files.

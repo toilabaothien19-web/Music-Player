@@ -283,7 +283,7 @@ export function BackgroundSettings() {
               {/* Plain, each is the shade it leaves behind the text, so the one
                   ticked is the one on screen. */}
               <Swatches value={color} onPick={setColor} paint={colorStyle === 'plain' ? groundOf : undefined} />
-              <Text style={[styles.subLabel, styles.secondSubLabel]}>Resonus</Text>
+              <Text style={[styles.subLabel, styles.secondSubLabel]}>Resonus Extended</Text>
               <Swatches
                 options={mode !== 'light' && colorStyle === 'plain' ? ART_DEEP_OPTIONS : ART_OPTIONS}
                 value={color}
@@ -460,7 +460,7 @@ export function AccentSettings() {
           paint={(hex) => (hex === PLAIN_ACCENT && mode === 'light' ? '#000000' : hex)}
           disabled={usingSystem}
         />
-        <Text style={[styles.subLabel, styles.secondSubLabel]}>Resonus</Text>
+        <Text style={[styles.subLabel, styles.secondSubLabel]}>Resonus Extended</Text>
         <Swatches
           options={ART_ACCENTS}
           value={accent}

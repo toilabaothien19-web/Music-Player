@@ -38,6 +38,8 @@ import { SongInfoSheet } from '@/components/SongInfoSheet';
 import { SongMenuSheet } from '@/components/SongMenuSheet';
 import { Toast } from '@/components/Toast';
 import { UpdatedNotice, UpdatePrompt } from '@/components/UpdatePrompt';
+import { UsbVolumePromptModal } from '@/components/UsbVolumePromptModal';
+import { UPSTREAM_UPDATES_DISABLED } from '@/lib/appUpdate';
 import { SELF_UPDATES } from '@/lib/distribution';
 import { installAppFont, setAppFont } from '@/lib/appFont';
 import { initAppLocale } from '@/lib/appLocale';
@@ -586,6 +588,7 @@ export default function RootLayout() {
             {auth || offline ? <GlobalPlaylistPicker /> : null}
             {auth || offline ? <GlobalShareSheet /> : null}
             {auth || offline ? <GlobalSignalPathSheet /> : null}
+            {auth || offline ? <UsbVolumePromptModal /> : null}
             {auth || offline ? <AppDrawer /> : null}
             {auth ? <JamSheet /> : null}
             </Freeze>
@@ -596,7 +599,7 @@ export default function RootLayout() {
             {/* Not behind the profile guard on a whim: the check reaches
                 GitHub, not the music server, and somebody stuck on the login
                 screen because a two-release-old bug is exactly who needs it. */}
-            {SELF_UPDATES ? <UpdatePrompt /> : null}
+            {SELF_UPDATES && !UPSTREAM_UPDATES_DISABLED ? <UpdatePrompt /> : null}
             <UpdatedNotice />
             <Toast />
           </View>

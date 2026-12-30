@@ -43,7 +43,7 @@ class AudiophilePlaybackService : Service() {
   private var artBitmap: Bitmap? = null
   private var artUrl: String? = null
 
-  private var title: String = "Reresonus"
+  private var title: String = "Resonus Extended"
   private var artist: String = "Bit-Perfect USB Audio"
   private var album: String = ""
   private var playing: Boolean = true
@@ -61,13 +61,18 @@ class AudiophilePlaybackService : Service() {
     }
     val wifi = applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
     wifiLock = wifi?.createWifiLock(wifiLockMode(), WIFI_LOCK_TAG)?.apply { setReferenceCounted(false) }
-    val s = MediaSessionCompat(this, "ReresonusAudiophile")
+    val s = MediaSessionCompat(this, "ResonusExtendedAudiophile")
     s.setFlags(
       MediaSessionCompat.FLAG_HANDLES_MEDIA_BUTTONS or
         MediaSessionCompat.FLAG_HANDLES_TRANSPORT_CONTROLS,
     )
     s.setCallback(SessionCallback())
-    activeVolumeProvider?.let { s.setPlaybackToRemote(it) }
+    val provider = activeVolumeProvider
+    if (provider != null) {
+      s.setPlaybackToRemote(provider)
+    } else {
+      s.setPlaybackToLocal(AudioManager.STREAM_MUSIC)
+    }
     s.isActive = true
     session = s
   }
@@ -84,6 +89,7 @@ class AudiophilePlaybackService : Service() {
   override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
     when (intent?.action) {
       ACTION_STOP -> {
+        activeVolumeProvider = null
         releaseLocks()
         releaseSession()
         notifyServiceStopped()
@@ -136,6 +142,9 @@ class AudiophilePlaybackService : Service() {
   }
 
   override fun onDestroy() {
+    if (instance === this) {
+      activeVolumeProvider = null
+    }
     releaseLocks()
     releaseSession()
     notifyServiceStopped()
@@ -182,12 +191,13 @@ class AudiophilePlaybackService : Service() {
 
   fun updateVolumeProvider(provider: VolumeProviderCompat?) {
     if (Looper.myLooper() != Looper.getMainLooper()) {
-      mainHandler.post { updateVolumeProvider(provider) }
+      mainHandler.post { updateVolumeProvider(activeVolumeProvider) }
       return
     }
+    val effective = activeVolumeProvider
     try {
-      if (provider != null) {
-        session?.setPlaybackToRemote(provider)
+      if (effective != null) {
+        session?.setPlaybackToRemote(effective)
       } else {
         session?.setPlaybackToLocal(AudioManager.STREAM_MUSIC)
       }
@@ -236,6 +246,11 @@ class AudiophilePlaybackService : Service() {
 
   private fun releaseSession() {
     session?.run {
+      try {
+        setPlaybackToLocal(AudioManager.STREAM_MUSIC)
+      } catch (_: Throwable) {
+        // ignore
+      }
       isActive = false
       release()
     }
@@ -312,7 +327,7 @@ class AudiophilePlaybackService : Service() {
       val mgr = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return
       val ch = NotificationChannel(
         CHANNEL_ID,
-        "Reresonus Audiophile Engine",
+        "Resonus Extended Audiophile Engine",
         NotificationManager.IMPORTANCE_LOW,
       ).apply {
         description = "Keeps USB DAC playback active in the background"
@@ -439,8 +454,8 @@ class AudiophilePlaybackService : Service() {
 
     private const val CHANNEL_ID = "audiophile_engine_playback"
     private const val NOTIFICATION_ID = 4401
-    private const val WAKE_LOCK_TAG = "Reresonus:AudiophileUsbPlayback"
-    private const val WIFI_LOCK_TAG = "Reresonus:AudiophileWifi"
+    private const val WAKE_LOCK_TAG = "ResonusExtended:AudiophileUsbPlayback"
+    private const val WIFI_LOCK_TAG = "ResonusExtended:AudiophileWifi"
 
     const val ACTION_START = "expo.modules.audiophilecore.ACTION_START"
     const val ACTION_UPDATE = "expo.modules.audiophilecore.ACTION_UPDATE"

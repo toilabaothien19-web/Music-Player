@@ -439,7 +439,7 @@ function publishAudiophileSession(song: Song | null | undefined, isPlaying: bool
   const artworkUrl = art && /^https?:\/\//i.test(art) ? art : undefined;
   const durationSec = song.duration || usePlayerStore.getState().durationSec;
   const meta = {
-    title: song.title || 'Reresonus',
+    title: song.title || 'Resonus Extended',
     artist: song.artist ?? '',
     album: song.album ?? '',
     isPlaying,

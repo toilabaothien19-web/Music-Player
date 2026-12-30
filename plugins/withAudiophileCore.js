@@ -96,11 +96,11 @@ module.exports = function withAudiophileCore(config) {
     const strings = cfg.modResults.resources.string ?? [];
     const existing = strings.find((item) => item?.$?.name === 'app_name');
     if (existing) {
-      existing._ = 'Reresonus';
+      existing._ = 'Resonus Extended';
     } else {
       strings.push({
         $: { name: 'app_name' },
-        _: 'Reresonus',
+        _: 'Resonus Extended',
       });
     }
     cfg.modResults.resources.string = strings;

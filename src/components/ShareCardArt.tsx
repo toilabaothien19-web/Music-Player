@@ -155,7 +155,7 @@ export function ShareCardArt({
       )}
       <View style={[styles.footer, { bottom: s(96), gap: s(18) }]}>
         <Image source={LOGO} style={{ width: s(56), height: s(56), borderRadius: s(14) }} />
-        <Text style={[styles.brand, { fontSize: s(38) }]}>Resonus</Text>
+        <Text style={[styles.brand, { fontSize: s(38) }]}>Resonus Extended</Text>
       </View>
     </View>
   );

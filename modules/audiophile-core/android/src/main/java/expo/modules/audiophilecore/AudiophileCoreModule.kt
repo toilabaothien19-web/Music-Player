@@ -30,7 +30,7 @@ class AudiophileCoreModule : Module() {
   }
   private val latestPlaySeq = AtomicLong(0)
   private val onPlaybackThread = ThreadLocal<Boolean>()
-  private var lastTitle: String = "Reresonus"
+  private var lastTitle: String = "Resonus Extended"
   private var lastArtist: String = "Audiophile Engine"
   @Volatile
   private var currentOutputMode: String = "auto"
@@ -125,6 +125,7 @@ class AudiophileCoreModule : Module() {
             val initDb = (dacInfo["initialVolumeDb"] as? Number)?.toFloat()
             volumeController?.onDacConnectionChanged(true, initDb)
           } else {
+            AudiophilePlaybackService.setVolumeProvider(null)
             volumeController?.onDacConnectionChanged(false, null)
             keepAliveManager?.onUsbDetached()
           }
@@ -148,11 +149,17 @@ class AudiophileCoreModule : Module() {
           )
         }
         AudiophilePlaybackService.onServiceStopped = {
+          volumeController?.onPlaybackThread(0, false)
+          volumeController?.onPlaybackChanged(false)
           keepAliveManager?.release()
         }
 
         NativeAudioCore.playbackThreadListener = { tid, isUsbExclusive ->
           keepAliveManager?.onPlaybackThread(tid, isUsbExclusive)
+          volumeController?.onPlaybackThread(tid, isUsbExclusive)
+          if (!isUsbExclusive || tid <= 0) {
+            AudiophilePlaybackService.setVolumeProvider(null)
+          }
         }
 
         NativeAudioCore.playbackStateListener = { playing, posMs, durMs, ended, playSeq ->
@@ -182,7 +189,9 @@ class AudiophileCoreModule : Module() {
         }
 
         NativeAudioCore.playbackErrorListener = { code, message, playSeq ->
+          volumeController?.onPlaybackThread(0, false)
           volumeController?.onPlaybackChanged(false)
+          AudiophilePlaybackService.setVolumeProvider(null)
           keepAliveManager?.onPlaybackState(false)
           safeSendEvent(
             "onPlaybackError",
@@ -274,6 +283,8 @@ class AudiophileCoreModule : Module() {
     }
 
     AsyncFunction("disconnectDac") { promise: Promise ->
+      AudiophilePlaybackService.setVolumeProvider(null)
+      volumeController?.onDacConnectionChanged(false, null)
       usbManager?.disconnect()
       promise.resolve(null)
     }
@@ -282,6 +293,10 @@ class AudiophileCoreModule : Module() {
       val wasExclusive = currentOutputMode == "usb_exclusive" || (usbManager?.isConnected() == true)
       currentOutputMode = mode
       usbManager?.setOutputMode(mode)
+      volumeController?.setOutputMode(mode)
+      if (mode != "usb_exclusive") {
+        AudiophilePlaybackService.setVolumeProvider(null)
+      }
       if (mode != "usb_exclusive" && usbManager?.isConnected() == true) {
         try {
           usbManager?.disconnect(expectHalRebind = (mode == "android_direct" && wasExclusive))
@@ -401,7 +416,9 @@ class AudiophileCoreModule : Module() {
     }
 
     Function("stop") {
+      volumeController?.onPlaybackThread(0, false)
       volumeController?.onPlaybackChanged(false)
+      AudiophilePlaybackService.setVolumeProvider(null)
       runPlaybackBlocking {
         if (NativeAudioCore.isLoaded) {
           try {
@@ -418,6 +435,7 @@ class AudiophileCoreModule : Module() {
 
     Function("pause") {
       volumeController?.onPlaybackChanged(false)
+      AudiophilePlaybackService.setVolumeProvider(null)
       if (NativeAudioCore.isLoaded) {
         NativeAudioCore.nativePause()
       }

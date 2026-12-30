@@ -42,7 +42,12 @@ import {
 
 import { useAccent } from '@/hooks/useAccent';
 import { useT } from '@/i18n';
-import { clearDownloadedApk, currentVersion, RELEASES_PAGE } from '@/lib/appUpdate';
+import {
+  clearDownloadedApk,
+  currentVersion,
+  RELEASES_PAGE,
+  UPSTREAM_UPDATES_DISABLED,
+} from '@/lib/appUpdate';
 import { summarize, type NoteKind, type ReleaseNotes } from '@/lib/releaseNotes';
 import { fetchWhatsNew, updatedFrom } from '@/lib/whatsNew';
 import { useAuthStore } from '@/store/auth';
@@ -66,6 +71,11 @@ let swept = false;
 const TICK_MS = 30 * 60 * 1000;
 
 export function UpdatePrompt() {
+  if (UPSTREAM_UPDATES_DISABLED) return null;
+  return <UpdatePromptInner />;
+}
+
+function UpdatePromptInner() {
   const t = useT();
   const accent = useAccent();
   const enabled = useSettings((s) => s.updateCheck);

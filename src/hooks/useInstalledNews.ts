@@ -10,7 +10,7 @@ import { Linking } from 'react-native';
 import { queryClient } from '@/lib/query';
 import { fetchWhatsNew, type WhatsNew } from '@/lib/whatsNew';
 
-const RELEASES = 'https://github.com/juananzzz/resonus/releases';
+const RELEASES = 'https://github.com/toilabaothien19-web/Music-Player/releases';
 
 export function useInstalledNews() {
   const version = Constants.expoConfig?.version;

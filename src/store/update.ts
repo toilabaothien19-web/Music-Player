@@ -20,6 +20,7 @@ import {
   installApk,
   openInstallSettings,
   RELEASES_PAGE,
+  UPSTREAM_UPDATES_DISABLED,
   type Release,
 } from '@/lib/appUpdate';
 import { useToast } from './toast';
@@ -67,6 +68,7 @@ export const useUpdate = create<UpdateState>((set, get) => ({
   signInFailed: false,
 
   check: async (force = false) => {
+    if (UPSTREAM_UPDATES_DISABLED) return { ok: true, release: null };
     if (get().checking) return { ok: false, release: null };
     set({ checking: true });
     try {
@@ -82,6 +84,7 @@ export const useUpdate = create<UpdateState>((set, get) => ({
   },
 
   start: () => {
+    if (UPSTREAM_UPDATES_DISABLED) return;
     const release = get().release;
     // No APK on the release, or a build without the native module: the release
     // page still does the job, one tap further away.

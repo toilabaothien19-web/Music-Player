@@ -274,7 +274,7 @@ export function WrappedStories({
       <View style={[styles.foot, { bottom: insets.bottom + 14 }]} pointerEvents="none">
         <View style={styles.brand}>
           <Image source={APP_ICON} style={styles.icon} />
-          <Text style={styles.brandText}>Resonus</Text>
+          <Text style={styles.brandText}>Resonus Extended</Text>
         </View>
         <Text style={styles.serverText}>{server}</Text>
       </View>

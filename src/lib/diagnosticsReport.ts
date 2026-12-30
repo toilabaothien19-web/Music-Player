@@ -8,6 +8,7 @@
 import Constants from 'expo-constants';
 
 import { COVER, songCoverUrl, songListSorts } from '@/api/data';
+import { UPSTREAM_UPDATES_DISABLED } from '@/lib/appUpdate';
 import { DISTRIBUTION, SELF_UPDATES } from '@/lib/distribution';
 import { widgetStatus } from '@/lib/homeWidget';
 import { coverSourceOf, mirrorCoverState } from '@/lib/mirrorCovers';
@@ -43,7 +44,7 @@ export function profileLines(): string[] {
     st.autoOfflineSwitch && 'auto offline',
     st.syncQueueFromServer && 'queue sync',
     st.animatedCoverBackground && 'animated cover',
-    SELF_UPDATES && st.updateCheck && 'update check',
+    SELF_UPDATES && !UPSTREAM_UPDATES_DISABLED && st.updateCheck && 'update check',
   ]
     .filter(Boolean)
     .join(', ');

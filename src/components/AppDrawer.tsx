@@ -18,10 +18,16 @@ import Animated, {
 import { scheduleOnRN } from 'react-native-worklets';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
+import { ConnectionProbeSheet } from '@/components/ConnectionProbeSheet';
 import Icon from '@/components/Icon';
 import { ProfileAvatar } from '@/components/ProfileAvatar';
 import { useScreenSize } from '@/hooks/useScreenSize';
 import { useT } from '@/i18n';
+import {
+  probeActiveServer,
+  type ConnectionProbeReport,
+  type RouteKind,
+} from '@/lib/connectionProbe';
 import { haptic } from '@/lib/haptics';
 import { requestAddProfile } from '@/lib/loginIntent';
 import { isActiveProfile } from '@/lib/profileIdentity';
@@ -47,6 +53,12 @@ function audioBadgeLabel(
   return 'AAudio';
 }
 
+function routeShortLabel(kind: RouteKind): string {
+  if (kind === 'lan') return 'LAN';
+  if (kind === 'tailscale') return 'Tailscale';
+  return 'Public';
+}
+
 export function AppDrawer() {
   useTheme();
   const t = useT();
@@ -63,6 +75,9 @@ export function AppDrawer() {
   const outputMode = useAudiophile((s) => s.signalPath.outputMode);
 
   const [closing, setClosing] = useState(false);
+  const [probeOpen, setProbeOpen] = useState(false);
+  const [probeLoading, setProbeLoading] = useState(false);
+  const [probeReport, setProbeReport] = useState<ConnectionProbeReport | null>(null);
   const progress = useSharedValue(0);
 
   const visible = open || closing;
@@ -73,6 +88,22 @@ export function AppDrawer() {
     }
   }, [open, progress]);
 
+  useEffect(() => {
+    if (!open) return;
+    let alive = true;
+    setProbeLoading(true);
+    void probeActiveServer(auth, 4000)
+      .then((res) => {
+        if (alive) setProbeReport(res);
+      })
+      .finally(() => {
+        if (alive) setProbeLoading(false);
+      });
+    return () => {
+      alive = false;
+    };
+  }, [open, auth]);
+
   const backdropStyle = useAnimatedStyle(() => ({
     opacity: progress.value * 0.62,
   }));
@@ -80,8 +111,6 @@ export function AppDrawer() {
   const panelStyle = useAnimatedStyle(() => ({
     transform: [{ translateX: (progress.value - 1) * drawerW }],
   }));
-
-  if (!visible) return null;
 
   const dismiss = (after?: () => void) => {
     setClosing(true);
@@ -109,149 +138,200 @@ export function AppDrawer() {
     });
   };
 
+  const handleOpenProbe = () => {
+    haptic('light');
+    dismiss(() => setProbeOpen(true));
+  };
+
   const badge = audioBadgeLabel(!!connectedDac, outputMode);
   const displayName = auth ? auth.username : t('Local profile');
   const subtitle = auth ? serverName(auth.serverType) : t('Music on your device');
 
+  const primaryProbe = probeReport?.primaryResult ?? null;
+  const probeDotColor = !auth
+    ? '#22C55E'
+    : probeLoading && !probeReport
+      ? colors.textMuted
+      : probeReport?.summaryStatus === 'ok'
+        ? '#22C55E'
+        : probeReport?.summaryStatus === 'degraded'
+          ? '#F59E0B'
+          : '#EF4444';
+  const probePillText = !auth
+    ? t('Local mode')
+    : probeLoading && !probeReport
+      ? t('Checking…')
+      : primaryProbe?.status === 'ok'
+        ? `${routeShortLabel(primaryProbe.routeKind)} · ${primaryProbe.latencyMs ?? 0} ms`
+        : primaryProbe?.status === 'auth_error'
+          ? `${routeShortLabel(primaryProbe.routeKind)} · ${t('Auth')}`
+          : t('Blocked / Offline');
+
   return (
-    <Modal
-      visible={visible}
-      transparent
-      animationType="none"
-      statusBarTranslucent
-      onRequestClose={() => dismiss()}
-    >
-      <View style={styles.root}>
-        <Animated.View style={[styles.backdrop, backdropStyle]}>
-          <Pressable
-            style={StyleSheet.absoluteFill}
-            accessibilityRole="button"
-            accessibilityLabel={t('Close')}
-            onPress={() => dismiss()}
-          />
-        </Animated.View>
-
-        <Animated.View
-          style={[
-            styles.panel,
-            {
-              width: drawerW,
-              paddingTop: insets.top + spacing.lg,
-              paddingBottom: insets.bottom + spacing.lg,
-            },
-            panelStyle,
-          ]}
+    <>
+      {visible ? (
+        <Modal
+          visible={visible}
+          transparent
+          animationType="none"
+          statusBarTranslucent
+          onRequestClose={() => dismiss()}
         >
-          <View style={styles.header}>
-            <Pressable
-              accessibilityRole="button"
-              style={({ pressed }) => [styles.profileRow, pressed && styles.pressed]}
-              onPress={() => navigateTo('/settings/profile')}
-            >
-              <ProfileAvatar
-                photoKey={avatarKey(auth)}
-                name={auth?.username}
-                serverType={auth?.serverType}
-                size={52}
-                ringColor={colors.surface}
-                auth={auth}
+          <View style={styles.root}>
+            <Animated.View style={[styles.backdrop, backdropStyle]}>
+              <Pressable
+                style={StyleSheet.absoluteFill}
+                accessibilityRole="button"
+                accessibilityLabel={t('Close')}
+                onPress={() => dismiss()}
               />
-              <View style={styles.profileText}>
-                <Text style={styles.profileName} numberOfLines={1}>
-                  {displayName}
-                </Text>
-                <Text style={styles.profileSub} numberOfLines={1}>
-                  {subtitle}
-                </Text>
-                <Text style={styles.viewProfile}>{t('View profile')}</Text>
-              </View>
-            </Pressable>
+            </Animated.View>
 
-            <Pressable
-              accessibilityRole="button"
-              style={({ pressed }) => [styles.addAccountBtn, pressed && styles.pressed]}
-              onPress={handleAddAccount}
+            <Animated.View
+              style={[
+                styles.panel,
+                {
+                  width: drawerW,
+                  paddingTop: insets.top + spacing.lg,
+                  paddingBottom: insets.bottom + spacing.lg,
+                },
+                panelStyle,
+              ]}
             >
-              <Icon name="add" size={18} color={colors.text} />
-              <Text style={styles.addAccountText} numberOfLines={1}>
-                {t('Add account or server')}
-              </Text>
-            </Pressable>
-          </View>
-
-          <View style={styles.divider} />
-
-          <View style={styles.menu}>
-            <Pressable
-              accessibilityRole="button"
-              style={({ pressed }) => [styles.row, pressed && styles.pressed]}
-              onPress={() => navigateTo('/settings/sources')}
-            >
-              <Icon name="library-outline" size={22} color={colors.text} />
-              <Text style={styles.rowLabel} numberOfLines={1}>
-                {t('Music sources')}
-              </Text>
-            </Pressable>
-
-            <Pressable
-              accessibilityRole="button"
-              style={({ pressed }) => [styles.row, pressed && styles.pressed]}
-              onPress={() => navigateTo('/settings/usb-exclusive')}
-            >
-              <Icon
-                name={connectedDac ? 'hardware-chip-outline' : 'headset-outline'}
-                size={22}
-                color={connectedDac ? colors.accent : colors.text}
-              />
-              <Text style={styles.rowLabel} numberOfLines={1}>
-                {t('Audio Engine & USB Exclusive')}
-              </Text>
-              <View style={[styles.badge, connectedDac && styles.badgeActive]}>
-                <Text
-                  style={[styles.badgeText, connectedDac && styles.badgeTextActive]}
-                  numberOfLines={1}
+              <View style={styles.header}>
+                <Pressable
+                  accessibilityRole="button"
+                  style={({ pressed }) => [styles.profileRow, pressed && styles.pressed]}
+                  onPress={() => navigateTo('/settings/profile')}
                 >
-                  {badge}
-                </Text>
+                  <ProfileAvatar
+                    photoKey={avatarKey(auth)}
+                    name={auth?.username}
+                    serverType={auth?.serverType}
+                    size={52}
+                    ringColor={colors.surface}
+                    auth={auth}
+                  />
+                  <View style={styles.profileText}>
+                    <Text style={styles.profileName} numberOfLines={1}>
+                      {displayName}
+                    </Text>
+                    <Text style={styles.profileSub} numberOfLines={1}>
+                      {subtitle}
+                    </Text>
+                    <Text style={styles.viewProfile}>{t('View profile')}</Text>
+                  </View>
+                </Pressable>
+
+                <Pressable
+                  accessibilityRole="button"
+                  style={({ pressed }) => [styles.probeCard, pressed && styles.pressed]}
+                  onPress={handleOpenProbe}
+                >
+                  <View style={[styles.probeDot, { backgroundColor: probeDotColor }]} />
+                  <Text style={styles.probeLabel} numberOfLines={1}>
+                    {t('Connection check')}
+                  </Text>
+                  <Text style={styles.probeValue} numberOfLines={1}>
+                    {probePillText}
+                  </Text>
+                  <Icon name="chevron-forward" size={14} color={colors.textMuted} />
+                </Pressable>
+
+                <Pressable
+                  accessibilityRole="button"
+                  style={({ pressed }) => [styles.addAccountBtn, pressed && styles.pressed]}
+                  onPress={handleAddAccount}
+                >
+                  <Icon name="add" size={18} color={colors.text} />
+                  <Text style={styles.addAccountText} numberOfLines={1}>
+                    {t('Add account or server')}
+                  </Text>
+                </Pressable>
               </View>
-            </Pressable>
 
-            <Pressable
-              accessibilityRole="button"
-              style={({ pressed }) => [styles.row, pressed && styles.pressed]}
-              onPress={() => navigateTo('/wrapped')}
-            >
-              <Icon name="sparkles-outline" size={22} color={colors.text} />
-              <Text style={styles.rowLabel} numberOfLines={1}>
-                {t('Listening stats')}
-              </Text>
-            </Pressable>
+              <View style={styles.divider} />
 
-            <Pressable
-              accessibilityRole="button"
-              style={({ pressed }) => [styles.row, pressed && styles.pressed]}
-              onPress={() => navigateTo('/history')}
-            >
-              <Icon name="time-outline" size={22} color={colors.text} />
-              <Text style={styles.rowLabel} numberOfLines={1}>
-                {t('Recents')}
-              </Text>
-            </Pressable>
+              <View style={styles.menu}>
+                <Pressable
+                  accessibilityRole="button"
+                  style={({ pressed }) => [styles.row, pressed && styles.pressed]}
+                  onPress={() => navigateTo('/settings/sources')}
+                >
+                  <Icon name="library-outline" size={22} color={colors.text} />
+                  <Text style={styles.rowLabel} numberOfLines={1}>
+                    {t('Music sources')}
+                  </Text>
+                </Pressable>
 
-            <Pressable
-              accessibilityRole="button"
-              style={({ pressed }) => [styles.row, pressed && styles.pressed]}
-              onPress={() => navigateTo('/settings')}
-            >
-              <Icon name="settings-outline" size={22} color={colors.text} />
-              <Text style={styles.rowLabel} numberOfLines={1}>
-                {t('Settings')}
-              </Text>
-            </Pressable>
+                <Pressable
+                  accessibilityRole="button"
+                  style={({ pressed }) => [styles.row, pressed && styles.pressed]}
+                  onPress={() => navigateTo('/settings/usb-exclusive')}
+                >
+                  <Icon
+                    name={connectedDac ? 'hardware-chip-outline' : 'headset-outline'}
+                    size={22}
+                    color={connectedDac ? colors.accent : colors.text}
+                  />
+                  <Text style={styles.rowLabel} numberOfLines={1}>
+                    {t('Audio Engine & USB Exclusive')}
+                  </Text>
+                  <View style={[styles.badge, connectedDac && styles.badgeActive]}>
+                    <Text
+                      style={[styles.badgeText, connectedDac && styles.badgeTextActive]}
+                      numberOfLines={1}
+                    >
+                      {badge}
+                    </Text>
+                  </View>
+                </Pressable>
+
+                <Pressable
+                  accessibilityRole="button"
+                  style={({ pressed }) => [styles.row, pressed && styles.pressed]}
+                  onPress={() => navigateTo('/wrapped')}
+                >
+                  <Icon name="sparkles-outline" size={22} color={colors.text} />
+                  <Text style={styles.rowLabel} numberOfLines={1}>
+                    {t('Listening stats')}
+                  </Text>
+                </Pressable>
+
+                <Pressable
+                  accessibilityRole="button"
+                  style={({ pressed }) => [styles.row, pressed && styles.pressed]}
+                  onPress={() => navigateTo('/history')}
+                >
+                  <Icon name="time-outline" size={22} color={colors.text} />
+                  <Text style={styles.rowLabel} numberOfLines={1}>
+                    {t('Recents')}
+                  </Text>
+                </Pressable>
+
+                <Pressable
+                  accessibilityRole="button"
+                  style={({ pressed }) => [styles.row, pressed && styles.pressed]}
+                  onPress={() => navigateTo('/settings')}
+                >
+                  <Icon name="settings-outline" size={22} color={colors.text} />
+                  <Text style={styles.rowLabel} numberOfLines={1}>
+                    {t('Settings')}
+                  </Text>
+                </Pressable>
+              </View>
+            </Animated.View>
           </View>
-        </Animated.View>
-      </View>
-    </Modal>
+        </Modal>
+      ) : null}
+
+      <ConnectionProbeSheet
+        visible={probeOpen}
+        initialReport={probeReport}
+        onReport={setProbeReport}
+        onClose={() => setProbeOpen(false)}
+      />
+    </>
   );
 }
 
@@ -300,6 +380,31 @@ const styles = themed((colors) => ({
     fontSize: fontSize.xs,
     fontWeight: '500',
     marginTop: 2,
+  },
+  probeCard: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: spacing.xs + 2,
+    paddingVertical: spacing.xs + 4,
+    paddingHorizontal: spacing.md,
+    borderRadius: radius.md,
+    backgroundColor: colors.surfaceHighlight,
+  },
+  probeDot: {
+    width: 8,
+    height: 8,
+    borderRadius: 4,
+  },
+  probeLabel: {
+    color: colors.text,
+    fontSize: fontSize.xs,
+    fontWeight: '600',
+  },
+  probeValue: {
+    flex: 1,
+    color: colors.textSecondary,
+    fontSize: fontSize.xs,
+    textAlign: 'right',
   },
   addAccountBtn: {
     flexDirection: 'row',

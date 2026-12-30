@@ -159,7 +159,7 @@ export default function TagEditorScreen() {
       if (album.trim()) q.set('album_name', album.trim());
       const resp = await fetch(`https://lrclib.net/api/get?${q.toString()}`, {
         headers: {
-          'User-Agent': 'Reresonus/1.0 (https://github.com/toilabaothien19-web/Music-Player)',
+          'User-Agent': 'Resonus-Extended/1.0 (https://github.com/toilabaothien19-web/Music-Player)',
         },
       });
       if (!resp.ok) {

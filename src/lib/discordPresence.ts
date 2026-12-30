@@ -299,7 +299,7 @@ export function startDiscordPresence(): () => void {
             ? song.title
             : discordCardTitle === 'artist'
               ? song.artist || song.title
-              : 'Resonus',
+              : 'Resonus Extended',
         title: song.title,
         artist,
         album: song.album,
