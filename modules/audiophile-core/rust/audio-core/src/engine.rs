@@ -302,7 +302,7 @@ pub fn resolve_volume_mapping_mode(
         "fixed_100" => "fixed_100",
         "digital" => "digital",
         "dac_hardware" => {
-            if is_usb_exclusive {
+            if is_usb_exclusive && has_hw_vol {
                 "hardware_dac"
             } else {
                 "digital"
@@ -315,6 +315,31 @@ pub fn resolve_volume_mapping_mode(
                 "digital"
             }
         }
+    }
+}
+
+/// Applies runtime digital attenuation fallback when USB Exclusive has to fall back from
+/// `auto` / `dac_hardware` to `digital` (e.g. `SET_CUR` failed mid-stream) while digital
+/// gain is still at `0 dB` and the requested hardware volume is attenuated.
+pub fn apply_usb_runtime_digital_volume_fallback(
+    cfg: &mut DspConfig,
+    hw_vol_db: f32,
+    raw_vol_mode: &str,
+    resolved_vol_mode: &str,
+    is_usb_exclusive: bool,
+    has_hw_vol: bool,
+) -> bool {
+    if is_usb_exclusive
+        && !has_hw_vol
+        && resolved_vol_mode == "digital"
+        && (raw_vol_mode == "auto" || raw_vol_mode == "dac_hardware")
+        && cfg.digital_volume_db >= -0.05
+        && hw_vol_db < -0.05
+    {
+        cfg.digital_volume_db = (hw_vol_db as f64).clamp(-96.0, 0.0);
+        true
+    } else {
+        false
     }
 }
 
@@ -790,6 +815,7 @@ impl AudioEngine {
         self.stop_threads();
         if let Ok(mut g) = self.inner.lock() {
             g.usb_conn = None;
+            g.negotiated = None;
             g.is_playing.store(false, Ordering::SeqCst);
             g.is_paused.store(true, Ordering::SeqCst);
             g.using_integer_pcm.store(false, Ordering::Relaxed);
@@ -1120,6 +1146,7 @@ impl AudioEngine {
 
                 if let Ok(mut g) = engine_ref.lock() {
                     g.negotiated = Some(negotiated.clone());
+                    g.telemetry = sink.telemetry();
                     push_log(
                         &mut g,
                         format!(
@@ -1202,7 +1229,7 @@ impl AudioEngine {
                     }
 
                     // Hot-sync DSP, volume mode, and hardware volume updates without holding the engine mutex.
-                    let (cur_dsp_cfg, cur_hw_vol_db, raw_vol_mode) = {
+                    let (mut cur_dsp_cfg, cur_hw_vol_db, raw_vol_mode) = {
                         let g = lock_or_recover(&engine_ref);
                         let mut cfg = g.dsp_config.clone();
                         cfg.output_bit_depth = negotiated.bit_depth;
@@ -1213,14 +1240,19 @@ impl AudioEngine {
                         )
                     };
                     dsp.update_config(cur_dsp_cfg.clone());
+                    let mut vol_sync_failed = false;
                     if raw_vol_mode != last_vol_mode {
                         last_vol_mode = raw_vol_mode.clone();
                         sink.set_volume_control_mode(&raw_vol_mode);
                         last_vol_db = cur_hw_vol_db;
-                        let _ = sink.set_hardware_volume_db(cur_hw_vol_db);
+                        if sink.set_hardware_volume_db(cur_hw_vol_db).is_err() {
+                            vol_sync_failed = true;
+                        }
                     } else if (cur_hw_vol_db - last_vol_db).abs() > 0.05 {
                         last_vol_db = cur_hw_vol_db;
-                        let _ = sink.set_hardware_volume_db(last_vol_db);
+                        if sink.set_hardware_volume_db(last_vol_db).is_err() {
+                            vol_sync_failed = true;
+                        }
                     }
 
                     let ring_slots = consumer.slots() as u64;
@@ -1228,6 +1260,11 @@ impl AudioEngine {
                     let sink_tel = sink.telemetry();
                     let combined_waterline = sink_tel.buffer_waterline_ms as u64 + est_ring_ms.min(500);
                     waterline_arc.store(combined_waterline, Ordering::Relaxed);
+                    if vol_sync_failed {
+                        if let Ok(mut g) = engine_ref.lock() {
+                            g.telemetry = sink_tel.clone();
+                        }
+                    }
                     let has_hw_vol = if is_usb_exclusive {
                         sink_tel.has_hardware_volume
                     } else {
@@ -1238,6 +1275,16 @@ impl AudioEngine {
                         has_hw_vol,
                         is_usb_exclusive,
                     );
+                    if apply_usb_runtime_digital_volume_fallback(
+                        &mut cur_dsp_cfg,
+                        cur_hw_vol_db,
+                        &raw_vol_mode,
+                        resolved_vol_mode,
+                        is_usb_exclusive,
+                        has_hw_vol,
+                    ) {
+                        dsp.update_config(cur_dsp_cfg.clone());
+                    }
 
                     match consumer.pop() {
                         Ok(DecodedChunk::SeekBarrier { position_ms }) => {
@@ -1851,6 +1898,7 @@ impl AudioEngine {
                             if let Ok(mut g) = engine_ref.lock() {
                                 g.active_track = Some(current_fmt.clone());
                                 g.negotiated = Some(negotiated.clone());
+                                g.telemetry = sink.telemetry();
                             }
                             #[cfg(target_os = "android")]
                             crate::jni_bridge::emit_track_transition(&new_format.uri, event_seq);
@@ -2129,6 +2177,7 @@ impl AudioEngine {
                     }
                     if let Ok(mut g) = engine_ref.lock() {
                         g.negotiated = Some(n);
+                        g.telemetry = sink.telemetry();
                     }
                     let mut tone = SineTestTone::new(440.0, 48_000, -12.0);
                     let mut f64_buf = vec![0.0f64; 1024 * 2];
@@ -2184,75 +2233,6 @@ impl AudioEngine {
         let is_dop = neg.map(|n| n.is_dop).unwrap_or(false);
         let is_raw_dsd = neg.map(|n| n.is_raw_dsd).unwrap_or(false);
 
-        let mut active_dsp_list = Vec::new();
-        if !bp {
-            if g.dsp_config.digital_volume_db < -0.05 {
-                active_dsp_list.push(format!(
-                    "Digital Volume ({:.1} dB)",
-                    g.dsp_config.digital_volume_db
-                ));
-            }
-            if g.dsp_config.digital_headroom_db < -0.05 {
-                active_dsp_list.push(format!(
-                    "Digital Headroom ({:.1} dB)",
-                    g.dsp_config.digital_headroom_db
-                ));
-            }
-            if g.dsp_config.tpdf_dither_enabled && neg.map(|n| n.bit_depth).unwrap_or(24) == 16 {
-                active_dsp_list.push("TPDF Dither (16-bit)".to_string());
-            }
-            if active_peq > 0 {
-                active_dsp_list.push(format!("Parametric EQ ({active_peq} bands)"));
-            }
-            let rg_total = g.dsp_config.replay_gain_db + g.dsp_config.replay_gain_preamp_db;
-            if rg_total.abs() > 0.05 {
-                active_dsp_list.push(format!("ReplayGain ({rg_total:+.1} dB)"));
-            }
-            if g.dsp_config.crossfeed_enabled && g.dsp_config.crossfeed_preset != Bs2bPreset::Off {
-                active_dsp_list.push(format!(
-                    "BS2B Crossfeed ({}, {:.0} Hz / {:.1} dB)",
-                    g.dsp_config.crossfeed_preset.label(),
-                    g.dsp_config.crossfeed_cutoff_hz,
-                    g.dsp_config.crossfeed_feed_db
-                ));
-            }
-            if g.dsp_config.convolver_enabled && !g.dsp_config.convolver_ir_path.is_empty() {
-                let ir_label = if g.dsp_config.convolver_ir_name.is_empty() {
-                    "IR"
-                } else {
-                    g.dsp_config.convolver_ir_name.as_str()
-                };
-                active_dsp_list.push(format!("FIR Convolver ({ir_label})"));
-            }
-            if g.dsp_config.skip_silence_enabled {
-                active_dsp_list.push(format!(
-                    "Skip Silence ({:.0} dB)",
-                    g.dsp_config.skip_silence_threshold_db
-                ));
-            }
-            if g.dsp_config.crossfade_sec >= 0.5 {
-                active_dsp_list.push(format!("Crossfade ({:.1}s)", g.dsp_config.crossfade_sec));
-            }
-            if (g.dsp_config.playback_speed - 1.0).abs() >= 0.01 {
-                active_dsp_list.push(format!("Playback Speed ({:.2}x)", g.dsp_config.playback_speed));
-            }
-            if g.dsp_config.channel_balance.abs() > 0.01 {
-                let side = if g.dsp_config.channel_balance < 0.0 { "L" } else { "R" };
-                let pct = (g.dsp_config.channel_balance.abs() * 100.0).round() as i32;
-                active_dsp_list.push(format!("Channel Balance ({side} {pct}%)"));
-            }
-        }
-        if resampled {
-            active_dsp_list.push(format!(
-                "Resampler ({:.1} → {:.1} kHz)",
-                source_rate as f64 / 1000.0,
-                out_rate as f64 / 1000.0
-            ));
-        }
-        if is_dop {
-            active_dsp_list.push("DoP Packer (0x05/0xFA)".to_string());
-        }
-
         let is_usb_exclusive = g.usb_conn.is_some()
             && matches!(g.output_mode, OutputMode::Auto | OutputMode::UsbExclusive);
         let system_mixer_bypassed = is_usb_exclusive
@@ -2274,8 +2254,106 @@ impl AudioEngine {
         )
         .to_string();
 
+        let mut effective_dsp_cfg = g.dsp_config.clone();
+        if g.usb_conn.as_ref().is_some_and(|u| u.has_volume_control) {
+            apply_usb_runtime_digital_volume_fallback(
+                &mut effective_dsp_cfg,
+                g.hardware_volume_db,
+                &g.usb_exclusive_cfg.volume_control_mode,
+                &volume_mapping_mode,
+                is_usb_exclusive,
+                has_hw_vol,
+            );
+        }
+
+        let mut active_dsp_list = Vec::new();
+        if !bp {
+            if effective_dsp_cfg.digital_volume_db < -0.05 {
+                active_dsp_list.push(format!(
+                    "Digital Volume ({:.1} dB)",
+                    effective_dsp_cfg.digital_volume_db
+                ));
+            }
+            if effective_dsp_cfg.digital_headroom_db < -0.05 {
+                active_dsp_list.push(format!(
+                    "Digital Headroom ({:.1} dB)",
+                    effective_dsp_cfg.digital_headroom_db
+                ));
+            }
+            if effective_dsp_cfg.tpdf_dither_enabled
+                && neg.map(|n| n.bit_depth).unwrap_or(24) == 16
+            {
+                active_dsp_list.push("TPDF Dither (16-bit)".to_string());
+            }
+            if active_peq > 0 {
+                active_dsp_list.push(format!("Parametric EQ ({active_peq} bands)"));
+            }
+            let rg_total =
+                effective_dsp_cfg.replay_gain_db + effective_dsp_cfg.replay_gain_preamp_db;
+            if rg_total.abs() > 0.05 {
+                active_dsp_list.push(format!("ReplayGain ({rg_total:+.1} dB)"));
+            }
+            if effective_dsp_cfg.crossfeed_enabled
+                && effective_dsp_cfg.crossfeed_preset != Bs2bPreset::Off
+            {
+                active_dsp_list.push(format!(
+                    "BS2B Crossfeed ({}, {:.0} Hz / {:.1} dB)",
+                    effective_dsp_cfg.crossfeed_preset.label(),
+                    effective_dsp_cfg.crossfeed_cutoff_hz,
+                    effective_dsp_cfg.crossfeed_feed_db
+                ));
+            }
+            if effective_dsp_cfg.convolver_enabled
+                && !effective_dsp_cfg.convolver_ir_path.is_empty()
+            {
+                let ir_label = if effective_dsp_cfg.convolver_ir_name.is_empty() {
+                    "IR"
+                } else {
+                    effective_dsp_cfg.convolver_ir_name.as_str()
+                };
+                active_dsp_list.push(format!("FIR Convolver ({ir_label})"));
+            }
+            if effective_dsp_cfg.skip_silence_enabled {
+                active_dsp_list.push(format!(
+                    "Skip Silence ({:.0} dB)",
+                    effective_dsp_cfg.skip_silence_threshold_db
+                ));
+            }
+            if effective_dsp_cfg.crossfade_sec >= 0.5 {
+                active_dsp_list.push(format!(
+                    "Crossfade ({:.1}s)",
+                    effective_dsp_cfg.crossfade_sec
+                ));
+            }
+            if (effective_dsp_cfg.playback_speed - 1.0).abs() >= 0.01 {
+                active_dsp_list.push(format!(
+                    "Playback Speed ({:.2}x)",
+                    effective_dsp_cfg.playback_speed
+                ));
+            }
+            if effective_dsp_cfg.channel_balance.abs() > 0.01 {
+                let side = if effective_dsp_cfg.channel_balance < 0.0 {
+                    "L"
+                } else {
+                    "R"
+                };
+                let pct = (effective_dsp_cfg.channel_balance.abs() * 100.0).round() as i32;
+                active_dsp_list.push(format!("Channel Balance ({side} {pct}%)"));
+            }
+        }
+        if resampled {
+            active_dsp_list.push(format!(
+                "Resampler ({:.1} → {:.1} kHz)",
+                source_rate as f64 / 1000.0,
+                out_rate as f64 / 1000.0
+            ));
+        }
+        if is_dop {
+            active_dsp_list.push("DoP Packer (0x05/0xFA)".to_string());
+        }
+
         let bit_perfect_blockers = compute_bit_perfect_blockers(
-            &g.dsp_config,
+            &effective_dsp_cfg,
             &volume_mapping_mode,
             source_rate,
             source_bits,
@@ -2443,7 +2521,7 @@ impl AudioEngine {
             feedback_rate_hz: g.telemetry.feedback_hz,
             feedback_stale: g.telemetry.feedback_stale,
             hardware_volume_db: g.hardware_volume_db,
-            digital_volume_db: g.dsp_config.digital_volume_db as f32,
+            digital_volume_db: effective_dsp_cfg.digital_volume_db as f32,
             urb_errors: g.telemetry.urb_errors,
             underruns: g.telemetry.underruns,
             audio_session_id: g.telemetry.audio_session_id,
@@ -2657,7 +2735,8 @@ mod play_seq_tests {
     fn volume_mapping_mode_resolution() {
         assert_eq!(resolve_volume_mapping_mode("fixed_100", true, true), "fixed_100");
         assert_eq!(resolve_volume_mapping_mode("digital", true, true), "digital");
-        assert_eq!(resolve_volume_mapping_mode("dac_hardware", false, true), "hardware_dac");
+        assert_eq!(resolve_volume_mapping_mode("dac_hardware", false, true), "digital");
+        assert_eq!(resolve_volume_mapping_mode("dac_hardware", true, true), "hardware_dac");
         assert_eq!(resolve_volume_mapping_mode("dac_hardware", true, false), "digital");
         assert_eq!(resolve_volume_mapping_mode("auto", true, true), "hardware_dac");
         assert_eq!(resolve_volume_mapping_mode("auto", false, true), "digital");
@@ -2726,11 +2805,12 @@ mod play_seq_tests {
     fn signal_path_respects_runtime_hw_volume_failure() {
         let eng = AudioEngine::new();
         eng.set_bit_perfect(true);
-        eng.set_digital_volume_db(-6.0);
+        eng.set_hardware_volume_db(-20.0);
+        eng.set_digital_volume_db(0.0);
         {
             let mut g = eng.inner.lock().unwrap();
             g.output_mode = OutputMode::UsbExclusive;
-            g.usb_exclusive_cfg.volume_control_mode = "auto".to_string();
+            g.usb_exclusive_cfg.volume_control_mode = "dac_hardware".to_string();
             g.usb_conn = Some(UsbConnectionInfo {
                 fd: -1,
                 raw_descriptors: Vec::new(),
@@ -2745,11 +2825,91 @@ mod play_seq_tests {
         let json: serde_json::Value =
             serde_json::from_str(&eng.signal_path_json()).expect("valid json");
         assert_eq!(json["volumeMappingMode"], "digital");
+        assert_eq!(json["digitalVolumeDb"], -20.0);
         assert!(json["bitPerfectBlockers"]
             .as_array()
             .unwrap()
             .iter()
             .any(|b| b == "Digital volume"));
+
+        let mut cfg = DspConfig {
+            bit_perfect: true,
+            digital_volume_db: 0.0,
+            ..DspConfig::default()
+        };
+        assert!(apply_usb_runtime_digital_volume_fallback(
+            &mut cfg,
+            -20.0,
+            "dac_hardware",
+            "digital",
+            true,
+            false,
+        ));
+        assert_eq!(cfg.digital_volume_db, -20.0);
+        // Non-USB routes must never inherit default hardware_volume_db.
+        let mut non_usb_cfg = DspConfig {
+            bit_perfect: true,
+            digital_volume_db: 0.0,
+            ..DspConfig::default()
+        };
+        assert!(!apply_usb_runtime_digital_volume_fallback(
+            &mut non_usb_cfg,
+            -20.0,
+            "auto",
+            "digital",
+            false,
+            false,
+        ));
+        assert_eq!(non_usb_cfg.digital_volume_db, 0.0);
+    }
+
+    #[test]
+    fn android_pcm_sinks_clamp_multichannel_to_stereo_and_preserve_mono() {
+        let mut direct = DirectBitPerfectSink::new();
+        let neg_direct_51 = direct
+            .open(&StreamConfig {
+                sample_rate: 48_000,
+                bit_depth: 24,
+                channels: 6,
+                is_dsd: false,
+                bit_perfect: true,
+            })
+            .expect("direct open 5.1");
+        assert_eq!(neg_direct_51.channels, 2);
+
+        let neg_direct_mono = direct
+            .open(&StreamConfig {
+                sample_rate: 48_000,
+                bit_depth: 16,
+                channels: 1,
+                is_dsd: false,
+                bit_perfect: true,
+            })
+            .expect("direct open mono");
+        assert_eq!(neg_direct_mono.channels, 1);
+
+        let mut compat = AudioTrackSink::new();
+        let neg_compat_51 = compat
+            .open(&StreamConfig {
+                sample_rate: 48_000,
+                bit_depth: 16,
+                channels: 6,
+                is_dsd: false,
+                bit_perfect: false,
+            })
+            .expect("compat open 5.1");
+        assert_eq!(neg_compat_51.channels, 2);
+
+        let neg_compat_mono = compat
+            .open(&StreamConfig {
+                sample_rate: 48_000,
+                bit_depth: 16,
+                channels: 1,
+                is_dsd: false,
+                bit_perfect: false,
+            })
+            .expect("compat open mono");
+        assert_eq!(neg_compat_mono.channels, 1);
     }
 
     #[test]

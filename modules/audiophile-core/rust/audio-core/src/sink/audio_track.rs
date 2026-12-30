@@ -26,11 +26,12 @@ impl AudioSink for AudioTrackSink {
     }
 
     fn open(&mut self, cfg: &StreamConfig) -> Result<NegotiatedFormat, String> {
+        let out_channels: u16 = if cfg.channels == 1 { 1 } else { 2 };
         #[cfg(target_os = "android")]
         {
             let rc = crate::jni_bridge::compat_audio_track_open(
                 cfg.sample_rate as i32,
-                cfg.channels as i32,
+                out_channels as i32,
                 cfg.bit_depth as i32,
             );
             if rc < 0 {
@@ -38,13 +39,13 @@ impl AudioSink for AudioTrackSink {
             }
         }
         self.sample_rate = cfg.sample_rate;
-        self.channels = cfg.channels;
+        self.channels = out_channels;
         self.bit_depth = cfg.bit_depth;
         self.opened = true;
         Ok(NegotiatedFormat {
             sample_rate: cfg.sample_rate,
             bit_depth: cfg.bit_depth,
-            channels: cfg.channels,
+            channels: out_channels,
             is_raw_dsd: false,
             is_dop: false,
             is_bit_perfect: false,

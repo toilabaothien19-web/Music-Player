@@ -1089,7 +1089,10 @@ impl UsbExclusiveSink {
             }
             let urb = unsafe { &*(reaped_ptr as *const UsbDevFsUrb) };
             let tag = urb.usercontext as usize;
-            if urb.status != 0 || urb.error_count > 0 {
+            let cancelled_during_drain = self.draining
+                && urb.error_count == 0
+                && (urb.status == -libc::ENOENT || urb.status == -libc::ECONNRESET);
+            if !cancelled_during_drain && (urb.status != 0 || urb.error_count > 0) {
                 self.urb_errors += 1;
             }
             if tag >= 0xF000 {
@@ -1750,6 +1753,9 @@ impl AudioSink for UsbExclusiveSink {
         if total_frames == 0 {
             return Ok(0);
         }
+        if !self.fb_urbs.is_empty() && !self.fb_urbs.iter().any(|u| u.in_flight) {
+            self.submit_feedback_urbs(&alt);
+        }
         // Buffer all incoming samples so leftover frames across chunk boundaries
         // stitch seamlessly into the next full ISO URB (never emitting runt packets).
         self.pending_pcm.extend_from_slice(&interleaved[..total_frames * ch]);
@@ -1869,6 +1875,9 @@ impl AudioSink for UsbExclusiveSink {
         self.note_entry_underrun();
         if interleaved_msb.is_empty() {
             return Ok(0);
+        }
+        if !self.fb_urbs.is_empty() && !self.fb_urbs.iter().any(|u| u.in_flight) {
+            self.submit_feedback_urbs(&alt);
         }
         self.pending_dsd.extend_from_slice(interleaved_msb);
 
@@ -2186,6 +2195,8 @@ impl AudioSink for UsbExclusiveSink {
         self.stream_started = false;
         self.clear_pending_buffers();
         self.discard_all_urbs();
+        self.stream_started_instant = None;
+        self.last_feedback_instant = None;
     }
 
     fn close(&mut self) {
@@ -2718,5 +2729,124 @@ mod tests {
         // Residual tail beyond the 10 real frames (10 * 2 * 3 = 60 bytes) is zero-padded.
         assert!(urb_bytes.len() > 60);
         assert!(urb_bytes[60..].iter().all(|&b| b == 0));
+    }
+
+    #[test]
+    fn pause_resets_feedback_timestamps_ignores_cancel_and_resubmits_fb_urbs() {
+        use crate::usb_uac::{
+            AC_CLOCK_SOURCE, AC_HEADER, AS_FORMAT_TYPE, AS_GENERAL, EP_SYNC_ASYNC,
+            EP_TYPE_ISOCH, EP_USAGE_DATA, EP_USAGE_FEEDBACK, USB_CLASS_AUDIO, USB_DESC_CONFIG,
+            USB_DESC_CS_INTERFACE, USB_DESC_ENDPOINT, USB_DESC_INTERFACE,
+            USB_SUBCLASS_AUDIOCONTROL, USB_SUBCLASS_AUDIOSTREAMING,
+        };
+        let raw = vec![
+            9, USB_DESC_CONFIG, 0x00, 0x00, 2, 1, 0, 0x80, 50,
+            9, USB_DESC_INTERFACE, 0, 0, 0, USB_CLASS_AUDIO, USB_SUBCLASS_AUDIOCONTROL, 0x20, 0,
+            9, USB_DESC_CS_INTERFACE, AC_HEADER, 0x00, 0x02, 0x08, 0x40, 0x00, 0x00,
+            8, USB_DESC_CS_INTERFACE, AC_CLOCK_SOURCE, 41, 0x03, 0x07, 0x00, 0x00,
+            9, USB_DESC_INTERFACE, 1, 1, 2, USB_CLASS_AUDIO, USB_SUBCLASS_AUDIOSTREAMING, 0x20, 0,
+            16, USB_DESC_CS_INTERFACE, AS_GENERAL, 1, 0x00, 0x01,
+            0x01, 0x00, 0x00, 0x00, 2, 0x03, 0x00, 0x00, 0x00, 0x00,
+            6, USB_DESC_CS_INTERFACE, AS_FORMAT_TYPE, 0x01, 4, 24,
+            7, USB_DESC_ENDPOINT, 0x01, EP_TYPE_ISOCH | EP_SYNC_ASYNC | EP_USAGE_DATA,
+            0x90, 0x01, 1,
+            7, USB_DESC_ENDPOINT, 0x81, EP_TYPE_ISOCH | EP_USAGE_FEEDBACK,
+            0x04, 0x00, 4,
+        ];
+
+        #[derive(Default)]
+        struct FbState {
+            fb_submits: usize,
+            in_flight_fb: std::collections::VecDeque<usize>,
+            reap_cancelled: std::collections::VecDeque<usize>,
+        }
+        struct FbTransport {
+            state: std::sync::Arc<std::sync::Mutex<FbState>>,
+        }
+        impl UsbIoctlTransport for FbTransport {
+            fn ioctl(&mut self, req: u64, arg: *mut c_void) -> Result<i32, (Option<i32>, String)> {
+                let mut st = self.state.lock().unwrap();
+                match req {
+                    USBDEVFS_SUBMITURB => {
+                        let urb = unsafe { &*(arg as *const UsbDevFsUrb) };
+                        if urb.usercontext as usize >= 0xF000 {
+                            st.fb_submits += 1;
+                            st.in_flight_fb.push_back(arg as usize);
+                        }
+                        Ok(0)
+                    }
+                    USBDEVFS_DISCARDURB => {
+                        let urb = unsafe { &*(arg as *const UsbDevFsUrb) };
+                        if urb.usercontext as usize >= 0xF000 {
+                            let addr = arg as usize;
+                            st.in_flight_fb.retain(|&p| p != addr);
+                            st.reap_cancelled.push_back(addr);
+                        }
+                        Ok(0)
+                    }
+                    USBDEVFS_REAPURBNDELAY => {
+                        if let Some(addr) = st.reap_cancelled.pop_front() {
+                            let urb = unsafe { &mut *(addr as *mut UsbDevFsUrb) };
+                            urb.status = -libc::ENOENT;
+                            urb.error_count = 0;
+                            unsafe { *(arg as *mut *mut c_void) = addr as *mut c_void };
+                            Ok(0)
+                        } else {
+                            Err((Some(libc::EAGAIN), "EAGAIN".to_string()))
+                        }
+                    }
+                    _ => Ok(0),
+                }
+            }
+            fn poll_out(&mut self, _timeout_ms: i32) -> Result<(), (Option<i32>, String)> {
+                Ok(())
+            }
+        }
+
+        let state = std::sync::Arc::new(std::sync::Mutex::new(FbState::default()));
+        let transport = UsbTransport::Mock(std::sync::Mutex::new(Box::new(FbTransport {
+            state: state.clone(),
+        })));
+        let mut sink = UsbExclusiveSink::with_transport(
+            transport,
+            &raw,
+            "Mock UAC2 FB".to_string(),
+            UsbExclusiveConfig::default(),
+        )
+        .expect("sink init");
+        sink.open(&StreamConfig {
+            sample_rate: 96_000,
+            bit_depth: 24,
+            channels: 2,
+            is_dsd: false,
+            bit_perfect: true,
+        })
+        .expect("open");
+        let initial_fb_submits = state.lock().unwrap().fb_submits;
+        assert!(initial_fb_submits > 0);
+        assert!(sink.fb_urbs.iter().any(|u| u.in_flight));
+
+        sink.stream_started = true;
+        sink.stream_started_instant = Some(
+            std::time::Instant::now()
+                .checked_sub(std::time::Duration::from_secs(5))
+                .unwrap_or_else(std::time::Instant::now),
+        );
+        sink.last_feedback_instant = Some(std::time::Instant::now());
+
+        // Pause discards all URBs, clears feedback timestamps, and must NOT count -ENOENT as URB error.
+        sink.pause();
+        assert!(!sink.fb_urbs.iter().any(|u| u.in_flight));
+        assert!(sink.stream_started_instant.is_none());
+        assert!(sink.last_feedback_instant.is_none());
+        assert_eq!(sink.telemetry().urb_errors, 0);
+        assert!(!sink.telemetry().feedback_stale);
+
+        // Next write after pause/resume must resubmit feedback URBs immediately.
+        let chunk = vec![0i32; 16 * 2];
+        let _ = sink.write_pcm_i32(&chunk, 24).expect("write after pause");
+        assert!(state.lock().unwrap().fb_submits > initial_fb_submits);
+        assert!(sink.fb_urbs.iter().any(|u| u.in_flight));
+        assert!(!sink.telemetry().feedback_stale);
     }
 }

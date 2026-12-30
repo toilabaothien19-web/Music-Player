@@ -30,22 +30,23 @@ impl AudioSink for DirectBitPerfectSink {
     }
 
     fn open(&mut self, cfg: &StreamConfig) -> Result<NegotiatedFormat, String> {
+        let out_channels: u16 = if cfg.channels == 1 { 1 } else { 2 };
         #[cfg(target_os = "android")]
         {
             let bp = crate::jni_bridge::direct_audio_track_open(
                 cfg.sample_rate as i32,
-                cfg.channels as i32,
+                out_channels as i32,
                 cfg.bit_depth as i32,
                 cfg.bit_perfect,
             );
             if bp < 0 {
                 return Err("DirectAudioTrackBridge failed to open AudioTrack".to_string());
             }
-            let is_bit_perfect_active = bp == 2;
+            let is_bit_perfect_active = bp == 2 && out_channels == cfg.channels;
             let actual_bits = crate::jni_bridge::direct_audio_track_bit_depth();
             let actual_dev = crate::jni_bridge::direct_audio_track_device_name();
             self.sample_rate = cfg.sample_rate;
-            self.channels = cfg.channels;
+            self.channels = out_channels;
             self.bit_depth = if actual_bits > 0 {
                 actual_bits as u8
             } else {
@@ -76,13 +77,13 @@ impl AudioSink for DirectBitPerfectSink {
         #[cfg(not(target_os = "android"))]
         {
             self.sample_rate = cfg.sample_rate;
-            self.channels = cfg.channels;
+            self.channels = out_channels;
             self.bit_depth = cfg.bit_depth;
             self.opened = true;
             Ok(NegotiatedFormat {
                 sample_rate: cfg.sample_rate,
                 bit_depth: cfg.bit_depth,
-                channels: cfg.channels,
+                channels: out_channels,
                 is_raw_dsd: false,
                 is_dop: false,
                 is_bit_perfect: false,

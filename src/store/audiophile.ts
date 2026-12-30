@@ -765,8 +765,8 @@ export const useAudiophile = create<AudiophileState>((set, get) => ({
                 signalPath: {
                   ...s.signalPath,
                   ...(e.isHardware
-                    ? { hardwareVolumeDb: snapped }
-                    : { digitalVolumeDb: snapped }),
+                    ? { hardwareVolumeDb: snapped, digitalVolumeDb: 0 }
+                    : { digitalVolumeDb: snapped, hardwareVolumeDb: 0 }),
                 },
               }));
               get().refreshTelemetry();
@@ -775,11 +775,13 @@ export const useAudiophile = create<AudiophileState>((set, get) => ({
         );
         audiophileNative.addListener<DacStateEvent>('onDacStateChange', (e) => {
           if (e.connected && e.dac) {
-            const vol =
-              typeof e.dac.initialVolumeDb === 'number'
-                ? e.dac.initialVolumeDb
-                : get().hardwareVolumeDb;
             const curMode = get().outputMode;
+            const vol =
+              get().volumeControlMode === 'fixed_100'
+                ? 0
+                : typeof e.dac.initialVolumeDb === 'number'
+                  ? e.dac.initialVolumeDb
+                  : get().hardwareVolumeDb;
             const shouldPrompt = curMode === 'usb_exclusive' && get().askUsbVolumeOnConnect;
             set({
               connectedDac: e.dac,
@@ -1448,9 +1450,11 @@ export const useAudiophile = create<AudiophileState>((set, get) => ({
         set({
           connectedDac: info,
           hardwareVolumeDb:
-            typeof info.initialVolumeDb === 'number'
-              ? info.initialVolumeDb
-              : get().hardwareVolumeDb,
+            get().volumeControlMode === 'fixed_100'
+              ? 0
+              : typeof info.initialVolumeDb === 'number'
+                ? info.initialVolumeDb
+                : get().hardwareVolumeDb,
           lastError: '',
         });
         get().detectDacs();

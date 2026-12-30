@@ -80,6 +80,7 @@ struct AAudioVtable {
     close_stream: FnStreamOp,
     write: FnStreamWrite,
     get_sample_rate: FnStreamGetInt,
+    get_channel_count: FnStreamGetInt,
     get_format: FnStreamGetInt,
     get_xrun_count: FnStreamGetInt,
 }
@@ -123,6 +124,7 @@ impl AAudioVtable {
             close_stream: sym!("AAudioStream_close", FnStreamOp),
             write: sym!("AAudioStream_write", FnStreamWrite),
             get_sample_rate: sym!("AAudioStream_getSampleRate", FnStreamGetInt),
+            get_channel_count: sym!("AAudioStream_getChannelCount", FnStreamGetInt),
             get_format: sym!("AAudioStream_getFormat", FnStreamGetInt),
             get_xrun_count: sym!("AAudioStream_getXRunCount", FnStreamGetInt),
         })
@@ -185,9 +187,10 @@ impl OboeSink {
                 return Err("AAudio_createStreamBuilder failed".to_string());
             }
 
+            let req_ch: u16 = if cfg.channels == 1 { 1 } else { 2 };
             (vt.set_direction)(builder, AAUDIO_DIRECTION_OUTPUT);
             (vt.set_sample_rate)(builder, cfg.sample_rate as i32);
-            (vt.set_channel_count)(builder, cfg.channels as i32);
+            (vt.set_channel_count)(builder, req_ch as i32);
             let req_fmt = if cfg.bit_depth > 16 {
                 AAUDIO_FORMAT_PCM_I32
             } else {
@@ -218,6 +221,7 @@ impl OboeSink {
             }
 
             let actual_rate = (vt.get_sample_rate)(stream) as u32;
+            let actual_ch = (vt.get_channel_count)(stream);
             let actual_fmt = (vt.get_format)(stream);
             self.actual_format = match actual_fmt {
                 AAUDIO_FORMAT_PCM_I16
@@ -234,7 +238,11 @@ impl OboeSink {
             } else {
                 cfg.sample_rate
             };
-            self.channels = cfg.channels;
+            self.channels = if actual_ch > 0 {
+                actual_ch as u16
+            } else {
+                req_ch
+            };
             self.bit_depth = match self.actual_format {
                 AAUDIO_FORMAT_PCM_I16 => 16,
                 AAUDIO_FORMAT_PCM_I24_PACKED => 24,
@@ -247,7 +255,9 @@ impl OboeSink {
                 channels: self.channels,
                 is_raw_dsd: false,
                 is_dop: false,
-                is_bit_perfect: cfg.bit_perfect && self.sample_rate == cfg.sample_rate,
+                is_bit_perfect: cfg.bit_perfect
+                    && self.sample_rate == cfg.sample_rate
+                    && self.channels == cfg.channels,
                 system_mixer_bypassed: false,
                 backend_label: "AAudio (Oboe)".to_string(),
                 device_name: None,
@@ -270,14 +280,15 @@ impl OboeSink {
                 return Err("libOpenSLES.so unavailable".to_string());
             }
             unsafe { libc::dlclose(lib) };
+            let out_channels: u16 = if cfg.channels == 1 { 1 } else { 2 };
             self.active_backend = ActiveOboeBackend::OpenslEs;
             self.opensl_bridge_active = true;
             self.sample_rate = cfg.sample_rate;
-            self.channels = cfg.channels;
+            self.channels = out_channels;
             self.bit_depth = cfg.bit_depth.min(24);
             let open_rc = crate::jni_bridge::compat_audio_track_open(
                 cfg.sample_rate as i32,
-                cfg.channels as i32,
+                out_channels as i32,
                 self.bit_depth as i32,
             );
             if open_rc < 0 {
