@@ -32,7 +32,7 @@ import {
 import { useLocalProfile } from '@/hooks/useLocalProfile';
 import { useT } from '@/i18n';
 import { useAuthStore } from '@/store/auth';
-import { useAudiophile } from '@/store/audiophile';
+import { useAudiophile, type TransientFocusLossMode } from '@/store/audiophile';
 import { useTheme } from '@/theme';
 import {
   BITRATE_OPTIONS,
@@ -55,6 +55,14 @@ export default function PlaybackSettings() {
   const local = useLocalProfile();
   const audiophileAvailable = useAudiophile((s) => s.nativeAvailable);
   const audiophileBitPerfect = useAudiophile((s) => s.bitPerfect);
+  const audioFocusEnabled = useAudiophile((s) => s.audioFocusEnabled);
+  const setAudioFocusEnabled = useAudiophile((s) => s.setAudioFocusEnabled);
+  const transientFocusLossMode = useAudiophile((s) => s.transientFocusLossMode);
+  const setTransientFocusLossMode = useAudiophile((s) => s.setTransientFocusLossMode);
+  const showNotificationCloseButton = useAudiophile((s) => s.showNotificationCloseButton);
+  const setShowNotificationCloseButton = useAudiophile((s) => s.setShowNotificationCloseButton);
+  const terminateOnTaskRemoved = useAudiophile((s) => s.terminateOnTaskRemoved);
+  const setTerminateOnTaskRemoved = useAudiophile((s) => s.setTerminateOnTaskRemoved);
   const rgBypassed = Platform.OS === 'android' && audiophileAvailable && audiophileBitPerfect;
   const maxBitRate = useSettings((s) => s.maxBitRate);
   const setMaxBitRate = useSettings((s) => s.setMaxBitRate);
@@ -371,6 +379,60 @@ export default function PlaybackSettings() {
             />
           )}
         </SettingsGroup>
+
+        {Platform.OS === 'android' ? (
+          <>
+            <Text style={settingsStyles.sectionTitle}>{t('System & audio focus')}</Text>
+            <SettingsGroup>
+              <SwitchList
+                options={[
+                  {
+                    label: t('Audio focus'),
+                    description: t(
+                      'Pause or lower volume when other apps play sound or navigation prompts.',
+                    ),
+                    value: audioFocusEnabled,
+                    onChange: setAudioFocusEnabled,
+                  },
+                ]}
+              />
+              <SelectList<TransientFocusLossMode>
+                label={t('Temporary audio focus loss')}
+                description={t(
+                  'In Bit-Perfect fixed-volume mode, ducking pauses instead of altering the signal.',
+                )}
+                options={[
+                  { value: 'duck', label: t('Lower volume (duck)') },
+                  { value: 'pause', label: t('Pause and resume') },
+                  { value: 'ignore', label: t('Ignore') },
+                ]}
+                value={transientFocusLossMode}
+                onChange={setTransientFocusLossMode}
+                disabled={!audioFocusEnabled}
+              />
+              <SwitchList
+                options={[
+                  {
+                    label: t('Show close button in notification'),
+                    description: t(
+                      'Adds a one-tap Close button to stop playback, release the USB DAC, and dismiss the notification.',
+                    ),
+                    value: showNotificationCloseButton,
+                    onChange: setShowNotificationCloseButton,
+                  },
+                  {
+                    label: t('Terminate when removed from Recents'),
+                    description: t(
+                      'Swiping the app away from Recents stops playback, releases the USB DAC, and closes background services.',
+                    ),
+                    value: terminateOnTaskRemoved,
+                    onChange: setTerminateOnTaskRemoved,
+                  },
+                ]}
+              />
+            </SettingsGroup>
+          </>
+        ) : null}
       </SettingsScroll>
     </SettingsPage>
   );

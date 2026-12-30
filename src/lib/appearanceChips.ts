@@ -16,7 +16,7 @@ export const APPEARANCE_CHIPS: { key: AppearanceChip; label: string; settings: s
   {
     key: 'lists',
     label: 'Lists',
-    settings: ['Density', 'Show artwork', 'Show song duration', 'Show rating', 'Show explicit tag', 'Show description', 'Playlist cover color'],
+    settings: ['Density', 'Show artwork', 'Show song duration', 'Show rating', 'Show Play Next button in song lists', 'Show explicit tag', 'Show description', 'Playlist cover color'],
   },
   {
     key: 'album',

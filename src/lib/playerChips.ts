@@ -66,6 +66,7 @@ export const PLAYER_CHIPS: { key: PlayerChip; label: string; settings: string[] 
       'Lyrics weight',
       'Lyrics alignment',
       'Show Japanese Romaji',
+      'Car Bluetooth lyrics',
       'Blur inactive lyrics',
       'Show lyrics card',
       'Lyrics card background',

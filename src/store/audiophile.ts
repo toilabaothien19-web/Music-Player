@@ -20,30 +20,40 @@ import {
   type DeviceEqPreset,
 } from '@/lib/deviceEq';
 import { appendPlaybackLog, getPlaybackLogs, mergeSanitizedLogs } from '@/lib/playbackLog';
+import {
+  buildDefaultAudiophilePrefs,
+  DEFAULT_PEQ_BANDS as DEFAULT_BANDS,
+  extractAudiophilePrefs,
+  resolveTransientFocusLossAction,
+  type AudiophileStoredPrefs,
+  type CrossfeedPreset,
+  type DigitalHeadroomDb,
+  type OutputBitDepthPref,
+  type OutputMode,
+  type PeqFilterBand,
+  type PeqFilterType,
+  type TransientFocusLossMode,
+  type VolumeControlMode,
+} from '@/lib/audiophileDefaults';
 import { getItem, setItem } from '@/lib/storage';
 import { useToast } from '@/store/toast';
 
+export {
+  buildDefaultAudiophilePrefs,
+  extractAudiophilePrefs,
+  resolveTransientFocusLossAction,
+  type AudiophileStoredPrefs,
+  type CrossfeedPreset,
+  type DigitalHeadroomDb,
+  type OutputBitDepthPref,
+  type OutputMode,
+  type PeqFilterBand,
+  type PeqFilterType,
+  type TransientFocusLossMode,
+  type VolumeControlMode,
+};
+
 const STORAGE_KEY = 'resonus.audiophile';
-
-export type CrossfeedPreset = 'off' | 'default' | 'chu_moy' | 'jan_meier' | 'custom';
-
-export type OutputMode =
-  | 'auto'
-  | 'usb_exclusive'
-  | 'android_direct'
-  | 'aaudio'
-  | 'opensl_es'
-  | 'audio_track';
-
-export type PeqFilterType = 'PK' | 'LSC' | 'HSC' | 'LS' | 'HS' | 'LP' | 'HP' | 'BP' | 'NO' | 'AP';
-
-export interface PeqFilterBand {
-  enabled: boolean;
-  type: PeqFilterType;
-  freq: number;
-  gain: number;
-  q: number;
-}
 
 export interface UsbDacInfo {
   deviceId: number;
@@ -107,12 +117,6 @@ export interface SignalPathInfo {
   usbVidPid: string;
   uacVersion: string;
 }
-
-export type VolumeControlMode = 'auto' | 'dac_hardware' | 'digital' | 'fixed_100';
-
-export type OutputBitDepthPref = 0 | 16 | 24 | 32;
-
-export type DigitalHeadroomDb = 0 | -1 | -2 | -3 | -6;
 
 export interface BatteryDiagnosticsInfo {
   batteryUnrestricted: boolean;
@@ -227,6 +231,8 @@ export interface NativeAudiophileCore {
     volumeControlMode: string,
   ) => void;
   setOneUiKeepAliveEnabled?: (enabled: boolean) => void;
+  setAudioFocusOptions?: (enabled: boolean, mode: TransientFocusLossMode) => void;
+  setNotificationOptions?: (showCloseButton: boolean, terminateOnTaskRemoved: boolean) => void;
   resetSignalStats: () => void;
   getBatteryDiagnostics: () => BatteryDiagnosticsInfo;
   openBatteryOptimizationSettings: () => boolean;
@@ -397,14 +403,6 @@ const EMPTY_DIAGNOSTICS: DiagnosticsInfo = {
   recentLogs: [],
 };
 
-const DEFAULT_BANDS: PeqFilterBand[] = [
-  { enabled: true, type: 'LSC', freq: 105, gain: 0, q: 0.71 },
-  { enabled: true, type: 'PK', freq: 500, gain: 0, q: 1.0 },
-  { enabled: true, type: 'PK', freq: 2000, gain: 0, q: 1.4 },
-  { enabled: true, type: 'PK', freq: 6000, gain: 0, q: 2.0 },
-  { enabled: true, type: 'HSC', freq: 10000, gain: 0, q: 0.71 },
-];
-
 /** Pure-TS EqualizerAPO / AutoEQ preset parser used as immediate preview/fallback. */
 export function parseAutoEqPresetText(
   text: string,
@@ -461,47 +459,7 @@ export function parseAutoEqPresetText(
   return { preampDb, filters };
 }
 
-interface StoredPrefs {
-  outputMode: OutputMode;
-  autoSwitchUsbDac: boolean;
-  bitPerfect: boolean;
-  peqEnabled: boolean;
-  peqPreampDb: number;
-  peqFilters: PeqFilterBand[];
-  channelBalance: number;
-  targetSampleRate: number;
-  safeVolumeOnNewDac: boolean;
-  safeVolumeDb: number;
-  autoDeviceEqEnabled: boolean;
-  devicePresets: DeviceEqPreset[];
-  volumeButtonControlEnabled: boolean;
-  volumeStepDb: number;
-  crossfeedEnabled: boolean;
-  crossfeedPreset: CrossfeedPreset;
-  crossfeedCutoffHz: number;
-  crossfeedFeedDb: number;
-  convolverEnabled: boolean;
-  convolverIrPath: string;
-  convolverIrName: string;
-  skipSilenceEnabled: boolean;
-  skipSilenceThresholdDb: number;
-  skipSilenceMinMs: number;
-  crossfadeSec: number;
-  playbackSpeed: number;
-  outputBitDepthPref: OutputBitDepthPref;
-  volumeControlMode: VolumeControlMode;
-  smoothVolumeHandoff: boolean;
-  digitalHeadroomDb: DigitalHeadroomDb;
-  tpdfDitherEnabled: boolean;
-  fgBufferMs: number;
-  bgBufferMs: number;
-  bitDepthCompat: boolean;
-  channelCompat: boolean;
-  delayedUsbLink: boolean;
-  usbPromptWhenClosed: boolean;
-  askUsbVolumeOnConnect: boolean;
-  oneUiKeepAliveEnabled: boolean;
-}
+type StoredPrefs = AudiophileStoredPrefs;
 
 interface AudiophileState extends StoredPrefs {
   hydrated: boolean;
@@ -562,6 +520,12 @@ interface AudiophileState extends StoredPrefs {
     dontAskAgain: boolean,
   ) => void;
   setOneUiKeepAliveEnabled: (on: boolean) => void;
+  setAudioFocusEnabled: (on: boolean) => void;
+  setTransientFocusLossMode: (mode: TransientFocusLossMode) => void;
+  setShowNotificationCloseButton: (on: boolean) => void;
+  setTerminateOnTaskRemoved: (on: boolean) => void;
+  restoreDefaults: () => AudiophileStoredPrefs;
+  applyPrefsSnapshot: (snapshot: AudiophileStoredPrefs) => void;
   resetSignalStats: () => void;
   getBatteryDiagnostics: () => BatteryDiagnosticsInfo;
   openBatteryOptimizationSettings: () => boolean;
@@ -602,47 +566,7 @@ function crossfeedDefaults(preset: CrossfeedPreset): [number, number] {
 }
 
 function persistPrefs(s: StoredPrefs) {
-  const data: StoredPrefs = {
-    outputMode: s.outputMode,
-    autoSwitchUsbDac: s.autoSwitchUsbDac,
-    bitPerfect: s.bitPerfect,
-    peqEnabled: s.peqEnabled,
-    peqPreampDb: s.peqPreampDb,
-    peqFilters: s.peqFilters,
-    channelBalance: s.channelBalance,
-    targetSampleRate: s.targetSampleRate,
-    safeVolumeOnNewDac: s.safeVolumeOnNewDac,
-    safeVolumeDb: s.safeVolumeDb,
-    autoDeviceEqEnabled: s.autoDeviceEqEnabled,
-    devicePresets: s.devicePresets,
-    volumeButtonControlEnabled: s.volumeButtonControlEnabled,
-    volumeStepDb: s.volumeStepDb,
-    crossfeedEnabled: s.crossfeedEnabled,
-    crossfeedPreset: s.crossfeedPreset,
-    crossfeedCutoffHz: s.crossfeedCutoffHz,
-    crossfeedFeedDb: s.crossfeedFeedDb,
-    convolverEnabled: s.convolverEnabled,
-    convolverIrPath: s.convolverIrPath,
-    convolverIrName: s.convolverIrName,
-    skipSilenceEnabled: s.skipSilenceEnabled,
-    skipSilenceThresholdDb: s.skipSilenceThresholdDb,
-    skipSilenceMinMs: s.skipSilenceMinMs,
-    crossfadeSec: s.crossfadeSec,
-    playbackSpeed: s.playbackSpeed,
-    outputBitDepthPref: s.outputBitDepthPref,
-    volumeControlMode: s.volumeControlMode,
-    smoothVolumeHandoff: s.smoothVolumeHandoff,
-    digitalHeadroomDb: s.digitalHeadroomDb,
-    tpdfDitherEnabled: s.tpdfDitherEnabled,
-    fgBufferMs: s.fgBufferMs,
-    bgBufferMs: s.bgBufferMs,
-    bitDepthCompat: s.bitDepthCompat,
-    channelCompat: s.channelCompat,
-    delayedUsbLink: s.delayedUsbLink,
-    usbPromptWhenClosed: s.usbPromptWhenClosed,
-    askUsbVolumeOnConnect: s.askUsbVolumeOnConnect,
-    oneUiKeepAliveEnabled: s.oneUiKeepAliveEnabled,
-  };
+  const data = extractAudiophilePrefs(s);
   void setItem(STORAGE_KEY, JSON.stringify(data));
 }
 
@@ -691,6 +615,11 @@ function syncAllToNative(s: StoredPrefs) {
     audiophileNative.setDigitalHeadroomDb(s.digitalHeadroomDb);
     audiophileNative.setTpdfDither(s.tpdfDitherEnabled);
     audiophileNative.setOneUiKeepAliveEnabled?.(s.oneUiKeepAliveEnabled);
+    audiophileNative.setAudioFocusOptions?.(s.audioFocusEnabled, s.transientFocusLossMode);
+    audiophileNative.setNotificationOptions?.(
+      s.showNotificationCloseButton,
+      s.terminateOnTaskRemoved,
+    );
     syncUsbExclusiveToNative(s);
   } catch {
     // ignore if native library not loaded
@@ -700,45 +629,7 @@ function syncAllToNative(s: StoredPrefs) {
 export const useAudiophile = create<AudiophileState>((set, get) => ({
   hydrated: false,
   nativeAvailable: false,
-  outputMode: 'auto',
-  autoSwitchUsbDac: true,
-  bitPerfect: true,
-  peqEnabled: false,
-  peqPreampDb: 0,
-  peqFilters: DEFAULT_BANDS,
-  channelBalance: 0,
-  targetSampleRate: 0,
-  safeVolumeOnNewDac: true,
-  safeVolumeDb: -20,
-  autoDeviceEqEnabled: true,
-  devicePresets: [],
-  volumeButtonControlEnabled: true,
-  volumeStepDb: 1.0,
-  crossfeedEnabled: false,
-  crossfeedPreset: 'off',
-  crossfeedCutoffHz: 700,
-  crossfeedFeedDb: 4.5,
-  convolverEnabled: false,
-  convolverIrPath: '',
-  convolverIrName: '',
-  skipSilenceEnabled: false,
-  skipSilenceThresholdDb: -45,
-  skipSilenceMinMs: 300,
-  crossfadeSec: 0,
-  playbackSpeed: 1.0,
-  outputBitDepthPref: 0,
-  volumeControlMode: 'auto',
-  smoothVolumeHandoff: true,
-  digitalHeadroomDb: 0,
-  tpdfDitherEnabled: false,
-  fgBufferMs: 200,
-  bgBufferMs: 1500,
-  bitDepthCompat: true,
-  channelCompat: true,
-  delayedUsbLink: false,
-  usbPromptWhenClosed: false,
-  askUsbVolumeOnConnect: true,
-  oneUiKeepAliveEnabled: true,
+  ...buildDefaultAudiophilePrefs(),
   detectedDacs: [],
   connectedDac: null,
   usbVolumePromptDac: null,
@@ -771,8 +662,10 @@ export const useAudiophile = create<AudiophileState>((set, get) => ({
 
     const validDepths: OutputBitDepthPref[] = [0, 16, 24, 32];
     const validHeadrooms: DigitalHeadroomDb[] = [0, -1, -2, -3, -6];
+    const validFocusModes: TransientFocusLossMode[] = ['duck', 'pause', 'ignore'];
     const rawDepth = stored?.outputBitDepthPref;
     const rawHeadroom = stored?.digitalHeadroomDb;
+    const rawFocusMode = stored?.transientFocusLossMode;
 
     const next: StoredPrefs = {
       outputMode: stored?.outputMode ?? 'auto',
@@ -821,6 +714,11 @@ export const useAudiophile = create<AudiophileState>((set, get) => ({
       usbPromptWhenClosed: stored?.usbPromptWhenClosed ?? false,
       askUsbVolumeOnConnect: stored?.askUsbVolumeOnConnect ?? true,
       oneUiKeepAliveEnabled: stored?.oneUiKeepAliveEnabled ?? true,
+      audioFocusEnabled: stored?.audioFocusEnabled ?? true,
+      transientFocusLossMode:
+        rawFocusMode !== undefined && validFocusModes.includes(rawFocusMode) ? rawFocusMode : 'duck',
+      showNotificationCloseButton: stored?.showNotificationCloseButton ?? true,
+      terminateOnTaskRemoved: stored?.terminateOnTaskRemoved ?? true,
     };
 
     set({ ...next, hydrated: true, nativeAvailable: nativeOk });
@@ -1368,6 +1266,68 @@ export const useAudiophile = create<AudiophileState>((set, get) => ({
       // ignore if unavailable
     }
     persistPrefs(get());
+  },
+
+  setAudioFocusEnabled: (on) => {
+    set({ audioFocusEnabled: on });
+    try {
+      audiophileNative?.setAudioFocusOptions?.(on, get().transientFocusLossMode);
+    } catch {
+      // ignore if unavailable
+    }
+    persistPrefs(get());
+  },
+
+  setTransientFocusLossMode: (mode) => {
+    set({ transientFocusLossMode: mode });
+    try {
+      audiophileNative?.setAudioFocusOptions?.(get().audioFocusEnabled, mode);
+    } catch {
+      // ignore if unavailable
+    }
+    persistPrefs(get());
+  },
+
+  setShowNotificationCloseButton: (on) => {
+    set({ showNotificationCloseButton: on });
+    try {
+      audiophileNative?.setNotificationOptions?.(on, get().terminateOnTaskRemoved);
+    } catch {
+      // ignore if unavailable
+    }
+    persistPrefs(get());
+  },
+
+  setTerminateOnTaskRemoved: (on) => {
+    set({ terminateOnTaskRemoved: on });
+    try {
+      audiophileNative?.setNotificationOptions?.(get().showNotificationCloseButton, on);
+    } catch {
+      // ignore if unavailable
+    }
+    persistPrefs(get());
+  },
+
+  restoreDefaults: () => {
+    const snapshot = extractAudiophilePrefs(get());
+    const next = buildDefaultAudiophilePrefs(get().devicePresets);
+    set({
+      ...next,
+      testToneEnabled: false,
+      lastError: '',
+    });
+    persistPrefs(next);
+    syncAllToNative(next);
+    get().refreshTelemetry();
+    return snapshot;
+  },
+
+  applyPrefsSnapshot: (snapshot) => {
+    const cloned = extractAudiophilePrefs(snapshot);
+    set({ ...cloned });
+    persistPrefs(cloned);
+    syncAllToNative(cloned);
+    get().refreshTelemetry();
   },
 
   resetSignalStats: () => {

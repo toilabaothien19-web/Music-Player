@@ -194,6 +194,8 @@ export default function AudioEngineSettings() {
   const toggleTestTone = useAudiophile((s) => s.toggleTestTone);
   const refreshTelemetry = useAudiophile((s) => s.refreshTelemetry);
   const copyDiagnosticsLog = useAudiophile((s) => s.copyDiagnosticsLog);
+  const restoreDefaults = useAudiophile((s) => s.restoreDefaults);
+  const applyPrefsSnapshot = useAudiophile((s) => s.applyPrefsSnapshot);
 
   const [importOpen, setImportOpen] = useState(false);
   const [presetText, setPresetText] = useState('');
@@ -830,6 +832,23 @@ export default function AudioEngineSettings() {
             onPress={() => {
               copyDiagnosticsLog();
               toast(t('Diagnostics log copied'));
+            }}
+          />
+          <SettingRow
+            icon="refresh"
+            label={t('Restore audio engine defaults')}
+            description={t(
+              'Resets output mode, Bit-Perfect, EQ, DSP, USB buffers, and audio focus to defaults.',
+            )}
+            onPress={() => {
+              const snapshot = restoreDefaults();
+              useToast.getState().show(t('Audio engine defaults restored'), {
+                label: t('Undo'),
+                run: () => {
+                  applyPrefsSnapshot(snapshot);
+                  toast(t('Previous audio settings restored'));
+                },
+              });
             }}
           />
         </SettingsGroup>

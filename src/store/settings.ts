@@ -1110,6 +1110,8 @@ interface SettingsState extends Omit<AutoSetters, CustomSetter> {
   showSongDuration: boolean;
   /** Rating stars per song in lists. */
   showListRating: boolean;
+  /** Show a compact + (Play Next) button beside the menu button in song lists. */
+  showPlayNextInLists: boolean;
   /**
    * The E badge on anything tagged with a parental advisory. One switch and not
    * one per screen: it is the same mark wherever it appears, and whoever wants
@@ -1255,6 +1257,8 @@ interface SettingsState extends Omit<AutoSetters, CustomSetter> {
   blurInactiveLyrics: boolean;
   /** Show offline Hepburn Romaji underneath Japanese lyric lines when no server translation exists. */
   showJapaneseRomaji: boolean;
+  /** Push the active synced lyric line to car head units and Bluetooth AVRCP via MediaSession. */
+  carBluetoothLyrics: boolean;
   /** The names under the icons of the navigation bar. */
   showTabLabels: boolean;
   miniPlayerButtons: MiniPlayerButtons;
@@ -1644,6 +1648,7 @@ const DEFAULTS = {
   blurMiniPlayer: true,
   showSongDuration: false,
   showListRating: false,
+  showPlayNextInLists: false,
   // On: it only ever draws where a file says so, which in most libraries is
   // nowhere, and where it does draw it is the tag the file was given.
   showExplicitTag: true,
@@ -1692,6 +1697,7 @@ const DEFAULTS = {
   // Opt-in, matching Primuse: it changes the reading treatment substantially.
   blurInactiveLyrics: false,
   showJapaneseRomaji: true,
+  carBluetoothLyrics: false,
   showTabLabels: true,
   miniPlayerButtons: 'favorite' as MiniPlayerButtons,
   miniPlayerProgress: true,
@@ -2729,6 +2735,7 @@ export const LIST_LOOK_KEYS = [
   'showListArtwork',
   'showSongDuration',
   'showListRating',
+  'showPlayNextInLists',
   'showExplicitTag',
   'showPlaylistDescription',
   'showArtistPhoto',

@@ -10,6 +10,8 @@ import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.media.AudioAttributes
+import android.media.AudioFocusRequest
 import android.media.AudioManager
 import android.net.wifi.WifiManager
 import android.os.Build
@@ -38,6 +40,10 @@ class AudiophilePlaybackService : Service() {
   private var wakeLock: PowerManager.WakeLock? = null
   private var wifiLock: WifiManager.WifiLock? = null
   private var session: MediaSessionCompat? = null
+  private var audioFocusRequest: AudioFocusRequest? = null
+  private var hasAudioFocus: Boolean = false
+  private var resumeOnFocusGain: Boolean = false
+  private var isDucked: Boolean = false
   private val artExecutor = Executors.newSingleThreadExecutor()
   private val mainHandler = Handler(Looper.getMainLooper())
   private var artBitmap: Bitmap? = null
@@ -49,6 +55,14 @@ class AudiophilePlaybackService : Service() {
   private var playing: Boolean = true
   private var durationMs: Long = 0L
   private var positionMs: Long = 0L
+
+  private val focusChangeListener = AudioManager.OnAudioFocusChangeListener { focusChange ->
+    if (Looper.myLooper() == Looper.getMainLooper()) {
+      handleAudioFocusChange(focusChange)
+    } else {
+      mainHandler.post { handleAudioFocusChange(focusChange) }
+    }
+  }
 
   override fun onCreate() {
     super.onCreate()
@@ -88,6 +102,7 @@ class AudiophilePlaybackService : Service() {
 
   override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
     if (intent == null) {
+      abandonAudioFocus()
       activeVolumeProvider = null
       mainHandler.removeCallbacksAndMessages(null)
       releaseLocks()
@@ -100,6 +115,7 @@ class AudiophilePlaybackService : Service() {
     }
     when (intent.action) {
       ACTION_STOP -> {
+        abandonAudioFocus()
         activeVolumeProvider = null
         mainHandler.removeCallbacksAndMessages(null)
         releaseLocks()
@@ -110,7 +126,22 @@ class AudiophilePlaybackService : Service() {
         stopSelf()
         return START_NOT_STICKY
       }
+      ACTION_CLOSE -> {
+        abandonAudioFocus()
+        performTaskRemovedCleanup(this)
+        return START_NOT_STICKY
+      }
       ACTION_PLAY -> {
+        resumeOnFocusGain = false
+        if (isDucked) {
+          isDucked = false
+          try {
+            onDuckStateChanged?.invoke(false)
+          } catch (_: Throwable) {
+            // ignore
+          }
+        }
+        requestAudioFocus()
         emitTransport("play", null)
         playing = true
         applyPlaybackState()
@@ -118,6 +149,15 @@ class AudiophilePlaybackService : Service() {
         acquireLocks()
       }
       ACTION_PAUSE -> {
+        resumeOnFocusGain = false
+        if (isDucked) {
+          isDucked = false
+          try {
+            onDuckStateChanged?.invoke(false)
+          } catch (_: Throwable) {
+            // ignore
+          }
+        }
         emitTransport("pause", null)
         playing = false
         applyPlaybackState()
@@ -133,8 +173,21 @@ class AudiophilePlaybackService : Service() {
         emitTransport("seek", ms)
       }
       ACTION_START, ACTION_UPDATE -> {
+        val wasPlaying = playing
+        val wasRunning = isServiceRunning
         isServiceRunning = true
         applyIntent(intent)
+        if (playing && (!wasRunning || !wasPlaying)) {
+          resumeOnFocusGain = false
+          if (isDucked) {
+            isDucked = false
+            try {
+              onDuckStateChanged?.invoke(false)
+            } catch (_: Throwable) {
+              // ignore
+            }
+          }
+        }
         val notification = buildNotification()
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
           startForeground(
@@ -147,13 +200,22 @@ class AudiophilePlaybackService : Service() {
         }
         applyMetadata()
         applyPlaybackState()
-        if (playing) acquireLocks() else releaseLocks()
+        if (playing) {
+          requestAudioFocus()
+          acquireLocks()
+        } else {
+          releaseLocks()
+        }
       }
     }
     return START_NOT_STICKY
   }
 
   override fun onTaskRemoved(rootIntent: Intent?) {
+    if (!isTerminateOnTaskRemovedEnabled(this)) {
+      super.onTaskRemoved(rootIntent)
+      return
+    }
     super.onTaskRemoved(rootIntent)
     performTaskRemovedCleanup(this)
     stopSelf()
@@ -161,6 +223,7 @@ class AudiophilePlaybackService : Service() {
 
   override fun onDestroy() {
     mainHandler.removeCallbacksAndMessages(null)
+    abandonAudioFocus()
     if (instance === this) {
       activeVolumeProvider = null
     }
@@ -374,6 +437,159 @@ class AudiophilePlaybackService : Service() {
     return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) PendingIntent.FLAG_IMMUTABLE else 0
   }
 
+  private fun handleAudioFocusChange(focusChange: Int) {
+    when (focusChange) {
+      AudioManager.AUDIOFOCUS_LOSS -> {
+        hasAudioFocus = false
+        resumeOnFocusGain = false
+        if (isDucked) {
+          isDucked = false
+          try {
+            onDuckStateChanged?.invoke(false)
+          } catch (_: Throwable) {
+            // ignore
+          }
+        }
+        pauseForAudioFocus()
+      }
+      AudioManager.AUDIOFOCUS_LOSS_TRANSIENT -> {
+        resumeOnFocusGain = playing
+        if (isDucked) {
+          isDucked = false
+          try {
+            onDuckStateChanged?.invoke(false)
+          } catch (_: Throwable) {
+            // ignore
+          }
+        }
+        pauseForAudioFocus()
+      }
+      AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK -> {
+        if (!playing) return
+        when (getTransientFocusLossMode(this)) {
+          FOCUS_MODE_IGNORE -> Unit
+          FOCUS_MODE_PAUSE -> {
+            resumeOnFocusGain = true
+            pauseForAudioFocus()
+          }
+          else -> {
+            val ducked = try {
+              onDuckStateChanged?.invoke(true) == true
+            } catch (_: Throwable) {
+              false
+            }
+            if (ducked) {
+              isDucked = true
+            } else {
+              // Bit-Perfect fixed_100 cannot attenuate digitally without breaking bit-perfect.
+              resumeOnFocusGain = true
+              pauseForAudioFocus()
+            }
+          }
+        }
+      }
+      AudioManager.AUDIOFOCUS_GAIN -> {
+        hasAudioFocus = true
+        if (isDucked) {
+          isDucked = false
+          try {
+            onDuckStateChanged?.invoke(false)
+          } catch (_: Throwable) {
+            // ignore
+          }
+        }
+        if (resumeOnFocusGain) {
+          resumeOnFocusGain = false
+          emitTransport("play", null)
+        }
+      }
+    }
+  }
+
+  private fun pauseForAudioFocus() {
+    if (!playing) return
+    if (NativeAudioCore.isLoaded) {
+      try {
+        NativeAudioCore.nativePause()
+      } catch (_: Throwable) {
+        // ignore
+      }
+    }
+    playing = false
+    applyPlaybackState()
+    renotify()
+    releaseLocks()
+    emitTransport("pause", null)
+  }
+
+  private fun requestAudioFocus(): Boolean {
+    if (!isAudioFocusEnabled(this)) return true
+    if (hasAudioFocus) return true
+    val am = getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return false
+    return try {
+      val result = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+        val attrs = AudioAttributes.Builder()
+          .setUsage(AudioAttributes.USAGE_MEDIA)
+          .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
+          .build()
+        val req = audioFocusRequest ?: AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
+          .setAudioAttributes(attrs)
+          .setAcceptsDelayedFocusGain(false)
+          .setWillPauseWhenDucked(false)
+          .setOnAudioFocusChangeListener(focusChangeListener, mainHandler)
+          .build()
+          .also { audioFocusRequest = it }
+        am.requestAudioFocus(req)
+      } else {
+        @Suppress("DEPRECATION")
+        am.requestAudioFocus(
+          focusChangeListener,
+          AudioManager.STREAM_MUSIC,
+          AudioManager.AUDIOFOCUS_GAIN,
+        )
+      }
+      hasAudioFocus = result == AudioManager.AUDIOFOCUS_REQUEST_GRANTED
+      hasAudioFocus
+    } catch (_: Throwable) {
+      false
+    }
+  }
+
+  private fun abandonAudioFocus() {
+    if (isDucked) {
+      isDucked = false
+      try {
+        onDuckStateChanged?.invoke(false)
+      } catch (_: Throwable) {
+        // ignore
+      }
+    }
+    resumeOnFocusGain = false
+    val hadFocus = hasAudioFocus || audioFocusRequest != null
+    hasAudioFocus = false
+    if (!hadFocus) return
+    val am = getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return
+    try {
+      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+        audioFocusRequest?.let { am.abandonAudioFocusRequest(it) }
+      } else {
+        @Suppress("DEPRECATION")
+        am.abandonAudioFocus(focusChangeListener)
+      }
+    } catch (_: Throwable) {
+      // ignore
+    }
+  }
+
+  private fun refreshNotificationNow() {
+    if (Looper.myLooper() != Looper.getMainLooper()) {
+      mainHandler.post { refreshNotificationNow() }
+      return
+    }
+    if (!isServiceRunning) return
+    renotify()
+  }
+
   private fun buildNotification(): Notification {
     val statusText = if (playing) artist else "$artist · Paused"
     val playPause = if (playing) {
@@ -398,6 +614,9 @@ class AudiophilePlaybackService : Service() {
       .addAction(playPause)
       .addAction(action(android.R.drawable.ic_media_next, "Next", ACTION_NEXT))
       .setStyle(style)
+    if (isNotificationCloseButtonEnabled(this)) {
+      builder.addAction(action(android.R.drawable.ic_menu_close_clear_cancel, "Close", ACTION_CLOSE))
+    }
     artBitmap?.let { builder.setLargeIcon(it) }
     return builder.build()
   }
@@ -408,10 +627,29 @@ class AudiophilePlaybackService : Service() {
 
   private inner class SessionCallback : MediaSessionCompat.Callback() {
     override fun onPlay() {
+      resumeOnFocusGain = false
+      if (isDucked) {
+        isDucked = false
+        try {
+          onDuckStateChanged?.invoke(false)
+        } catch (_: Throwable) {
+          // ignore
+        }
+      }
+      requestAudioFocus()
       emitTransport("play", null)
     }
 
     override fun onPause() {
+      resumeOnFocusGain = false
+      if (isDucked) {
+        isDucked = false
+        try {
+          onDuckStateChanged?.invoke(false)
+        } catch (_: Throwable) {
+          // ignore
+        }
+      }
       emitTransport("pause", null)
     }
 
@@ -430,6 +668,7 @@ class AudiophilePlaybackService : Service() {
     }
 
     override fun onStop() {
+      abandonAudioFocus()
       emitTransport("stop", null)
       releaseLocks()
       releaseSession()
@@ -439,6 +678,16 @@ class AudiophilePlaybackService : Service() {
   }
 
   companion object {
+    private const val PREFS_NAME = "resonus_audiophile_service_prefs"
+    private const val KEY_AUDIO_FOCUS_ENABLED = "audio_focus_enabled"
+    private const val KEY_TRANSIENT_FOCUS_LOSS_MODE = "transient_focus_loss_mode"
+    private const val KEY_SHOW_NOTIFICATION_CLOSE_BUTTON = "show_notification_close_button"
+    private const val KEY_TERMINATE_ON_TASK_REMOVED = "terminate_on_task_removed"
+
+    const val FOCUS_MODE_DUCK = "duck"
+    const val FOCUS_MODE_PAUSE = "pause"
+    const val FOCUS_MODE_IGNORE = "ignore"
+
     @Volatile
     var isServiceRunning: Boolean = false
 
@@ -458,8 +707,59 @@ class AudiophilePlaybackService : Service() {
     var onTaskRemovedCleanup: (() -> Unit)? = null
 
     @Volatile
+    var onDuckStateChanged: ((ducked: Boolean) -> Boolean)? = null
+
+    @Volatile
     var activeVolumeProvider: VolumeProviderCompat? = null
       private set
+
+    private fun prefs(context: Context) =
+      context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+
+    fun normalizeFocusMode(mode: String?): String = when (mode) {
+      FOCUS_MODE_PAUSE -> FOCUS_MODE_PAUSE
+      FOCUS_MODE_IGNORE -> FOCUS_MODE_IGNORE
+      else -> FOCUS_MODE_DUCK
+    }
+
+    fun isAudioFocusEnabled(context: Context): Boolean =
+      prefs(context).getBoolean(KEY_AUDIO_FOCUS_ENABLED, true)
+
+    fun getTransientFocusLossMode(context: Context): String =
+      normalizeFocusMode(prefs(context).getString(KEY_TRANSIENT_FOCUS_LOSS_MODE, FOCUS_MODE_DUCK))
+
+    fun isNotificationCloseButtonEnabled(context: Context): Boolean =
+      prefs(context).getBoolean(KEY_SHOW_NOTIFICATION_CLOSE_BUTTON, true)
+
+    fun isTerminateOnTaskRemovedEnabled(context: Context): Boolean =
+      prefs(context).getBoolean(KEY_TERMINATE_ON_TASK_REMOVED, true)
+
+    fun saveAudioFocusOptions(context: Context, enabled: Boolean, mode: String) {
+      prefs(context).edit()
+        .putBoolean(KEY_AUDIO_FOCUS_ENABLED, enabled)
+        .putString(KEY_TRANSIENT_FOCUS_LOSS_MODE, normalizeFocusMode(mode))
+        .apply()
+    }
+
+    fun saveNotificationOptions(context: Context, showClose: Boolean, terminateOnTaskRemoved: Boolean) {
+      prefs(context).edit()
+        .putBoolean(KEY_SHOW_NOTIFICATION_CLOSE_BUTTON, showClose)
+        .putBoolean(KEY_TERMINATE_ON_TASK_REMOVED, terminateOnTaskRemoved)
+        .apply()
+    }
+
+    fun refreshNotification() {
+      instance?.refreshNotificationNow()
+    }
+
+    fun onAudioFocusSettingChanged(enabled: Boolean) {
+      val svc = instance ?: return
+      if (!enabled) {
+        svc.mainHandler.post { svc.abandonAudioFocus() }
+      } else if (svc.playing) {
+        svc.mainHandler.post { svc.requestAudioFocus() }
+      }
+    }
 
     fun notifyServiceStopped() {
       try {
@@ -511,6 +811,7 @@ class AudiophilePlaybackService : Service() {
       val svc = instance
       if (svc != null) {
         try {
+          svc.abandonAudioFocus()
           svc.mainHandler.removeCallbacksAndMessages(null)
           svc.releaseLocks()
           svc.releaseSession()
@@ -555,6 +856,7 @@ class AudiophilePlaybackService : Service() {
     const val ACTION_START = "expo.modules.audiophilecore.ACTION_START"
     const val ACTION_UPDATE = "expo.modules.audiophilecore.ACTION_UPDATE"
     const val ACTION_STOP = "expo.modules.audiophilecore.ACTION_STOP"
+    const val ACTION_CLOSE = "expo.modules.audiophilecore.ACTION_CLOSE"
     const val ACTION_PLAY = "expo.modules.audiophilecore.ACTION_PLAY"
     const val ACTION_PAUSE = "expo.modules.audiophilecore.ACTION_PAUSE"
     const val ACTION_NEXT = "expo.modules.audiophilecore.ACTION_NEXT"

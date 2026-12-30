@@ -183,6 +183,7 @@ function TrackRowBase({
   useTheme();
   const showDuration = useSettings((s) => s.showSongDuration);
   const showRating = useSettings((s) => s.showListRating);
+  const showPlayNext = useSettings((s) => s.showPlayNextInLists);
   const density = useSettings((s) => s.listDensity);
   const art = density === 'compact' ? ART_COMPACT : density === 'spacious' ? ART_SPACIOUS : ART;
   const swipeAction = useSettings((s) => s.swipeAction);
@@ -490,6 +491,21 @@ function TrackRowBase({
       {/* An episode carries its duration in the meta line under the title, so
           the right edge stays quiet for it; a track still answers the setting. */}
       {showDuration && !episode ? <Text style={styles.duration}>{formatDuration(song.duration)}</Text> : null}
+      {showPlayNext && !selecting && !unavailable && !grip && !song.url ? (
+        <Pressable
+          hitSlop={8}
+          style={styles.playNextButton}
+          accessibilityRole="button"
+          accessibilityLabel={t('Play next')}
+          onPress={() => {
+            haptic('light');
+            playNext(song);
+            toast(t('Playing next'));
+          }}
+        >
+          <Icon name="add-circle-outline" size={20} color={colors.textSecondary} />
+        </Pressable>
+      ) : null}
       {showMenu && !selecting && !unavailable ? (
         <Pressable
           hitSlop={8}
@@ -691,6 +707,11 @@ const styles = themed((colors) => ({
   // Separates the three-dot icon from the right edge and expands the touch area
   // (Spotify style): the vertical padding makes almost the entire row height
   // on that side tappable, so it's much easier to hit with a finger.
+  playNextButton: {
+    paddingLeft: spacing.sm,
+    paddingRight: spacing.xs,
+    paddingVertical: spacing.md,
+  },
   menuButton: {
     paddingLeft: spacing.md,
     paddingRight: spacing.md,

@@ -25,6 +25,14 @@ function enabledProviders(list: LyricsProvider[]): OnlineProviders {
   return list.filter((p) => p.enabled).map((p) => p.key);
 }
 
+export function lyricsQueryKeyFor(
+  songId: string,
+  source: LyricsSource,
+  providers: LyricsProvider[],
+) {
+  return ['lyrics', songId, source, enabledProviders(providers).join(',')] as const;
+}
+
 function lyricsQueryOptions(song: Song, source: LyricsSource, providers: OnlineProviders) {
   return {
     // The source and the providers go in the key: changing them triggers a retry.

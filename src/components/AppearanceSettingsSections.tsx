@@ -63,6 +63,8 @@ export function ListSettings() {
   const setShowSongDuration = useSettings((s) => s.setShowSongDuration);
   const showListRating = useSettings((s) => s.showListRating);
   const setShowListRating = useSettings((s) => s.setShowListRating);
+  const showPlayNextInLists = useSettings((s) => s.showPlayNextInLists);
+  const setShowPlayNextInLists = useSettings((s) => s.setShowPlayNextInLists);
   const showExplicitTag = useSettings((s) => s.showExplicitTag);
   const setShowExplicitTag = useSettings((s) => s.setShowExplicitTag);
   const showPlaylistDescription = useSettings((s) => s.showPlaylistDescription);
@@ -88,6 +90,11 @@ export function ListSettings() {
           { label: t('Show artwork'), value: showListArtwork, onChange: setShowListArtwork },
           { label: t('Show song duration'), value: showSongDuration, onChange: setShowSongDuration },
           ...(canRate ? [{ label: t('Show rating'), value: showListRating, onChange: setShowListRating }] : []),
+          {
+            label: t('Show Play Next button in song lists'),
+            value: showPlayNextInLists,
+            onChange: setShowPlayNextInLists,
+          },
           { label: t('Show explicit tag'), value: showExplicitTag, onChange: setShowExplicitTag },
           { label: t('Show description'), value: showPlaylistDescription, onChange: setShowPlaylistDescription },
           { label: t('Playlist cover color'), value: playlistCoverColor, onChange: setPlaylistCoverColor },
