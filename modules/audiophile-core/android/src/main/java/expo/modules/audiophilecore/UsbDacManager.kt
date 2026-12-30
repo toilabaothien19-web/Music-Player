@@ -25,6 +25,7 @@ import org.json.JSONObject
 class UsbDacManager(
   private val context: Context,
   private val volumeStore: DacVolumeStore,
+  private val onApplyInitialVolume: (initialDb: Float, hasVolCtrl: Boolean) -> Unit = { _, _ -> },
   private val onDacEvent: (attached: Boolean, connected: Boolean, dacInfo: Map<String, Any?>?, reason: String?) -> Unit,
 ) {
   private val usbManager: UsbManager? =
@@ -295,9 +296,6 @@ class UsbDacManager(
         }
         uacVersion = obj.optString("uacVersion")
         hasVolCtrl = obj.optBoolean("hasVolumeControl", false)
-        if (hasVolCtrl && volumeControlMode != "fixed_100") {
-          NativeAudioCore.nativeSetHardwareVolumeDb(initialDb)
-        }
       } catch (t: Throwable) {
         releaseClaimed(conn)
         onComplete(null, t.message ?: "Native USB attach failed")
@@ -308,6 +306,8 @@ class UsbDacManager(
     activeDevice = device
     activeConnection = conn
     activeHasVolCtrl = hasVolCtrl
+
+    onApplyInitialVolume(initialDb, hasVolCtrl)
 
     val info = deviceToMap(device, true).toMutableMap().apply {
       put("uacVersion", uacVersion ?: "UAC")

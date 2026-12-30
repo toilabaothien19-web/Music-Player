@@ -310,7 +310,7 @@ impl<R: Read + Seek> DsdReader<R> {
             return Ok(false);
         }
         if read_total < needed {
-            self.dsf_block_buf[read_total..].fill(0);
+            self.dsf_block_buf[read_total..].fill(0x69);
         }
         self.dsf_block_offset = 0;
         self.dsf_block_valid = read_total / ch;
@@ -378,6 +378,148 @@ impl<R: Read + Seek> DsdReader<R> {
                 Ok(frames)
             }
         }
+    }
+}
+
+/// Real-time 1-bit DSD (DSD64/128/256) to 64-bit float PCM low-pass FIR decimator.
+///
+/// Uses a precomputed 8-bit byte-wise lookup table for a linear-phase Blackman-Harris
+/// windowed-sinc low-pass filter (~20 kHz passband) scaled to -6 dB SACD headroom
+/// (`DC gain = 0.5`) so high-level DSD tracks never clip when converted to PCM.
+pub struct DsdToPcmDecoder {
+    channels: usize,
+    decim_bytes: usize,
+    output_rate: u32,
+    num_byte_taps: usize,
+    luts: Vec<[f64; 256]>,
+    hist: Vec<Vec<u8>>,
+    hist_pos: usize,
+    byte_accum: usize,
+}
+
+impl DsdToPcmDecoder {
+    pub fn new(dsd_sample_rate: u32, channels: usize, target_pcm_rate: u32) -> Self {
+        let ch = channels.max(1);
+        let dsd_byte_rate = (dsd_sample_rate.max(2_822_400) / 8).max(1);
+        let desired_pcm = if target_pcm_rate > 0 && target_pcm_rate <= 48_000 {
+            44_100u32
+        } else {
+            88_200u32
+        };
+        let decim_bytes = (dsd_byte_rate / desired_pcm).max(1) as usize;
+        let output_rate = (dsd_byte_rate / decim_bytes as u32).max(1);
+
+        // Keep FIR length proportional to byte decimation for crisp stopband rejection
+        // across DSD64 (decim=4 or 8), DSD128 (8 or 16), and DSD256 (16 or 32).
+        let num_byte_taps = (decim_bytes * 8).clamp(32, 256);
+        let total_bit_taps = num_byte_taps * 8;
+        let fc_norm = (20_000.0_f64 / (dsd_sample_rate.max(1) as f64)).min(0.45 / (decim_bytes as f64 * 8.0));
+        let center = (total_bit_taps - 1) as f64 * 0.5;
+        let mut coeffs = Vec::with_capacity(total_bit_taps);
+        let mut sum = 0.0f64;
+
+        for i in 0..total_bit_taps {
+            let x = i as f64 - center;
+            let sinc = if x.abs() < 1e-12 {
+                2.0 * fc_norm
+            } else {
+                let arg = 2.0 * std::f64::consts::PI * fc_norm * x;
+                arg.sin() / (std::f64::consts::PI * x)
+            };
+            let t = i as f64 / (total_bit_taps - 1).max(1) as f64;
+            let p = 2.0 * std::f64::consts::PI * t;
+            // Blackman-Harris 4-term window
+            let w = 0.35875 - 0.48829 * p.cos() + 0.14128 * (2.0 * p).cos() - 0.01168 * (3.0 * p).cos();
+            let c = sinc * w;
+            coeffs.push(c);
+            sum += c;
+        }
+
+        // Normalize to -6 dB SACD headroom (0.5 linear).
+        let scale = if sum.abs() > 1e-12 { 0.5 / sum } else { 0.5 };
+        for c in &mut coeffs {
+            *c *= scale;
+        }
+
+        let mut luts = Vec::with_capacity(num_byte_taps);
+        for bt in 0..num_byte_taps {
+            let mut lut = [0.0f64; 256];
+            let base = bt * 8;
+            for (byte_val, slot) in lut.iter_mut().enumerate() {
+                let mut acc = 0.0f64;
+                for bit in 0..8usize {
+                    // MSB-first DSD stream: bit 7 is oldest sample within the byte.
+                    let sign = if ((byte_val >> (7 - bit)) & 1) != 0 {
+                        1.0
+                    } else {
+                        -1.0
+                    };
+                    acc += sign * coeffs[base + bit];
+                }
+                *slot = acc;
+            }
+            luts.push(lut);
+        }
+
+        Self {
+            channels: ch,
+            decim_bytes,
+            output_rate,
+            num_byte_taps,
+            luts,
+            hist: vec![vec![0x69u8; num_byte_taps]; ch],
+            hist_pos: 0,
+            byte_accum: 0,
+        }
+    }
+
+    pub fn output_sample_rate(&self) -> u32 {
+        self.output_rate
+    }
+
+    pub fn reset(&mut self) {
+        for ch_hist in &mut self.hist {
+            ch_hist.fill(0x69);
+        }
+        self.hist_pos = 0;
+        self.byte_accum = 0;
+    }
+
+    /// Converts interleaved MSB-first DSD byte frames into interleaved `f64` PCM frames.
+    pub fn decode_interleaved(&mut self, dsd_msb: &[u8]) -> Vec<f64> {
+        let ch = self.channels;
+        let in_frames = dsd_msb.len() / ch;
+        let est_out = (in_frames / self.decim_bytes) + 1;
+        let mut out = Vec::with_capacity(est_out * ch);
+        let nt = self.num_byte_taps;
+
+        for f in 0..in_frames {
+            let base = f * ch;
+            for c in 0..ch {
+                self.hist[c][self.hist_pos] = dsd_msb[base + c];
+            }
+            self.hist_pos = (self.hist_pos + 1) % nt;
+            self.byte_accum += 1;
+
+            if self.byte_accum >= self.decim_bytes {
+                self.byte_accum = 0;
+                for c in 0..ch {
+                    let ch_hist = &self.hist[c];
+                    let mut sum = 0.0f64;
+                    let mut idx = self.hist_pos;
+                    for lut in &self.luts {
+                        let b = ch_hist[idx];
+                        sum += lut[b as usize];
+                        idx += 1;
+                        if idx == nt {
+                            idx = 0;
+                        }
+                    }
+                    out.push(sum.clamp(-1.0, 1.0));
+                }
+            }
+        }
+        out
     }
 }
 
@@ -479,5 +621,46 @@ mod tests {
         let frames = reader.read_interleaved_msb(&mut out, 2).expect("read");
         assert_eq!(frames, 2);
         assert_eq!(out, data);
+    }
+
+    #[test]
+    fn dsf_partial_tail_pads_with_dsd_silence_0x69() {
+        // Build DSF with block_size=8, but truncate the underlying stream so the read returns
+        // only 6 bytes (< 16 bytes needed for 2ch * 8). Remaining 10 bytes must be 0x69.
+        let mut dsf = build_minimal_dsf(0xB0, 0x05, 8);
+        let truncated_len = 28 + 52 + 12 + 6;
+        dsf.truncate(truncated_len);
+        let mut reader = DsdReader::open(Cursor::new(dsf)).expect("open partial dsf");
+        let mut out = [0u8; 8];
+        let frames = reader.read_interleaved_msb(&mut out, 3).expect("read");
+        assert_eq!(frames, 3);
+        assert_eq!(reader.dsf_block_buf.len(), 16);
+        assert_eq!(reader.dsf_block_buf[6..], [0x69u8; 10]);
+    }
+
+    #[test]
+    fn dsd_to_pcm_decoder_silence_and_tone_have_sacd_headroom() {
+        for (rate, label) in [(2_822_400u32, "DSD64"), (5_644_800u32, "DSD128"), (11_289_600u32, "DSD256")] {
+            let mut dec = DsdToPcmDecoder::new(rate, 2, 88_200);
+            let silence = vec![0x69u8; 2048 * 2];
+            let pcm_sil = dec.decode_interleaved(&silence);
+            assert!(!pcm_sil.is_empty(), "{label} produced no PCM");
+            let tail_max = pcm_sil[pcm_sil.len() / 2..]
+                .iter()
+                .copied()
+                .map(f64::abs)
+                .fold(0.0f64, f64::max);
+            assert!(tail_max < 0.05, "{label} silence tail too loud: {tail_max}");
+
+            // All-ones (+1 DC) must settle near +0.5 (-6 dB SACD headroom), never +1.0.
+            dec.reset();
+            let full_pos = vec![0xFFu8; 4096 * 2];
+            let pcm_dc = dec.decode_interleaved(&full_pos);
+            let last_l = pcm_dc[pcm_dc.len() - 2];
+            assert!(
+                (last_l - 0.5).abs() < 0.02,
+                "{label} DC gain expected ~0.5 (-6 dB), got {last_l}"
+            );
+        }
     }
 }

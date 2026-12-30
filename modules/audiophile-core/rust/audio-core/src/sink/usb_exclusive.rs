@@ -15,13 +15,14 @@ use std::ffi::c_void;
 
 use crate::sink::{AudioSink, NegotiatedFormat, SinkTelemetry, StreamConfig};
 use crate::usb_ioctl::{
-    db_to_uac_volume_i16, UsbDevFsCtrlTransfer, UsbDevFsIoctl, UsbDevFsIsoPacketDesc,
-    UsbDevFsSetInterface, UsbDevFsUrb, UAC1_EP_SAMPLING_FREQ_CONTROL, UAC1_SET_CUR, UAC2_CS_CUR,
-    UAC2_CS_RANGE, UAC2_CS_SAM_FREQ_CONTROL, UAC_FU_MUTE_CONTROL, UAC_FU_VOLUME_CONTROL,
-    USBDEVFS_CLAIMINTERFACE, USBDEVFS_CONTROL, USBDEVFS_DISCARDURB, USBDEVFS_DISCONNECT,
-    USBDEVFS_IOCTL, USBDEVFS_REAPURBNDELAY, USBDEVFS_SETINTERFACE, USBDEVFS_SUBMITURB,
-    USBDEVFS_URB_ISO_ASAP, USBDEVFS_URB_TYPE_ISO, USB_REQ_TYPE_CLASS_EP_OUT,
-    USB_REQ_TYPE_CLASS_IF_IN, USB_REQ_TYPE_CLASS_IF_OUT,
+    db_to_uac_volume_i16, uac_volume_i16_to_db, UsbDevFsCtrlTransfer, UsbDevFsIoctl,
+    UsbDevFsIsoPacketDesc, UsbDevFsSetInterface, UsbDevFsUrb, UAC1_EP_SAMPLING_FREQ_CONTROL,
+    UAC1_GET_CUR, UAC1_GET_MAX, UAC1_GET_MIN, UAC1_SET_CUR, UAC2_CS_CUR, UAC2_CS_RANGE,
+    UAC2_CS_SAM_FREQ_CONTROL, UAC_FU_MUTE_CONTROL, UAC_FU_VOLUME_CONTROL, USBDEVFS_CLAIMINTERFACE,
+    USBDEVFS_CONTROL, USBDEVFS_DISCARDURB, USBDEVFS_DISCONNECT, USBDEVFS_IOCTL,
+    USBDEVFS_REAPURBNDELAY, USBDEVFS_SETINTERFACE, USBDEVFS_SUBMITURB, USBDEVFS_URB_ISO_ASAP,
+    USBDEVFS_URB_TYPE_ISO, USB_REQ_TYPE_CLASS_EP_OUT, USB_REQ_TYPE_CLASS_IF_IN,
+    USB_REQ_TYPE_CLASS_IF_OUT,
 };
 use crate::usb_uac::{
     parse_uac2_clock_range_response, parse_usb_descriptors, AudioStreamingAltSetting,
@@ -173,18 +174,160 @@ pub fn pack_planned_pcm_urb(
     (pkt_sizes, buf_off)
 }
 
+fn same_rate_family(a: u32, b: u32) -> bool {
+    let is_44k = |r: u32| r > 0 && (r % 44_100 == 0 || r % 11_025 == 0);
+    let is_48k = |r: u32| r > 0 && (r % 48_000 == 0 || r % 8_000 == 0);
+    (is_44k(a) && is_44k(b)) || (is_48k(a) && is_48k(b))
+}
+
+/// Picks the best valid sample rate supported by `alt` for `requested_rate`.
+///
+/// Priority:
+/// 1. Exact match if supported.
+/// 2. Same clock family (44.1k or 48k) integer multiple/divisor closest to `requested_rate`
+///    (ties favor the higher rate, e.g. `192 kHz -> 96 kHz`, `176.4 kHz -> 88.2 kHz`).
+/// 3. Any same-family rate closest to `requested_rate`.
+/// 4. Highest rate supported by `alt`.
+pub fn negotiate_alt_sample_rate(alt: &AudioStreamingAltSetting, requested_rate: u32) -> u32 {
+    if requested_rate == 0 || alt.supports_rate(requested_rate) {
+        return requested_rate;
+    }
+    const STANDARD_RATES: &[u32] = &[
+        44_100, 48_000, 88_200, 96_000, 176_400, 192_000, 352_800, 384_000, 705_600, 768_000,
+    ];
+    let mut candidates: Vec<u32> = alt.discrete_rates.iter().copied().filter(|&r| r > 0).collect();
+    for range in &alt.rate_ranges {
+        if range.min > 0 {
+            candidates.push(range.min);
+        }
+        if range.max >= range.min && range.max > 0 {
+            candidates.push(range.max);
+        }
+        for &std_r in STANDARD_RATES {
+            if std_r >= range.min && std_r <= range.max {
+                candidates.push(std_r);
+            }
+        }
+    }
+    candidates.sort_unstable();
+    candidates.dedup();
+    if candidates.is_empty() {
+        return requested_rate;
+    }
+
+    let mut best_mult: Option<(u32, bool, u32)> = None;
+    let mut best_fam: Option<(u32, bool, u32)> = None;
+    let mut highest = 0u32;
+
+    for r in candidates {
+        if r > highest {
+            highest = r;
+        }
+        if same_rate_family(r, requested_rate) {
+            let diff = r.abs_diff(requested_rate);
+            let is_lower = r < requested_rate; // ties favor higher rate (false < true)
+            let key = (diff, is_lower, r);
+            if best_fam.is_none_or(|b| key < b) {
+                best_fam = Some(key);
+            }
+            if r % requested_rate == 0 || requested_rate % r == 0 {
+                if best_mult.is_none_or(|b| key < b) {
+                    best_mult = Some(key);
+                }
+            }
+        }
+    }
+
+    best_mult
+        .or(best_fam)
+        .map(|(_, _, r)| r)
+        .unwrap_or(highest)
+}
+
+/// Plans `n_pkts` DSD slot word counts using `FeedbackTracker` without mutating it.
+pub fn plan_dsd_urb_packets(
+    tracker: Option<&FeedbackTracker>,
+    n_pkts: usize,
+    max_words: usize,
+    buf_cap_words: usize,
+    avail_words: usize,
+) -> Option<(Vec<usize>, usize, Option<FeedbackTracker>)> {
+    if n_pkts == 0 || max_words == 0 || buf_cap_words == 0 {
+        return None;
+    }
+    let mut probe = tracker.cloned();
+    let mut pkt_words = Vec::with_capacity(n_pkts);
+    let mut total = 0usize;
+    for _ in 0..n_pkts {
+        let want = probe
+            .as_mut()
+            .map(|t| t.next_packet_frames())
+            .unwrap_or(max_words);
+        let words = want.clamp(1, max_words);
+        total = total.saturating_add(words);
+        if total > buf_cap_words || total > avail_words {
+            return None;
+        }
+        pkt_words.push(words);
+    }
+    Some((pkt_words, total, probe))
+}
+
+/// Packs interleaved 1-byte-per-channel DSD frames into Native DSD USB slot words.
+///
+/// When `subslot == 4` (e.g. XMOS / FIIO Native DSD 32-bit), 4 consecutive bytes per channel
+/// are grouped as `[L0,L1,L2,L3, R0,R1,R2,R3]` per word instead of 1-byte interleaving.
+/// Returns the number of output bytes written.
+pub fn pack_dsd_native_slot(
+    interleaved_1b: &[u8],
+    ch: usize,
+    subslot: usize,
+    words: usize,
+    out: &mut [u8],
+) -> usize {
+    let ch = ch.max(1);
+    let subslot = subslot.max(1);
+    let word_bytes = ch * subslot;
+    let total_bytes = words.saturating_mul(word_bytes);
+    if subslot == 1 {
+        let n = total_bytes.min(interleaved_1b.len()).min(out.len());
+        out[..n].copy_from_slice(&interleaved_1b[..n]);
+        return n;
+    }
+    let mut out_off = 0usize;
+    for w in 0..words {
+        let src_word = w * word_bytes;
+        if src_word + word_bytes > interleaved_1b.len() || out_off + word_bytes > out.len() {
+            break;
+        }
+        for c in 0..ch {
+            for b in 0..subslot {
+                out[out_off] = interleaved_1b[src_word + b * ch + c];
+                out_off += 1;
+            }
+        }
+    }
+    out_off
+}
+
 fn negotiated_from(
     sink: &UsbExclusiveSink,
     cfg: &StreamConfig,
     alt: &AudioStreamingAltSetting,
+    negotiated_rate: u32,
 ) -> NegotiatedFormat {
+    let is_raw_dsd = cfg.is_dsd && alt.is_raw_dsd;
+    let is_dop = cfg.is_dsd
+        && !alt.is_raw_dsd
+        && negotiated_rate == cfg.sample_rate
+        && alt.effective_bits() >= 24;
     NegotiatedFormat {
-        sample_rate: cfg.sample_rate,
+        sample_rate: negotiated_rate,
         bit_depth: alt.effective_bits(),
         channels: alt.channels as u16,
-        is_raw_dsd: cfg.is_dsd && alt.is_raw_dsd,
-        is_dop: cfg.is_dsd && !alt.is_raw_dsd,
-        is_bit_perfect: cfg.bit_perfect,
+        is_raw_dsd,
+        is_dop,
+        is_bit_perfect: cfg.bit_perfect && negotiated_rate == cfg.sample_rate,
         system_mixer_bypassed: true,
         backend_label: format!("{} · {}", sink.device_name, sink.descriptor.version.label()),
         device_name: Some(sink.device_name.clone()),
@@ -312,6 +455,11 @@ pub struct UsbExclusiveSink {
     pending_read_off: usize,
     pending_dsd: Vec<u8>,
     pending_dsd_read_off: usize,
+    hw_vol_min_db: f32,
+    hw_vol_max_db: f32,
+    hw_volume_failed: bool,
+    hw_vol_queried_fu_id: Option<u8>,
+    hw_vol_initial_cur_db: Option<f32>,
 }
 
 unsafe impl Send for UsbExclusiveSink {}
@@ -395,9 +543,137 @@ impl UsbExclusiveSink {
             pending_read_off: 0,
             pending_dsd: Vec::new(),
             pending_dsd_read_off: 0,
+            hw_vol_min_db: -127.0,
+            hw_vol_max_db: 0.0,
+            hw_volume_failed: false,
+            hw_vol_queried_fu_id: None,
+            hw_vol_initial_cur_db: None,
         };
         sink.query_uac2_clock_ranges();
+        sink.query_playback_volume_range();
         Ok(sink)
+    }
+
+    pub fn initial_hardware_volume_db(&self) -> Option<f32> {
+        self.hw_vol_initial_cur_db
+    }
+
+    pub fn hardware_volume_bounds_db(&self) -> (f32, f32) {
+        (self.hw_vol_min_db, self.hw_vol_max_db)
+    }
+
+    /// Queries the Playback Feature Unit's real hardware volume bounds (`GET_MIN`/`GET_MAX`
+    /// on UAC1, `UAC2_CS_RANGE` on UAC2) and probes current level (`GET_CUR`).
+    fn query_playback_volume_range(&mut self) {
+        if self.detached {
+            return;
+        }
+        let active_tl = self.active_alt.as_ref().map(|a| a.terminal_link);
+        let Some(fu) = self.descriptor.playback_volume_feature_unit(active_tl).cloned() else {
+            return;
+        };
+        if self.hw_vol_queried_fu_id == Some(fu.id) {
+            return;
+        }
+        self.hw_vol_queried_fu_id = Some(fu.id);
+
+        let q_ch: u8 = if (fu.channel_volume_mask & 1) != 0 {
+            1
+        } else if fu.channel_volume_mask != 0 {
+            (fu.channel_volume_mask.trailing_zeros() as u8) + 1
+        } else {
+            0
+        };
+        let w_value = ((UAC_FU_VOLUME_CONTROL as u16) << 8) | (q_ch as u16);
+        let w_index = ((fu.id as u16) << 8) | (self.descriptor.ac_interface as u16);
+        self.ensure_interface_claimed(self.descriptor.ac_interface);
+
+        match self.descriptor.version {
+            UacVersion::Uac1 => {
+                let mut min_buf = [0u8; 2];
+                let mut max_buf = [0u8; 2];
+                let min_ok = self
+                    .control_transfer(
+                        USB_REQ_TYPE_CLASS_IF_IN,
+                        UAC1_GET_MIN,
+                        w_value,
+                        w_index,
+                        &mut min_buf,
+                    )
+                    .is_ok_and(|n| n >= 2);
+                let max_ok = self
+                    .control_transfer(
+                        USB_REQ_TYPE_CLASS_IF_IN,
+                        UAC1_GET_MAX,
+                        w_value,
+                        w_index,
+                        &mut max_buf,
+                    )
+                    .is_ok_and(|n| n >= 2);
+                if min_ok && max_ok {
+                    let min_raw = i16::from_le_bytes(min_buf);
+                    let max_raw = i16::from_le_bytes(max_buf);
+                    if min_raw != i16::MIN && max_raw != i16::MIN && min_raw < max_raw {
+                        self.hw_vol_min_db = uac_volume_i16_to_db(min_raw);
+                        self.hw_vol_max_db = uac_volume_i16_to_db(max_raw);
+                    }
+                }
+                let mut cur_buf = [0u8; 2];
+                if self
+                    .control_transfer(
+                        USB_REQ_TYPE_CLASS_IF_IN,
+                        UAC1_GET_CUR,
+                        w_value,
+                        w_index,
+                        &mut cur_buf,
+                    )
+                    .is_ok_and(|n| n >= 2)
+                {
+                    let cur_raw = i16::from_le_bytes(cur_buf);
+                    if cur_raw != i16::MIN {
+                        self.hw_vol_initial_cur_db = Some(uac_volume_i16_to_db(cur_raw));
+                    }
+                }
+            }
+            UacVersion::Uac2 => {
+                let mut range_buf = [0u8; 64];
+                if let Ok(n) = self.control_transfer(
+                    USB_REQ_TYPE_CLASS_IF_IN,
+                    UAC2_CS_RANGE,
+                    w_value,
+                    w_index,
+                    &mut range_buf,
+                ) {
+                    if n >= 8 {
+                        let num_ranges = u16::from_le_bytes([range_buf[0], range_buf[1]]);
+                        if num_ranges >= 1 {
+                            let min_raw = i16::from_le_bytes([range_buf[2], range_buf[3]]);
+                            let max_raw = i16::from_le_bytes([range_buf[4], range_buf[5]]);
+                            if min_raw != i16::MIN && max_raw != i16::MIN && min_raw < max_raw {
+                                self.hw_vol_min_db = uac_volume_i16_to_db(min_raw);
+                                self.hw_vol_max_db = uac_volume_i16_to_db(max_raw);
+                            }
+                        }
+                    }
+                }
+                let mut cur_buf = [0u8; 2];
+                if self
+                    .control_transfer(
+                        USB_REQ_TYPE_CLASS_IF_IN,
+                        UAC2_CS_CUR,
+                        w_value,
+                        w_index,
+                        &mut cur_buf,
+                    )
+                    .is_ok_and(|n| n >= 2)
+                {
+                    let cur_raw = i16::from_le_bytes(cur_buf);
+                    if cur_raw != i16::MIN {
+                        self.hw_vol_initial_cur_db = Some(uac_volume_i16_to_db(cur_raw));
+                    }
+                }
+            }
+        }
     }
 
     /// Queries the UAC2 Clock Source `RANGE` control (`0x02`) to discover the DAC's
@@ -469,6 +745,11 @@ impl UsbExclusiveSink {
             pending_read_off: 0,
             pending_dsd: Vec::new(),
             pending_dsd_read_off: 0,
+            hw_vol_min_db: -127.0,
+            hw_vol_max_db: 0.0,
+            hw_volume_failed: false,
+            hw_vol_queried_fu_id: None,
+            hw_vol_initial_cur_db: None,
         };
         probe.query_uac2_clock_ranges();
         // Prevent Drop::close from sending mute/set_interface on a probe-only handle.
@@ -648,20 +929,30 @@ impl UsbExclusiveSink {
                 let mut payload = [b[0], b[1], b[2]];
                 let w_value = (UAC1_EP_SAMPLING_FREQ_CONTROL as u16) << 8;
                 let w_index = out_ep.address as u16;
-                self.control_transfer(
+                if let Err(e) = self.control_transfer(
                     USB_REQ_TYPE_CLASS_EP_OUT,
                     UAC1_SET_CUR,
                     w_value,
                     w_index,
                     &mut payload,
-                )?;
+                ) {
+                    let is_single_fixed_rate =
+                        alt.discrete_rates.len() == 1 && alt.discrete_rates[0] == rate;
+                    let is_stall = e.contains("os error 32")
+                        || e.contains("Broken pipe")
+                        || e.to_ascii_uppercase().contains("STALL");
+                    if !(is_single_fixed_rate && is_stall) {
+                        return Err(e);
+                    }
+                }
             }
         }
         Ok(())
     }
 
     fn set_mute(&self, muted: bool) -> Result<(), String> {
-        let Some(fu) = self.descriptor.primary_volume_feature_unit() else {
+        let active_tl = self.active_alt.as_ref().map(|a| a.terminal_link);
+        let Some(fu) = self.descriptor.playback_mute_feature_unit(active_tl) else {
             return Ok(());
         };
         if !fu.has_mute {
@@ -672,10 +963,46 @@ impl UsbExclusiveSink {
             UacVersion::Uac2 => UAC2_CS_CUR,
             UacVersion::Uac1 => UAC1_SET_CUR,
         };
-        let w_value = (UAC_FU_MUTE_CONTROL as u16) << 8;
         let w_index = ((fu.id as u16) << 8) | (self.descriptor.ac_interface as u16);
         self.ensure_interface_claimed(self.descriptor.ac_interface);
-        let _ = self.control_transfer(USB_REQ_TYPE_CLASS_IF_OUT, req, w_value, w_index, &mut payload);
+
+        let mut sent_targeted = false;
+        if fu.channel_mute_mask != 0 {
+            for ch in 1..=fu.channels.max(1) {
+                if ch <= 32 && (fu.channel_mute_mask & (1u32 << (ch - 1))) != 0 {
+                    let w_value = ((UAC_FU_MUTE_CONTROL as u16) << 8) | (ch as u16);
+                    let _ = self.control_transfer(
+                        USB_REQ_TYPE_CLASS_IF_OUT,
+                        req,
+                        w_value,
+                        w_index,
+                        &mut payload,
+                    );
+                    sent_targeted = true;
+                }
+            }
+        }
+        if fu.master_has_mute {
+            let w_value = (UAC_FU_MUTE_CONTROL as u16) << 8;
+            let _ = self.control_transfer(
+                USB_REQ_TYPE_CLASS_IF_OUT,
+                req,
+                w_value,
+                w_index,
+                &mut payload,
+            );
+            sent_targeted = true;
+        }
+        if !sent_targeted {
+            let w_value = (UAC_FU_MUTE_CONTROL as u16) << 8;
+            let _ = self.control_transfer(
+                USB_REQ_TYPE_CLASS_IF_OUT,
+                req,
+                w_value,
+                w_index,
+                &mut payload,
+            );
+        }
         Ok(())
     }
 
@@ -1150,7 +1477,12 @@ impl UsbExclusiveSink {
         }
     }
 
-    fn same_stream(&self, cfg: &StreamConfig, alt: &AudioStreamingAltSetting) -> bool {
+    fn same_stream(
+        &self,
+        cfg: &StreamConfig,
+        alt: &AudioStreamingAltSetting,
+        negotiated_rate: u32,
+    ) -> bool {
         if self.detached || self.usb_dead || self.out_urbs.is_empty() {
             return false;
         }
@@ -1165,7 +1497,7 @@ impl UsbExclusiveSink {
         );
         cur.interface_num == alt.interface_num
             && cur.alt_setting == alt.alt_setting
-            && self.active_rate == cfg.sample_rate
+            && self.active_rate == negotiated_rate
             && self.active_is_dsd == cfg.is_dsd
             && self.out_urbs.len() == urbs
             && self.packets_per_urb == packets
@@ -1238,11 +1570,29 @@ impl AudioSink for UsbExclusiveSink {
                 }
             })
             .or_else(|| {
-                if (self.config.bit_depth_compat || self.config.channel_compat) && !cfg.is_dsd {
-                    self.descriptor
+                if self.config.bit_depth_compat || self.config.channel_compat || cfg.is_dsd {
+                    let mut pcm_alts: Vec<&AudioStreamingAltSetting> = self
+                        .descriptor
                         .alt_settings
                         .iter()
-                        .find(|a| a.out_endpoint.is_some() && !a.is_raw_dsd)
+                        .filter(|a| a.out_endpoint.is_some() && !a.is_raw_dsd)
+                        .collect();
+                    pcm_alts.sort_by_key(|a| {
+                        let nr = negotiate_alt_sample_rate(a, cfg.sample_rate);
+                        let fam_ok = if same_rate_family(nr, cfg.sample_rate) {
+                            0u8
+                        } else {
+                            1u8
+                        };
+                        let diff = nr.abs_diff(cfg.sample_rate);
+                        (
+                            fam_ok,
+                            diff,
+                            std::cmp::Reverse(a.effective_bits()),
+                            std::cmp::Reverse(a.subslot_size),
+                        )
+                    });
+                    pcm_alts.into_iter().next()
                 } else {
                     None
                 }
@@ -1255,6 +1605,12 @@ impl AudioSink for UsbExclusiveSink {
                 )
             })?;
 
+        let negotiated_rate = if cfg.is_dsd && alt.is_raw_dsd {
+            cfg.sample_rate
+        } else {
+            negotiate_alt_sample_rate(&alt, cfg.sample_rate)
+        };
+
         let out_ep = alt
             .out_endpoint
             .clone()
@@ -1266,7 +1622,7 @@ impl AudioSink for UsbExclusiveSink {
             self.config.fg_buffer_ms,
             self.config.bg_buffer_ms,
         );
-        let reuse = self.same_stream(cfg, &alt);
+        let reuse = self.same_stream(cfg, &alt, negotiated_rate);
 
         // Cancel, then reap, before any buffer is replaced. DISCARDURB is async.
         self.draining = true;
@@ -1285,11 +1641,12 @@ impl AudioSink for UsbExclusiveSink {
             self.stream_started = false;
             self.stream_started_instant = None;
             self.last_feedback_instant = None;
-            self.active_rate = cfg.sample_rate;
+            self.active_rate = negotiated_rate;
             self.active_is_dsd = cfg.is_dsd;
+            self.query_playback_volume_range();
             let _ = self.set_hardware_volume_db(self.volume_db);
             self.submit_feedback_urbs(&alt);
-            return Ok(negotiated_from(self, cfg, &alt));
+            return Ok(negotiated_from(self, cfg, &alt, negotiated_rate));
         }
 
         if self.config.smooth_volume_handoff {
@@ -1303,11 +1660,11 @@ impl AudioSink for UsbExclusiveSink {
         // so it still selects the alt first.
         if self.descriptor.version == UacVersion::Uac2 {
             let _ = self.set_interface(alt.interface_num, 0);
-            self.set_sample_rate(&alt, cfg.sample_rate)?;
+            self.set_sample_rate(&alt, negotiated_rate)?;
             self.set_interface(alt.interface_num, alt.alt_setting)?;
         } else {
             self.set_interface(alt.interface_num, alt.alt_setting)?;
-            self.set_sample_rate(&alt, cfg.sample_rate)?;
+            self.set_sample_rate(&alt, negotiated_rate)?;
         }
         self.implicit_fb_ready = match alt.implicit_feedback_interface {
             Some((in_if, in_alt)) => self.set_interface(in_if, in_alt).is_ok(),
@@ -1324,7 +1681,12 @@ impl AudioSink for UsbExclusiveSink {
             }
             UacVersion::Uac1 => 1_000.0,
         };
-        self.feedback_tracker = Some(FeedbackTracker::new(cfg.sample_rate, packets_per_sec));
+        let tracker_rate = if cfg.is_dsd && alt.is_raw_dsd {
+            ((negotiated_rate as u64 * 2) / (alt.subslot_size.max(1) as u64)).max(1) as u32
+        } else {
+            negotiated_rate
+        };
+        self.feedback_tracker = Some(FeedbackTracker::new(tracker_rate, packets_per_sec));
 
         let mps = (out_ep.max_packet_size as usize).max(64);
         self.packets_per_urb = packets;
@@ -1344,7 +1706,7 @@ impl AudioSink for UsbExclusiveSink {
             Vec::new()
         };
 
-        self.active_rate = cfg.sample_rate;
+        self.active_rate = negotiated_rate;
         self.active_is_dsd = cfg.is_dsd;
         self.stream_started = false;
         self.stream_started_instant = None;
@@ -1352,6 +1714,7 @@ impl AudioSink for UsbExclusiveSink {
         self.active_alt = Some(alt.clone());
         self.next_urb_idx = 0;
 
+        self.query_playback_volume_range();
         let _ = self.set_hardware_volume_db(self.volume_db);
         if self.config.smooth_volume_handoff {
             let _ = self.set_mute(false);
@@ -1359,7 +1722,7 @@ impl AudioSink for UsbExclusiveSink {
         self.muted = false;
         self.submit_feedback_urbs(&alt);
 
-        Ok(negotiated_from(self, cfg, &alt))
+        Ok(negotiated_from(self, cfg, &alt, negotiated_rate))
     }
 
     fn write_pcm_i32(&mut self, interleaved: &[i32], _bit_depth: u8) -> Result<usize, String> {
@@ -1511,33 +1874,68 @@ impl AudioSink for UsbExclusiveSink {
 
         let out_ep = alt.out_endpoint.as_ref().unwrap();
         let ch = alt.channels.max(1) as usize;
+        let subslot = alt.subslot_size.max(1) as usize;
+        let word_bytes = ch * subslot;
         let n_pkts = self.packets_per_urb.max(1);
-        let max_pkt = (out_ep.max_packet_size as usize).max(ch);
-        let slot_cap = self.out_urbs[0].data_buf.len();
-        let max_pkt_for_buf = (slot_cap / n_pkts).min(max_pkt);
-        let pkt_bytes = (max_pkt_for_buf / ch) * ch;
-        if pkt_bytes == 0 {
-            return Err("USB URB has no packet capacity".to_string());
-        }
-        let urb_bytes = n_pkts * pkt_bytes;
+        let max_pkt = (out_ep.max_packet_size as usize).max(word_bytes);
+        let max_words = (max_pkt / word_bytes).max(1);
 
-        while self.pending_dsd.len().saturating_sub(self.pending_dsd_read_off) >= urb_bytes {
+        loop {
+            let avail_words =
+                self.pending_dsd.len().saturating_sub(self.pending_dsd_read_off) / word_bytes;
             let slot_idx = self.next_urb_idx % self.out_urbs.len();
+            let buf_cap_words = self.out_urbs[slot_idx].data_buf.len() / word_bytes;
+
+            if plan_dsd_urb_packets(
+                self.feedback_tracker.as_ref(),
+                n_pkts,
+                max_words,
+                buf_cap_words,
+                avail_words,
+            )
+            .is_none()
+            {
+                break;
+            }
+
             if let Err(e) = self.await_free_out_slot(slot_idx) {
                 compact_pending_vec(&mut self.pending_dsd, &mut self.pending_dsd_read_off, 65_536);
                 return Err(e);
             }
-            let src_start = self.pending_dsd_read_off;
-            self.out_urbs[slot_idx].data_buf[..urb_bytes]
-                .copy_from_slice(&self.pending_dsd[src_start..src_start + urb_bytes]);
+
+            let Some((pkt_words, total_urb_words, next_tracker)) = plan_dsd_urb_packets(
+                self.feedback_tracker.as_ref(),
+                n_pkts,
+                max_words,
+                buf_cap_words,
+                avail_words,
+            ) else {
+                break;
+            };
+
+            let mut buf_off = 0usize;
+            let mut src_off = self.pending_dsd_read_off;
+            let mut pkt_sizes = Vec::with_capacity(n_pkts);
+            for &words in &pkt_words {
+                let bytes = pack_dsd_native_slot(
+                    &self.pending_dsd[src_off..],
+                    ch,
+                    subslot,
+                    words,
+                    &mut self.out_urbs[slot_idx].data_buf[buf_off..],
+                );
+                pkt_sizes.push(bytes);
+                buf_off += bytes;
+                src_off += words * word_bytes;
+            }
 
             let slot = &mut self.out_urbs[slot_idx];
             let data_ptr = slot.data_buf.as_mut_ptr() as *mut c_void;
             let descs = slot.descs_mut();
-            for d in descs.iter_mut().take(n_pkts) {
-                d.length = pkt_bytes as u32;
-                d.actual_length = 0;
-                d.status = 0;
+            for p in 0..n_pkts {
+                descs[p].length = pkt_sizes[p] as u32;
+                descs[p].actual_length = 0;
+                descs[p].status = 0;
             }
             let urb = slot.urb_mut();
             urb.urb_type = USBDEVFS_URB_TYPE_ISO;
@@ -1545,7 +1943,7 @@ impl AudioSink for UsbExclusiveSink {
             urb.status = 0;
             urb.flags = USBDEVFS_URB_ISO_ASAP;
             urb.buffer = data_ptr;
-            urb.buffer_length = urb_bytes as i32;
+            urb.buffer_length = buf_off as i32;
             urb.actual_length = 0;
             urb.start_frame = 0;
             urb.number_of_packets = n_pkts as i32;
@@ -1555,7 +1953,8 @@ impl AudioSink for UsbExclusiveSink {
 
             match self.submit_out_urb(slot_idx) {
                 Ok(_) => {
-                    self.pending_dsd_read_off += urb_bytes;
+                    self.feedback_tracker = next_tracker;
+                    self.pending_dsd_read_off += total_urb_words * word_bytes;
                     self.out_urbs[slot_idx].in_flight = true;
                     if !self.stream_started {
                         self.stream_started = true;
@@ -1564,7 +1963,11 @@ impl AudioSink for UsbExclusiveSink {
                     self.next_urb_idx = self.next_urb_idx.wrapping_add(1);
                 }
                 Err(e) => {
-                    compact_pending_vec(&mut self.pending_dsd, &mut self.pending_dsd_read_off, 65_536);
+                    compact_pending_vec(
+                        &mut self.pending_dsd,
+                        &mut self.pending_dsd_read_off,
+                        65_536,
+                    );
                     return Err(e);
                 }
             }
@@ -1573,15 +1976,118 @@ impl AudioSink for UsbExclusiveSink {
         Ok(interleaved_msb.len())
     }
 
+    fn set_volume_control_mode(&mut self, mode: &str) {
+        self.config.volume_control_mode = mode.to_string();
+    }
+
+    fn flush(&mut self) {
+        if self.detached || self.usb_dead || self.out_urbs.is_empty() || self.active_is_dsd {
+            self.clear_pending_buffers();
+            return;
+        }
+        let Some(alt) = self.active_alt.clone() else {
+            self.clear_pending_buffers();
+            return;
+        };
+        let Some(out_ep) = alt.out_endpoint.clone() else {
+            self.clear_pending_buffers();
+            return;
+        };
+        let ch = alt.channels.max(1) as usize;
+        let avail_frames = self.pending_pcm.len().saturating_sub(self.pending_read_off) / ch;
+        if avail_frames == 0 {
+            self.clear_pending_buffers();
+            return;
+        }
+        let subslot = alt.subslot_size.max(2);
+        let n_pkts = self.packets_per_urb.max(1);
+        let max_pkt = (out_ep.max_packet_size as usize).max(1);
+        let bpf = (ch * (subslot as usize)).max(1);
+        let max_frames = (max_pkt / bpf).max(1);
+        let slot_idx = self.next_urb_idx % self.out_urbs.len();
+        let buf_cap_frames = self.out_urbs[slot_idx].data_buf.len() / bpf;
+
+        // Compute exact frames needed for 1 complete URB and zero-pad the remainder.
+        let mut probe = self.feedback_tracker.clone();
+        let mut needed_frames = 0usize;
+        for _ in 0..n_pkts {
+            let want = probe
+                .as_mut()
+                .map(|t| t.next_packet_frames())
+                .unwrap_or(max_frames);
+            needed_frames = needed_frames.saturating_add(want.clamp(1, max_frames));
+        }
+        if needed_frames == 0 || needed_frames > buf_cap_frames {
+            self.clear_pending_buffers();
+            return;
+        }
+        if avail_frames < needed_frames {
+            let pad_samples = (needed_frames - avail_frames) * ch;
+            self.pending_pcm.resize(self.pending_pcm.len() + pad_samples, 0);
+        }
+
+        if self.await_free_out_slot(slot_idx).is_ok() {
+            let final_avail = self.pending_pcm.len().saturating_sub(self.pending_read_off) / ch;
+            if let Some((pkt_frames, total_urb_frames, next_tracker)) = plan_pcm_urb_packets(
+                self.feedback_tracker.as_ref(),
+                n_pkts,
+                max_frames,
+                buf_cap_frames,
+                final_avail,
+            ) {
+                let (pkt_sizes, buf_off) = pack_planned_pcm_urb(
+                    &self.pending_pcm,
+                    self.pending_read_off,
+                    &pkt_frames,
+                    ch,
+                    subslot,
+                    &mut self.out_urbs[slot_idx].data_buf,
+                );
+                let slot = &mut self.out_urbs[slot_idx];
+                let data_ptr = slot.data_buf.as_mut_ptr() as *mut c_void;
+                let descs = slot.descs_mut();
+                for p in 0..n_pkts {
+                    descs[p].length = pkt_sizes[p] as u32;
+                    descs[p].actual_length = 0;
+                    descs[p].status = 0;
+                }
+                let urb = slot.urb_mut();
+                urb.urb_type = USBDEVFS_URB_TYPE_ISO;
+                urb.endpoint = out_ep.address;
+                urb.status = 0;
+                urb.flags = USBDEVFS_URB_ISO_ASAP;
+                urb.buffer = data_ptr;
+                urb.buffer_length = buf_off as i32;
+                urb.actual_length = 0;
+                urb.start_frame = 0;
+                urb.number_of_packets = n_pkts as i32;
+                urb.error_count = 0;
+                urb.signr = 0;
+                urb.usercontext = slot_idx as *mut c_void;
+
+                if self.submit_out_urb(slot_idx).is_ok() {
+                    self.feedback_tracker = next_tracker;
+                    self.pending_read_off += total_urb_frames * ch;
+                    self.out_urbs[slot_idx].in_flight = true;
+                    self.next_urb_idx = self.next_urb_idx.wrapping_add(1);
+                }
+            }
+        }
+        self.clear_pending_buffers();
+    }
+
     fn set_hardware_volume_db(&mut self, db: f32) -> Result<(), String> {
+        let max_db = self.hw_vol_max_db.min(0.0);
+        let min_db = self.hw_vol_min_db.min(max_db);
         self.volume_db = match self.config.volume_control_mode.as_str() {
-            "fixed_100" | "digital" => 0.0,
-            _ => db.clamp(-127.0, 0.0),
+            "fixed_100" | "digital" => 0.0_f32.clamp(min_db, max_db),
+            _ => db.clamp(min_db, max_db),
         };
         if self.detached || self.active_alt.is_none() {
             return Ok(());
         }
-        let Some(fu) = self.descriptor.primary_volume_feature_unit() else {
+        let active_tl = self.active_alt.as_ref().map(|a| a.terminal_link);
+        let Some(fu) = self.descriptor.playback_volume_feature_unit(active_tl).cloned() else {
             return Ok(());
         };
         if !fu.has_volume {
@@ -1594,25 +2100,84 @@ impl AudioSink for UsbExclusiveSink {
             UacVersion::Uac1 => UAC1_SET_CUR,
         };
         let w_index = ((fu.id as u16) << 8) | (self.descriptor.ac_interface as u16);
-        // Set master channel (0), and fall back to L/R (1, 2) if master fails
         self.ensure_interface_claimed(self.descriptor.ac_interface);
-        let master_val = (UAC_FU_VOLUME_CONTROL as u16) << 8;
-        if self
-            .control_transfer(USB_REQ_TYPE_CLASS_IF_OUT, req, master_val, w_index, &mut payload)
-            .is_err()
-        {
-            for ch in 1..=fu.channels.max(2) {
-                let ch_val = ((UAC_FU_VOLUME_CONTROL as u16) << 8) | (ch as u16);
-                let _ = self.control_transfer(
-                    USB_REQ_TYPE_CLASS_IF_OUT,
-                    req,
-                    ch_val,
-                    w_index,
-                    &mut payload,
-                );
+
+        let mut any_ok = false;
+        let mut tried_explicit = false;
+        let mut last_err = String::new();
+
+        if fu.channel_volume_mask != 0 {
+            for ch in 1..=fu.channels.max(1) {
+                if ch <= 32 && (fu.channel_volume_mask & (1u32 << (ch - 1))) != 0 {
+                    tried_explicit = true;
+                    let ch_val = ((UAC_FU_VOLUME_CONTROL as u16) << 8) | (ch as u16);
+                    match self.control_transfer(
+                        USB_REQ_TYPE_CLASS_IF_OUT,
+                        req,
+                        ch_val,
+                        w_index,
+                        &mut payload,
+                    ) {
+                        Ok(_) => any_ok = true,
+                        Err(e) => last_err = e,
+                    }
+                }
             }
         }
-        Ok(())
+        if fu.master_has_volume {
+            tried_explicit = true;
+            let master_val = (UAC_FU_VOLUME_CONTROL as u16) << 8;
+            match self.control_transfer(
+                USB_REQ_TYPE_CLASS_IF_OUT,
+                req,
+                master_val,
+                w_index,
+                &mut payload,
+            ) {
+                Ok(_) => any_ok = true,
+                Err(e) => last_err = e,
+            }
+        }
+        if !tried_explicit {
+            let master_val = (UAC_FU_VOLUME_CONTROL as u16) << 8;
+            match self.control_transfer(
+                USB_REQ_TYPE_CLASS_IF_OUT,
+                req,
+                master_val,
+                w_index,
+                &mut payload,
+            ) {
+                Ok(_) => any_ok = true,
+                Err(e) => {
+                    last_err = e;
+                    for ch in 1..=fu.channels.max(2) {
+                        let ch_val = ((UAC_FU_VOLUME_CONTROL as u16) << 8) | (ch as u16);
+                        match self.control_transfer(
+                            USB_REQ_TYPE_CLASS_IF_OUT,
+                            req,
+                            ch_val,
+                            w_index,
+                            &mut payload,
+                        ) {
+                            Ok(_) => any_ok = true,
+                            Err(ce) => last_err = ce,
+                        }
+                    }
+                }
+            }
+        }
+
+        if any_ok {
+            self.hw_volume_failed = false;
+            Ok(())
+        } else {
+            self.hw_volume_failed = true;
+            Err(if last_err.is_empty() {
+                "Hardware volume SET_CUR failed".to_string()
+            } else {
+                last_err
+            })
+        }
     }
 
     fn pause(&mut self) {
@@ -1665,6 +2230,7 @@ impl AudioSink for UsbExclusiveSink {
         } else {
             false
         };
+        let active_tl = self.active_alt.as_ref().map(|a| a.terminal_link);
         SinkTelemetry {
             feedback_hz: self
                 .feedback_tracker
@@ -1689,7 +2255,11 @@ impl AudioSink for UsbExclusiveSink {
             iso_in_flight,
             iso_total_urbs,
             buffer_waterline_ms,
-            has_hardware_volume: self.descriptor.has_volume_control(),
+            has_hardware_volume: !self.hw_volume_failed
+                && self
+                    .descriptor
+                    .playback_volume_feature_unit(active_tl)
+                    .is_some(),
             device_name: if self.device_name.is_empty() {
                 None
             } else {
@@ -1886,5 +2456,267 @@ mod tests {
         assert!(!is_fatal_usb_errno(Some(libc::EBUSY)));
         assert!(!is_fatal_usb_errno(Some(libc::EAGAIN)));
         assert!(!is_fatal_usb_errno(None));
+    }
+
+    fn build_uac1_per_ch_vol_descriptor() -> Vec<u8> {
+        use crate::usb_uac::{
+            AC_FEATURE_UNIT, AC_HEADER, AC_INPUT_TERMINAL, AC_OUTPUT_TERMINAL, AS_FORMAT_TYPE,
+            AS_GENERAL, EP_SYNC_ADAPTIVE, EP_TYPE_ISOCH, USB_CLASS_AUDIO, USB_DESC_CONFIG,
+            USB_DESC_CS_INTERFACE, USB_DESC_ENDPOINT, USB_DESC_INTERFACE,
+            USB_SUBCLASS_AUDIOCONTROL, USB_SUBCLASS_AUDIOSTREAMING,
+        };
+        vec![
+            9, USB_DESC_CONFIG, 0x00, 0x00, 2, 1, 0, 0x80, 50,
+            9, USB_DESC_INTERFACE, 0, 0, 0, USB_CLASS_AUDIO, USB_SUBCLASS_AUDIOCONTROL, 0x00, 0,
+            9, USB_DESC_CS_INTERFACE, AC_HEADER, 0x00, 0x01, 0x30, 0x00, 1, 1,
+            // Playback IT=1 (USB Streaming) -> FU=6 (ch1/ch2 vol only, master mute) -> OT=4 (Headphones)
+            12, USB_DESC_CS_INTERFACE, AC_INPUT_TERMINAL, 1, 0x01, 0x01, 0, 2, 0x03, 0x00, 0, 0,
+            10, USB_DESC_CS_INTERFACE, AC_FEATURE_UNIT, 6, 1, 1, 0x01, 0x02, 0x02, 0,
+            9, USB_DESC_CS_INTERFACE, AC_OUTPUT_TERMINAL, 4, 0x02, 0x03, 0, 6, 0,
+            // IF 1 Alt 1: AS Playback linked to IT=1, single fixed rate 48 kHz, 2ch 24-bit (subslot 3)
+            9, USB_DESC_INTERFACE, 1, 1, 1, USB_CLASS_AUDIO, USB_SUBCLASS_AUDIOSTREAMING, 0x00, 0,
+            7, USB_DESC_CS_INTERFACE, AS_GENERAL, 1, 0x01, 0x01, 0x00,
+            11, USB_DESC_CS_INTERFACE, AS_FORMAT_TYPE, 0x01, 2, 3, 24, 1, 0x80, 0xBB, 0x00,
+            7, USB_DESC_ENDPOINT, 0x01, EP_TYPE_ISOCH | EP_SYNC_ADAPTIVE, 0x40, 0x01, 1,
+        ]
+    }
+
+    #[derive(Default)]
+    struct TestCtrlState {
+        set_cur_calls: Vec<(u8, i16)>,
+        submitted_urbs: usize,
+        submitted_bytes: Vec<Vec<u8>>,
+        fail_set_cur_vol: bool,
+        stall_rate_set_cur: bool,
+    }
+
+    struct TestCtrlTransport {
+        state: std::sync::Arc<std::sync::Mutex<TestCtrlState>>,
+    }
+
+    impl UsbIoctlTransport for TestCtrlTransport {
+        fn ioctl(&mut self, req: u64, arg: *mut c_void) -> Result<i32, (Option<i32>, String)> {
+            let mut st = self.state.lock().unwrap();
+            match req {
+                USBDEVFS_IOCTL | USBDEVFS_CLAIMINTERFACE | USBDEVFS_SETINTERFACE => Ok(0),
+                USBDEVFS_CONTROL => {
+                    let xfer = unsafe { &*(arg as *const UsbDevFsCtrlTransfer) };
+                    let cs = (xfer.w_value >> 8) as u8;
+                    let ch = (xfer.w_value & 0xFF) as u8;
+                    let is_ep = (xfer.b_request_type & 0x1F) == 0x02;
+                    if is_ep && st.stall_rate_set_cur {
+                        return Err((Some(libc::EPIPE), "Broken pipe (STALL)".to_string()));
+                    }
+                    if cs == UAC_FU_VOLUME_CONTROL && !xfer.data.is_null() && xfer.w_length >= 2 {
+                        match xfer.b_request {
+                            UAC1_GET_MIN => {
+                                // -45.0 dB in Q8.8
+                                let raw = (-45i16 * 256).to_le_bytes();
+                                unsafe {
+                                    std::ptr::copy_nonoverlapping(raw.as_ptr(), xfer.data as *mut u8, 2);
+                                }
+                            }
+                            UAC1_GET_MAX => {
+                                // -5.0 dB in Q8.8
+                                let raw = (-5i16 * 256).to_le_bytes();
+                                unsafe {
+                                    std::ptr::copy_nonoverlapping(raw.as_ptr(), xfer.data as *mut u8, 2);
+                                }
+                            }
+                            UAC1_GET_CUR => {
+                                // -18.0 dB in Q8.8
+                                let raw = (-18i16 * 256).to_le_bytes();
+                                unsafe {
+                                    std::ptr::copy_nonoverlapping(raw.as_ptr(), xfer.data as *mut u8, 2);
+                                }
+                            }
+                            UAC1_SET_CUR => {
+                                if st.fail_set_cur_vol {
+                                    return Err((Some(libc::EPIPE), "STALL".to_string()));
+                                }
+                                let mut b = [0u8; 2];
+                                unsafe {
+                                    std::ptr::copy_nonoverlapping(xfer.data as *const u8, b.as_mut_ptr(), 2);
+                                }
+                                st.set_cur_calls.push((ch, i16::from_le_bytes(b)));
+                            }
+                            _ => {}
+                        }
+                    }
+                    Ok(xfer.w_length as i32)
+                }
+                USBDEVFS_SUBMITURB => {
+                    let urb = unsafe { &*(arg as *const UsbDevFsUrb) };
+                    if urb.buffer_length > 0 && !urb.buffer.is_null() {
+                        let slice = unsafe {
+                            std::slice::from_raw_parts(
+                                urb.buffer as *const u8,
+                                urb.buffer_length as usize,
+                            )
+                        };
+                        st.submitted_bytes.push(slice.to_vec());
+                    }
+                    st.submitted_urbs += 1;
+                    Ok(0)
+                }
+                USBDEVFS_REAPURBNDELAY => Err((Some(libc::EAGAIN), "EAGAIN".to_string())),
+                USBDEVFS_DISCARDURB => Ok(0),
+                _ => Ok(0),
+            }
+        }
+
+        fn poll_out(&mut self, _timeout_ms: i32) -> Result<(), (Option<i32>, String)> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn negotiate_alt_sample_rate_prefers_same_family_multiple_then_highest() {
+        let mut alt = AudioStreamingAltSetting {
+            interface_num: 1,
+            alt_setting: 1,
+            channels: 2,
+            subslot_size: 4,
+            bit_resolution: 24,
+            format_type: 1,
+            format_tag: 1,
+            is_raw_dsd: false,
+            terminal_link: 1,
+            discrete_rates: vec![44_100, 48_000, 88_200, 96_000],
+            rate_ranges: Vec::new(),
+            out_endpoint: None,
+            feedback_endpoint: None,
+            implicit_feedback_interface: None,
+            implicit_feedback_bpf: 0,
+        };
+        assert_eq!(negotiate_alt_sample_rate(&alt, 96_000), 96_000);
+        assert_eq!(negotiate_alt_sample_rate(&alt, 192_000), 96_000);
+        assert_eq!(negotiate_alt_sample_rate(&alt, 176_400), 88_200);
+        // Only 44.1 / 48 supported -> 192 kHz prefers 48 kHz (same family).
+        alt.discrete_rates = vec![44_100, 48_000];
+        assert_eq!(negotiate_alt_sample_rate(&alt, 192_000), 48_000);
+        // Unsupported family -> falls back to highest rate supported.
+        alt.discrete_rates = vec![44_100, 88_200];
+        assert_eq!(negotiate_alt_sample_rate(&alt, 96_000), 88_200);
+    }
+
+    #[test]
+    fn uac1_mock_volume_bounds_per_channel_set_stall_ignore_and_failure() {
+        let raw = build_uac1_per_ch_vol_descriptor();
+        let state = std::sync::Arc::new(std::sync::Mutex::new(TestCtrlState {
+            stall_rate_set_cur: true,
+            ..Default::default()
+        }));
+        let transport = UsbTransport::Mock(std::sync::Mutex::new(Box::new(TestCtrlTransport {
+            state: state.clone(),
+        })));
+        let mut sink = UsbExclusiveSink::with_transport(
+            transport,
+            &raw,
+            "Mock UAC1".to_string(),
+            UsbExclusiveConfig::default(),
+        )
+        .expect("sink init");
+
+        // Single fixed-rate UAC1 dongle returning STALL/EPIPE on rate SET_CUR must still open cleanly.
+        let neg = sink
+            .open(&StreamConfig {
+                sample_rate: 48_000,
+                bit_depth: 24,
+                channels: 2,
+                is_dsd: false,
+                bit_perfect: true,
+            })
+            .expect("open ignores STALL on single-fixed-rate UAC1");
+        assert_eq!(neg.sample_rate, 48_000);
+        assert_eq!(sink.hardware_volume_bounds_db(), (-45.0, -5.0));
+        assert_eq!(sink.initial_hardware_volume_db(), Some(-18.0));
+        assert!(sink.telemetry().has_hardware_volume);
+
+        // Request 0 dB -> clamped to hw_vol_max_db (-5 dB) and sent to ch 1 & ch 2 ONLY.
+        {
+            state.lock().unwrap().set_cur_calls.clear();
+        }
+        sink.set_hardware_volume_db(0.0).expect("set hw vol");
+        let calls = state.lock().unwrap().set_cur_calls.clone();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0].0, 1);
+        assert_eq!(calls[1].0, 2);
+        assert!((uac_volume_i16_to_db(calls[0].1) - (-5.0)).abs() < 0.1);
+
+        // Request -90 dB -> clamped to hw_vol_min_db (-45 dB).
+        {
+            state.lock().unwrap().set_cur_calls.clear();
+        }
+        sink.set_hardware_volume_db(-90.0).expect("set hw vol min");
+        let calls = state.lock().unwrap().set_cur_calls.clone();
+        assert!((uac_volume_i16_to_db(calls[0].1) - (-45.0)).abs() < 0.1);
+
+        // Hot-sync volume control mode updates sink config cleanly.
+        sink.set_volume_control_mode("digital");
+        assert_eq!(sink.config.volume_control_mode, "digital");
+
+        // All SET_CUR failing marks hw_volume_failed and drops has_hardware_volume in telemetry.
+        state.lock().unwrap().fail_set_cur_vol = true;
+        assert!(sink.set_hardware_volume_db(-20.0).is_err());
+        assert!(!sink.telemetry().has_hardware_volume);
+    }
+
+    #[test]
+    fn pack_dsd_native_slot_and_plan_dsd_urb_packets_match_uac2_layout() {
+        // 1 word of stereo 32-bit Native DSD: interleaved [L0,R0, L1,R1, L2,R2, L3,R3]
+        // must pack to [L0,L1,L2,L3, R0,R1,R2,R3].
+        let interleaved = [0x10u8, 0xA0, 0x11, 0xA1, 0x12, 0xA2, 0x13, 0xA3];
+        let mut out = [0u8; 8];
+        let written = pack_dsd_native_slot(&interleaved, 2, 4, 1, &mut out);
+        assert_eq!(written, 8);
+        assert_eq!(out, [0x10, 0x11, 0x12, 0x13, 0xA0, 0xA1, 0xA2, 0xA3]);
+
+        // DSD64 slot rate for subslot=4: (176_400 * 2) / 4 = 88_200 words/s = 11.025 words/uframe.
+        let tracker = FeedbackTracker::new(88_200, 8_000.0);
+        assert!(plan_dsd_urb_packets(Some(&tracker), 8, 16, 128, 40).is_none());
+        let (pkts, total, _) =
+            plan_dsd_urb_packets(Some(&tracker), 8, 16, 128, 100).expect("full dsd urb");
+        assert_eq!(pkts.len(), 8);
+        assert!(pkts.iter().all(|&w| w == 11 || w == 12));
+        assert_eq!(total, pkts.iter().sum::<usize>());
+    }
+
+    #[test]
+    fn flush_zero_pads_residual_pending_pcm_into_full_urb() {
+        let raw = build_uac1_per_ch_vol_descriptor();
+        let state = std::sync::Arc::new(std::sync::Mutex::new(TestCtrlState::default()));
+        let transport = UsbTransport::Mock(std::sync::Mutex::new(Box::new(TestCtrlTransport {
+            state: state.clone(),
+        })));
+        let mut sink = UsbExclusiveSink::with_transport(
+            transport,
+            &raw,
+            "Mock Flush".to_string(),
+            UsbExclusiveConfig::default(),
+        )
+        .expect("sink init");
+        sink.open(&StreamConfig {
+            sample_rate: 48_000,
+            bit_depth: 24,
+            channels: 2,
+            is_dsd: false,
+            bit_perfect: true,
+        })
+        .expect("open");
+
+        // Write only 10 frames (smaller than 1 full UAC1 URB of 8 pkts * 48 frames = 384 frames).
+        let short_chunk = vec![0x1234_5600i32; 10 * 2];
+        let accepted = sink.write_pcm_i32(&short_chunk, 24).expect("write");
+        assert_eq!(accepted, 10);
+        assert_eq!(state.lock().unwrap().submitted_urbs, 0);
+
+        sink.flush();
+        let st = state.lock().unwrap();
+        assert_eq!(st.submitted_urbs, 1);
+        let urb_bytes = &st.submitted_bytes[0];
+        // Residual tail beyond the 10 real frames (10 * 2 * 3 = 60 bytes) is zero-padded.
+        assert!(urb_bytes.len() > 60);
+        assert!(urb_bytes[60..].iter().all(|&b| b == 0));
     }
 }

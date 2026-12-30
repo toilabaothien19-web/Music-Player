@@ -129,6 +129,12 @@ pub trait AudioSink: Send {
         Ok(())
     }
 
+    /// Hot-updates the active volume control mode (`auto`, `dac_hardware`, `digital`, `fixed_100`).
+    fn set_volume_control_mode(&mut self, _mode: &str) {}
+
+    /// Flushes any residual buffered samples at end-of-stream (e.g. zero-padding a final USB URB).
+    fn flush(&mut self) {}
+
     /// Immediately pauses/flushes in-flight buffers (e.g. discards URBs on USB detach).
     fn pause(&mut self);
 

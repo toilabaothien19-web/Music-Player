@@ -34,9 +34,16 @@ const AAUDIO_SHARING_MODE_EXCLUSIVE: i32 = 0;
 #[cfg(target_os = "android")]
 const AAUDIO_SHARING_MODE_SHARED: i32 = 1;
 #[cfg(target_os = "android")]
-const AAUDIO_PERFORMANCE_MODE_LOW_LATENCY: i32 = 12;
+#[allow(dead_code)]
+const AAUDIO_PERFORMANCE_MODE_NONE: i32 = 10;
+#[cfg(target_os = "android")]
+const AAUDIO_PERFORMANCE_MODE_POWER_SAVING: i32 = 11;
 #[cfg(target_os = "android")]
 const AAUDIO_FORMAT_PCM_I16: i32 = 1;
+#[cfg(target_os = "android")]
+const AAUDIO_FORMAT_PCM_FLOAT: i32 = 2;
+#[cfg(target_os = "android")]
+const AAUDIO_FORMAT_PCM_I24_PACKED: i32 = 3;
 #[cfg(target_os = "android")]
 const AAUDIO_FORMAT_PCM_I32: i32 = 4;
 
@@ -73,6 +80,7 @@ struct AAudioVtable {
     close_stream: FnStreamOp,
     write: FnStreamWrite,
     get_sample_rate: FnStreamGetInt,
+    get_format: FnStreamGetInt,
     get_xrun_count: FnStreamGetInt,
 }
 
@@ -115,6 +123,7 @@ impl AAudioVtable {
             close_stream: sym!("AAudioStream_close", FnStreamOp),
             write: sym!("AAudioStream_write", FnStreamWrite),
             get_sample_rate: sym!("AAudioStream_getSampleRate", FnStreamGetInt),
+            get_format: sym!("AAudioStream_getFormat", FnStreamGetInt),
             get_xrun_count: sym!("AAudioStream_getXRunCount", FnStreamGetInt),
         })
     }
@@ -127,6 +136,8 @@ pub struct OboeSink {
     aaudio: Option<AAudioVtable>,
     #[cfg(target_os = "android")]
     aaudio_stream: *mut c_void,
+    #[cfg(target_os = "android")]
+    actual_format: i32,
     sample_rate: u32,
     #[cfg_attr(not(target_os = "android"), allow(dead_code))]
     channels: u16,
@@ -150,6 +161,8 @@ impl OboeSink {
             aaudio: None,
             #[cfg(target_os = "android")]
             aaudio_stream: ptr::null_mut(),
+            #[cfg(target_os = "android")]
+            actual_format: AAUDIO_FORMAT_PCM_I32,
             sample_rate: 48_000,
             channels: 2,
             bit_depth: 24,
@@ -181,7 +194,7 @@ impl OboeSink {
                 AAUDIO_FORMAT_PCM_I16
             };
             (vt.set_format)(builder, req_fmt);
-            (vt.set_perf_mode)(builder, AAUDIO_PERFORMANCE_MODE_LOW_LATENCY);
+            (vt.set_perf_mode)(builder, AAUDIO_PERFORMANCE_MODE_POWER_SAVING);
             (vt.set_sharing_mode)(
                 builder,
                 if cfg.bit_perfect {
@@ -205,6 +218,14 @@ impl OboeSink {
             }
 
             let actual_rate = (vt.get_sample_rate)(stream) as u32;
+            let actual_fmt = (vt.get_format)(stream);
+            self.actual_format = match actual_fmt {
+                AAUDIO_FORMAT_PCM_I16
+                | AAUDIO_FORMAT_PCM_FLOAT
+                | AAUDIO_FORMAT_PCM_I24_PACKED
+                | AAUDIO_FORMAT_PCM_I32 => actual_fmt,
+                _ => req_fmt,
+            };
             self.aaudio_stream = stream;
             self.active_backend = ActiveOboeBackend::Aaudio;
             self.paused = false;
@@ -214,7 +235,11 @@ impl OboeSink {
                 cfg.sample_rate
             };
             self.channels = cfg.channels;
-            self.bit_depth = if cfg.bit_depth > 16 { 32 } else { 16 };
+            self.bit_depth = match self.actual_format {
+                AAUDIO_FORMAT_PCM_I16 => 16,
+                AAUDIO_FORMAT_PCM_I24_PACKED => 24,
+                _ => 32,
+            };
 
             Ok(NegotiatedFormat {
                 sample_rate: self.sample_rate,
@@ -319,22 +344,50 @@ impl AudioSink for OboeSink {
                         self.paused = false;
                     }
                     let timeout_ns = 100_000_000i64; // 100ms
-                    let written = if self.bit_depth <= 16 {
-                        let pcm16: Vec<i16> =
-                            interleaved.iter().map(|&s| (s >> 16) as i16).collect();
-                        (vt.write)(
-                            self.aaudio_stream,
-                            pcm16.as_ptr() as *const c_void,
-                            frames as i32,
-                            timeout_ns,
-                        )
-                    } else {
-                        (vt.write)(
+                    let written = match self.actual_format {
+                        AAUDIO_FORMAT_PCM_I16 => {
+                            let pcm16: Vec<i16> =
+                                interleaved.iter().map(|&s| (s >> 16) as i16).collect();
+                            (vt.write)(
+                                self.aaudio_stream,
+                                pcm16.as_ptr() as *const c_void,
+                                frames as i32,
+                                timeout_ns,
+                            )
+                        }
+                        AAUDIO_FORMAT_PCM_FLOAT => {
+                            let f32_buf: Vec<f32> = interleaved
+                                .iter()
+                                .map(|&s| (s as f64 / 2_147_483_648.0).clamp(-1.0, 1.0) as f32)
+                                .collect();
+                            (vt.write)(
+                                self.aaudio_stream,
+                                f32_buf.as_ptr() as *const c_void,
+                                frames as i32,
+                                timeout_ns,
+                            )
+                        }
+                        AAUDIO_FORMAT_PCM_I24_PACKED => {
+                            let mut packed = Vec::with_capacity(interleaved.len() * 3);
+                            for &s in interleaved {
+                                let b = s.to_le_bytes();
+                                packed.push(b[1]);
+                                packed.push(b[2]);
+                                packed.push(b[3]);
+                            }
+                            (vt.write)(
+                                self.aaudio_stream,
+                                packed.as_ptr() as *const c_void,
+                                frames as i32,
+                                timeout_ns,
+                            )
+                        }
+                        _ => (vt.write)(
                             self.aaudio_stream,
                             interleaved.as_ptr() as *const c_void,
                             frames as i32,
                             timeout_ns,
-                        )
+                        ),
                     };
                     if written < 0 {
                         return Err(format!("AAudioStream_write error: {written}"));

@@ -1843,6 +1843,23 @@ async function loadIndex(
   if (shouldUseAudiophileEngine() && audiophileNative) {
     const raw = rawStreamUriFor(song);
     if (raw) {
+      if (!autoplay) {
+        silenceDefaultPlayer();
+        stopAudiophileNow();
+        usePlayerStore.setState({
+          index,
+          positionSec: startSec,
+          durationSec: song.duration ?? 0,
+          isPlaying: false,
+          isBuffering: false,
+          playbackEngine: 'audiophile',
+          playbackError: null,
+        });
+        carLyricsTracker.reset();
+        clearLoadWatch();
+        onTrackChanged(song);
+        return true;
+      }
       silenceDefaultPlayer();
       audiophileActive = true;
       syncAudiophileReplayGain(song);
@@ -1851,15 +1868,14 @@ async function loadIndex(
         index,
         positionSec: startSec,
         durationSec: song.duration ?? 0,
-        isPlaying: autoplay,
-        isBuffering: autoplay,
+        isPlaying: true,
+        isBuffering: true,
         playbackEngine: 'audiophile',
         playbackError: null,
       });
       carLyricsTracker.reset();
-      publishAudiophileSession(song, autoplay);
-      if (autoplay) startLoadWatch(token, song.id, 'audiophile-core');
-      else clearLoadWatch();
+      publishAudiophileSession(song, true);
+      startLoadWatch(token, song.id, 'audiophile-core');
       const res = await audiophileNative.play(raw.uri, raw.headers, playSeq);
       if (token !== loadToken || playSeq !== audiophilePlaySeq) return true;
       if (!res.ok && res.code === 'SUPERSEDED') return true;
@@ -6188,7 +6204,7 @@ export const usePlayerStore = create<PlayerState>((set, get) => ({
     const volume = Math.max(0, Math.min(1, v));
     set({ volume });
     if (remoteKind()) remoteSetVolume(volume);
-    else if (audiophileActive && useAudiophile.getState().connectedDac) {
+    else if (audiophileActive) {
       const db = volume <= 0.001 ? -96 : Math.max(-96, 20 * Math.log10(volume));
       useAudiophile.getState().setHardwareVolumeDb(db);
     } else if (!fadingOut && !pauseFadeTimer) {

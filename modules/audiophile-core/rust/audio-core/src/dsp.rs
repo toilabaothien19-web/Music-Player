@@ -667,6 +667,49 @@ pub struct FirConvolver {
     accum: Vec<(f64, f64)>,
 }
 
+/// Resamples a stereo `ImpulseResponse` to `target_sample_rate`, scaling gain by
+/// `ir.sample_rate / target_sample_rate` so convolution DC / passband energy stays invariant.
+pub fn resample_ir(ir: &ImpulseResponse, target_sample_rate: u32) -> ImpulseResponse {
+    if target_sample_rate == 0
+        || ir.sample_rate == 0
+        || ir.sample_rate == target_sample_rate
+        || ir.left.is_empty()
+    {
+        return ir.clone();
+    }
+    let len = ir.left.len().max(ir.right.len());
+    let mut interleaved = Vec::with_capacity(len * 2);
+    for i in 0..len {
+        interleaved.push(*ir.left.get(i).unwrap_or(&0.0));
+        interleaved.push(*ir.right.get(i).unwrap_or(&0.0));
+    }
+    let Ok(mut rs) =
+        crate::resampler::HighQualityResampler::new(ir.sample_rate, target_sample_rate, 2)
+    else {
+        return ir.clone();
+    };
+    let mut out = rs.process(&interleaved).unwrap_or_default();
+    if let Ok(tail) = rs.flush() {
+        out.extend_from_slice(&tail);
+    }
+    if out.is_empty() {
+        return ir.clone();
+    }
+    let gain_scale = (ir.sample_rate as f64) / (target_sample_rate as f64);
+    let out_frames = (out.len() / 2).min(MAX_IR_SAMPLES);
+    let mut left = Vec::with_capacity(out_frames);
+    let mut right = Vec::with_capacity(out_frames);
+    for i in 0..out_frames {
+        left.push(out[i * 2] * gain_scale);
+        right.push(out[i * 2 + 1] * gain_scale);
+    }
+    ImpulseResponse {
+        sample_rate: target_sample_rate,
+        left,
+        right,
+    }
+}
+
 impl FirConvolver {
     pub fn from_ir(ir: &ImpulseResponse) -> Self {
         let max_len = ir.left.len().max(ir.right.len()).max(1);
@@ -713,10 +756,24 @@ impl FirConvolver {
         }
     }
 
+    pub fn from_ir_for_sample_rate(ir: &ImpulseResponse, target_sample_rate: u32) -> Self {
+        let matched = resample_ir(ir, target_sample_rate);
+        Self::from_ir(&matched)
+    }
+
     pub fn load_path(path: &str) -> Result<Self, String> {
         let bytes = std::fs::read(path).map_err(|e| format!("Failed to read IR file: {e}"))?;
         let ir = load_wav_ir(&bytes)?;
         Ok(Self::from_ir(&ir))
+    }
+
+    pub fn load_path_for_sample_rate(
+        path: &str,
+        target_sample_rate: u32,
+    ) -> Result<Self, String> {
+        let bytes = std::fs::read(path).map_err(|e| format!("Failed to read IR file: {e}"))?;
+        let ir = load_wav_ir(&bytes)?;
+        Ok(Self::from_ir_for_sample_rate(&ir, target_sample_rate))
     }
 
     pub fn reset(&mut self) {
@@ -1183,18 +1240,29 @@ pub struct DspPipeline {
     crossfeed: Bs2bCrossfeed,
     convolver: Option<FirConvolver>,
     loaded_ir_path: String,
+    loaded_ir_target_sr: u32,
     skip_silence: SkipSilenceProcessor,
     speed_proc: PlaybackSpeedProcessor,
+    smoothed_digital_gain: f64,
     reset_fade_pos: usize,
     reset_fade_total: usize,
 }
 
 const RESET_FADE_MS: f64 = 9.0;
+const DIGITAL_GAIN_SMOOTH_MS: f64 = 6.0;
 
 impl DspPipeline {
     pub fn new(config: DspConfig, sample_rate: u32, channels: usize) -> Self {
         let sr = sample_rate.max(1);
         let ch = channels.max(1);
+        let dig_vol_db = finite_or(config.digital_volume_db, 0.0).clamp(-96.0, 0.0);
+        let init_dig_gain = if dig_vol_db <= -95.5 {
+            0.0
+        } else if dig_vol_db < -0.01 {
+            db_to_linear(dig_vol_db)
+        } else {
+            1.0
+        };
         let mut p = Self {
             crossfeed: Bs2bCrossfeed::new(
                 config.crossfeed_enabled,
@@ -1204,6 +1272,7 @@ impl DspPipeline {
             ),
             convolver: None,
             loaded_ir_path: String::new(),
+            loaded_ir_target_sr: 0,
             skip_silence: SkipSilenceProcessor::new(
                 config.skip_silence_enabled,
                 config.skip_silence_threshold_db,
@@ -1218,7 +1287,8 @@ impl DspPipeline {
             biquads: Vec::new(),
             preamp_linear: 1.0,
             rg_linear: 1.0,
-            digital_vol_linear: 1.0,
+            digital_vol_linear: init_dig_gain,
+            smoothed_digital_gain: init_dig_gain,
             headroom_linear: 1.0,
             dither: TpdfDither::default(),
             gain_left: 1.0,
@@ -1275,6 +1345,24 @@ impl DspPipeline {
             ((self.sample_rate * (RESET_FADE_MS / 1000.0)).round() as usize).max(1);
     }
 
+    #[inline]
+    fn digital_gain_alpha(&self) -> f64 {
+        let tau = (DIGITAL_GAIN_SMOOTH_MS / 1000.0) * self.sample_rate.max(1.0);
+        1.0 - (-1.0 / tau.max(1.0)).exp()
+    }
+
+    #[inline]
+    fn step_smoothed_digital_gain(&mut self, alpha: f64) -> f64 {
+        let target = self.digital_vol_linear;
+        let diff = target - self.smoothed_digital_gain;
+        if diff.abs() < 1e-6 {
+            self.smoothed_digital_gain = target;
+        } else {
+            self.smoothed_digital_gain += diff * alpha;
+        }
+        self.smoothed_digital_gain
+    }
+
     fn rebuild(&mut self, rebuild_biquads: bool) {
         if rebuild_biquads {
             self.biquads.clear();
@@ -1326,29 +1414,38 @@ impl DspPipeline {
             self.sample_rate,
         );
 
+        let target_sr = self.sample_rate.round().max(1.0) as u32;
         if self.config.convolver_enabled && !self.config.convolver_ir_path.is_empty() {
-            if self.loaded_ir_path != self.config.convolver_ir_path {
-                match FirConvolver::load_path(&self.config.convolver_ir_path) {
+            if self.loaded_ir_path != self.config.convolver_ir_path
+                || self.loaded_ir_target_sr != target_sr
+            {
+                match FirConvolver::load_path_for_sample_rate(
+                    &self.config.convolver_ir_path,
+                    target_sr,
+                ) {
                     Ok(c) => {
                         self.convolver = Some(c);
                         self.loaded_ir_path = self.config.convolver_ir_path.clone();
+                        self.loaded_ir_target_sr = target_sr;
                     }
                     Err(_) => {
                         self.convolver = None;
                         self.loaded_ir_path.clear();
+                        self.loaded_ir_target_sr = 0;
                     }
                 }
             }
         } else {
             self.convolver = None;
             self.loaded_ir_path.clear();
+            self.loaded_ir_target_sr = 0;
         }
 
         self.skip_silence.configure(
             self.config.skip_silence_enabled,
             self.config.skip_silence_threshold_db,
             self.config.skip_silence_min_ms,
-            self.sample_rate as u32,
+            target_sr,
             self.channels,
         );
         self.speed_proc
@@ -1373,7 +1470,7 @@ impl DspPipeline {
     /// Processes interleaved `f64` samples in place.
     /// When `bit_perfect == true`, returns immediately without touching a single bit.
     pub fn process_interleaved_f64(&mut self, samples: &mut [f64]) {
-        self.process_interleaved_f64_with_stats(samples, None);
+        self.process_interleaved_f64_ex(samples, None, false);
     }
 
     /// Processes interleaved `f64` samples in place, optionally observing true
@@ -1382,16 +1479,29 @@ impl DspPipeline {
     pub fn process_interleaved_f64_with_stats(
         &mut self,
         samples: &mut [f64],
+        stats: Option<&mut SignalStats>,
+    ) {
+        self.process_interleaved_f64_ex(samples, stats, false);
+    }
+
+    /// Extended DSP pass allowing callers running a downstream `HighQualityResampler`
+    /// to defer soft-limiting and 16-bit TPDF dither until right before `f64 -> i32`
+    /// quantization via [`Self::apply_post_resampler_dither_and_limit`].
+    pub fn process_interleaved_f64_ex(
+        &mut self,
+        samples: &mut [f64],
         mut stats: Option<&mut SignalStats>,
+        defer_tpdf_dither: bool,
     ) {
         if self.config.bit_perfect {
             return;
         }
         let ch_count = self.channels;
-        let combined_gain =
-            self.preamp_linear * self.rg_linear * self.digital_vol_linear * self.headroom_linear;
-        let apply_tpdf_16 =
-            self.config.tpdf_dither_enabled && self.config.output_bit_depth == 16;
+        let base_gain = self.preamp_linear * self.rg_linear * self.headroom_linear;
+        let dig_alpha = self.digital_gain_alpha();
+        let apply_tpdf_16 = !defer_tpdf_dither
+            && self.config.tpdf_dither_enabled
+            && self.config.output_bit_depth == 16;
         const LSB_16: f64 = 1.0 / 32_768.0;
 
         for frame in samples.chunks_exact_mut(ch_count) {
@@ -1402,7 +1512,8 @@ impl DspPipeline {
             } else {
                 1.0
             };
-            let frame_gain = combined_gain * ramp;
+            let dig_gain = self.step_smoothed_digital_gain(dig_alpha);
+            let frame_gain = base_gain * dig_gain * ramp;
             for (ch, s) in frame.iter_mut().enumerate() {
                 let mut v = *s * frame_gain;
                 if self.config.peq_enabled {
@@ -1425,31 +1536,68 @@ impl DspPipeline {
                     out_l += self.dither.next_tpdf_lsb() * LSB_16;
                     out_r += self.dither.next_tpdf_lsb() * LSB_16;
                 }
-                if let Some(st) = stats.as_deref_mut() {
-                    st.observe(&[out_l, out_r]);
-                }
-                frame[0] = soft_limit_f64(out_l);
-                frame[1] = soft_limit_f64(out_r);
-                for s in frame.iter_mut().skip(2) {
-                    let mut v = *s;
-                    if apply_tpdf_16 {
-                        v += self.dither.next_tpdf_lsb() * LSB_16;
-                    }
+                if defer_tpdf_dither {
+                    frame[0] = out_l;
+                    frame[1] = out_r;
+                } else {
                     if let Some(st) = stats.as_deref_mut() {
-                        st.observe(&[v]);
+                        st.observe(&[out_l, out_r]);
                     }
-                    *s = soft_limit_f64(v);
+                    frame[0] = soft_limit_f64(out_l);
+                    frame[1] = soft_limit_f64(out_r);
+                    for s in frame.iter_mut().skip(2) {
+                        let mut v = *s;
+                        if apply_tpdf_16 {
+                            v += self.dither.next_tpdf_lsb() * LSB_16;
+                        }
+                        if let Some(st) = stats.as_deref_mut() {
+                            st.observe(&[v]);
+                        }
+                        *s = soft_limit_f64(v);
+                    }
                 }
             } else {
                 let mut v = frame[0];
                 if apply_tpdf_16 {
                     v += self.dither.next_tpdf_lsb() * LSB_16;
                 }
-                if let Some(st) = stats.as_deref_mut() {
-                    st.observe(&[v]);
+                if defer_tpdf_dither {
+                    frame[0] = v;
+                } else {
+                    if let Some(st) = stats.as_deref_mut() {
+                        st.observe(&[v]);
+                    }
+                    frame[0] = soft_limit_f64(v);
                 }
-                frame[0] = soft_limit_f64(v);
             }
+        }
+    }
+
+    /// Post-resampler safety limiter + optional 16-bit TPDF dither applied immediately
+    /// before final `f64 -> i32` quantization.
+    pub fn apply_post_resampler_dither_and_limit(
+        &mut self,
+        samples: &mut [f64],
+        mut stats: Option<&mut SignalStats>,
+    ) {
+        if self.config.bit_perfect {
+            if let Some(st) = stats.as_deref_mut() {
+                st.observe(samples);
+            }
+            return;
+        }
+        let apply_tpdf_16 =
+            self.config.tpdf_dither_enabled && self.config.output_bit_depth == 16;
+        const LSB_16: f64 = 1.0 / 32_768.0;
+        if let Some(st) = stats.as_deref_mut() {
+            st.observe(samples);
+        }
+        for s in samples.iter_mut() {
+            let mut v = soft_limit_f64(*s);
+            if apply_tpdf_16 {
+                v = (v + self.dither.next_tpdf_lsb() * LSB_16).clamp(-1.0, 1.0);
+            }
+            *s = v;
         }
     }
 
@@ -1463,15 +1611,21 @@ impl DspPipeline {
         self.speed_proc.process_chunk(after_silence)
     }
 
-    /// Applies only digital volume attenuation (used when `bit_perfect == true`
-    /// but the user selected software digital volume below 0 dB).
-    pub fn apply_digital_volume_only(&self, samples: &mut [f64]) {
-        if self.config.digital_volume_db >= -0.05 {
+    /// Applies only smoothed digital volume attenuation (~6 ms ramp, used when
+    /// `bit_perfect == true` but the user selected software digital volume below 0 dB).
+    pub fn apply_digital_volume_only(&mut self, samples: &mut [f64]) {
+        if self.config.digital_volume_db >= -0.05 && (self.smoothed_digital_gain - 1.0).abs() < 1e-6
+        {
+            self.smoothed_digital_gain = 1.0;
             return;
         }
-        let gain = self.digital_vol_linear;
-        for s in samples.iter_mut() {
-            *s = (*s * gain).clamp(-1.0, 1.0);
+        let ch_count = self.channels.max(1);
+        let alpha = self.digital_gain_alpha();
+        for frame in samples.chunks_exact_mut(ch_count) {
+            let gain = self.step_smoothed_digital_gain(alpha);
+            for s in frame.iter_mut() {
+                *s = (*s * gain).clamp(-1.0, 1.0);
+            }
         }
     }
 
@@ -2073,5 +2227,61 @@ mod tests {
             tail_peak > 0.35 && tail_peak < 0.60,
             "Unexpected steady-state attenuated peak: {tail_peak}"
         );
+    }
+
+    #[test]
+    fn apply_digital_volume_only_ramps_smoothly_without_step_click() {
+        let mut dsp = DspPipeline::new(
+            DspConfig {
+                bit_perfect: true,
+                digital_volume_db: 0.0,
+                ..DspConfig::default()
+            },
+            48_000,
+            2,
+        );
+        // Step target down sharply from 0 dB to -20 dB (linear ~0.1) on full-scale DC.
+        dsp.update_config(DspConfig {
+            bit_perfect: true,
+            digital_volume_db: -20.0,
+            ..DspConfig::default()
+        });
+        let mut buf = vec![1.0f64; 4096 * 2];
+        dsp.apply_digital_volume_only(&mut buf);
+
+        let mut max_jump = 0.0f64;
+        for f in 1..4096 {
+            max_jump = max_jump.max((buf[f * 2] - buf[(f - 1) * 2]).abs());
+        }
+        // Without smoothing, first frame jumps ~0.9; with ~6ms ramp, step is < 0.02.
+        assert!(max_jump < 0.02, "digital volume step too abrupt: max_jump={max_jump}");
+        assert!(
+            (buf[buf.len() - 2] - db_to_linear(-20.0)).abs() < 0.01,
+            "expected tail near -20 dB, got {}",
+            buf[buf.len() - 2]
+        );
+    }
+
+    #[test]
+    fn fir_convolver_resamples_ir_preserving_dc_gain() {
+        let mut taps = vec![0.0f64; 64];
+        taps[0] = 0.25;
+        taps[1] = 0.25;
+        taps[2] = 0.25;
+        taps[3] = 0.25;
+        let ir = ImpulseResponse {
+            sample_rate: 44_100,
+            left: taps.clone(),
+            right: taps,
+        };
+        let resampled = resample_ir(&ir, 96_000);
+        assert_eq!(resampled.sample_rate, 96_000);
+        let orig_dc: f64 = ir.left.iter().sum();
+        let new_dc: f64 = resampled.left.iter().sum();
+        assert!(
+            (new_dc - orig_dc).abs() < 0.08,
+            "IR DC gain drifted after resampling: orig={orig_dc}, new={new_dc}"
+        );
+        let _conv = FirConvolver::from_ir_for_sample_rate(&ir, 96_000);
     }
 }

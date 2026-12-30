@@ -99,6 +99,7 @@ pub enum DecodedChunk {
     TrackBoundary {
         new_format: TrackFormat,
         requires_clock_reconfig: bool,
+        initial_frames: u64,
     },
     /// Fatal decode/IO error emitted from the decoder thread.
     Error { code: String, message: String },
@@ -1025,6 +1026,7 @@ pub fn spawn_decoder_thread(
                                 let boundary = DecodedChunk::TrackBoundary {
                                     new_format: next_owned.info.clone(),
                                     requires_clock_reconfig: false,
+                                    initial_frames: fade_done_frames,
                                 };
                                 if !push_blocking(&mut producer, &stop_flag, boundary) {
                                     return;
@@ -1093,6 +1095,7 @@ pub fn spawn_decoder_thread(
                                 let boundary = DecodedChunk::TrackBoundary {
                                     new_format: next_owned.info.clone(),
                                     requires_clock_reconfig: false,
+                                    initial_frames: fade_done_frames,
                                 };
                                 if !push_blocking(&mut producer, &stop_flag, boundary) {
                                     return;
@@ -1133,6 +1136,7 @@ pub fn spawn_decoder_thread(
                             let boundary = DecodedChunk::TrackBoundary {
                                 new_format: next_owned.info.clone(),
                                 requires_clock_reconfig: false,
+                                initial_frames: fade_done_frames,
                             };
                             if !push_blocking(&mut producer, &stop_flag, boundary) {
                                 return;
@@ -1161,6 +1165,7 @@ pub fn spawn_decoder_thread(
                             let boundary = DecodedChunk::TrackBoundary {
                                 new_format: next.info.clone(),
                                 requires_clock_reconfig: reconfig,
+                                initial_frames: 0,
                             };
                             if !push_blocking(&mut producer, &stop_flag, boundary) {
                                 return;

@@ -93,4 +93,65 @@ impl HighQualityResampler {
 
         Ok(out_interleaved)
     }
+
+    /// Flushes any residual frames held in `pending_interleaved` at end-of-stream.
+    pub fn flush(&mut self) -> Result<Vec<f64>, String> {
+        if self.pending_interleaved.is_empty() {
+            return Ok(Vec::new());
+        }
+        let frame_stride = self.channels;
+        let rem_frames = self.pending_interleaved.len() / frame_stride;
+        if rem_frames == 0 {
+            self.pending_interleaved.clear();
+            return Ok(Vec::new());
+        }
+        for ch in &mut self.in_planar {
+            ch.clear();
+        }
+        for frame in self.pending_interleaved.chunks_exact(frame_stride) {
+            for (c, &sample) in frame.iter().enumerate() {
+                self.in_planar[c].push(sample);
+            }
+        }
+        self.pending_interleaved.clear();
+
+        let resampled = self
+            .inner
+            .process_partial(Some(&self.in_planar), None)
+            .map_err(|e| format!("Resampler flush error: {e}"))?;
+
+        let out_frames = resampled.first().map(|c| c.len()).unwrap_or(0);
+        let mut out_interleaved = Vec::with_capacity(out_frames * frame_stride);
+        for f in 0..out_frames {
+            for ch in &resampled {
+                out_interleaved.push(ch[f]);
+            }
+        }
+        Ok(out_interleaved)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn flush_drains_residual_frames() {
+        let mut r = HighQualityResampler::new(44_100, 96_000, 2).expect("init resampler");
+        // Feed fewer than chunk_size (1024) frames so process() holds them pending.
+        let input: Vec<f64> = (0..300)
+            .flat_map(|i| {
+                let s = (i as f64 * 0.05).sin() * 0.5;
+                [s, s]
+            })
+            .collect();
+        let mid = r.process(&input).expect("process");
+        assert!(mid.is_empty(), "expected frames buffered before flush");
+        let flushed = r.flush().expect("flush");
+        assert!(!flushed.is_empty(), "expected residual frames emitted on flush");
+        assert_eq!(flushed.len() % 2, 0);
+        // Second flush after draining must return empty.
+        let empty = r.flush().expect("second flush");
+        assert!(empty.is_empty());
+    }
 }

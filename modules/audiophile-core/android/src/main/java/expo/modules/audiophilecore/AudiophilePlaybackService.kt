@@ -5,8 +5,10 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
+import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.ServiceInfo
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
@@ -49,6 +51,7 @@ class AudiophilePlaybackService : Service() {
   private var hasAudioFocus: Boolean = false
   private var resumeOnFocusGain: Boolean = false
   private var isDucked: Boolean = false
+  private var noisyReceiverRegistered: Boolean = false
   private val artExecutor = Executors.newSingleThreadExecutor()
   private val mainHandler = Handler(Looper.getMainLooper())
   private var artBitmap: Bitmap? = null
@@ -61,11 +64,59 @@ class AudiophilePlaybackService : Service() {
   private var durationMs: Long = 0L
   private var positionMs: Long = 0L
 
+  private val becomingNoisyReceiver = object : BroadcastReceiver() {
+    override fun onReceive(context: Context?, intent: Intent?) {
+      if (intent?.action != AudioManager.ACTION_AUDIO_BECOMING_NOISY) return
+      if (!playing) return
+      resumeOnFocusGain = false
+      clearDuckingIfNeeded()
+      if (NativeAudioCore.isLoaded) {
+        try {
+          NativeAudioCore.nativePause()
+        } catch (_: Throwable) {
+          // ignore
+        }
+      }
+      playing = false
+      applyPlaybackState()
+      renotify()
+      releaseLocks()
+      unregisterBecomingNoisyReceiver()
+      emitTransport("pause", null)
+    }
+  }
+
   private val focusChangeListener = AudioManager.OnAudioFocusChangeListener { focusChange ->
     if (Looper.myLooper() == Looper.getMainLooper()) {
       handleAudioFocusChange(focusChange)
     } else {
       mainHandler.post { handleAudioFocusChange(focusChange) }
+    }
+  }
+
+  private fun registerBecomingNoisyReceiver() {
+    if (noisyReceiverRegistered) return
+    try {
+      val filter = IntentFilter(AudioManager.ACTION_AUDIO_BECOMING_NOISY)
+      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+        registerReceiver(becomingNoisyReceiver, filter, Context.RECEIVER_NOT_EXPORTED)
+      } else {
+        registerReceiver(becomingNoisyReceiver, filter)
+      }
+      noisyReceiverRegistered = true
+    } catch (_: Throwable) {
+      noisyReceiverRegistered = false
+    }
+  }
+
+  private fun unregisterBecomingNoisyReceiver() {
+    if (!noisyReceiverRegistered) return
+    try {
+      unregisterReceiver(becomingNoisyReceiver)
+    } catch (_: Throwable) {
+      // ignore if already unregistered
+    } finally {
+      noisyReceiverRegistered = false
     }
   }
 
@@ -107,6 +158,7 @@ class AudiophilePlaybackService : Service() {
 
   override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
     if (intent == null) {
+      unregisterBecomingNoisyReceiver()
       abandonAudioFocus()
       activeVolumeProvider = null
       mainHandler.removeCallbacksAndMessages(null)
@@ -120,6 +172,7 @@ class AudiophilePlaybackService : Service() {
     }
     when (intent.action) {
       ACTION_STOP -> {
+        unregisterBecomingNoisyReceiver()
         clearDuckingIfNeeded()
         abandonAudioFocus()
         activeVolumeProvider = null
@@ -133,6 +186,7 @@ class AudiophilePlaybackService : Service() {
         return START_NOT_STICKY
       }
       ACTION_CLOSE -> {
+        unregisterBecomingNoisyReceiver()
         clearDuckingIfNeeded()
         abandonAudioFocus()
         performTaskRemovedCleanup(this)
@@ -147,6 +201,7 @@ class AudiophilePlaybackService : Service() {
         applyPlaybackState()
         renotify()
         acquireLocks()
+        registerBecomingNoisyReceiver()
       }
       ACTION_PAUSE -> {
         resumeOnFocusGain = false
@@ -156,6 +211,7 @@ class AudiophilePlaybackService : Service() {
         applyPlaybackState()
         renotify()
         releaseLocks()
+        unregisterBecomingNoisyReceiver()
       }
       ACTION_NEXT -> emitTransport("next", null)
       ACTION_PREV -> emitTransport("previous", null)
@@ -190,8 +246,10 @@ class AudiophilePlaybackService : Service() {
         if (playing) {
           requestAudioFocus()
           acquireLocks()
+          registerBecomingNoisyReceiver()
         } else {
           releaseLocks()
+          unregisterBecomingNoisyReceiver()
         }
       }
     }
@@ -210,6 +268,7 @@ class AudiophilePlaybackService : Service() {
 
   override fun onDestroy() {
     mainHandler.removeCallbacksAndMessages(null)
+    unregisterBecomingNoisyReceiver()
     abandonAudioFocus()
     if (instance === this) {
       activeVolumeProvider = null
@@ -257,7 +316,13 @@ class AudiophilePlaybackService : Service() {
     if (durMs > 0) durationMs = durMs
     applyPlaybackState()
     if (buttonChanged) renotify()
-    if (playing) acquireLocks() else releaseLocks()
+    if (playing) {
+      acquireLocks()
+      registerBecomingNoisyReceiver()
+    } else {
+      releaseLocks()
+      unregisterBecomingNoisyReceiver()
+    }
   }
 
   fun updateVolumeProvider(provider: VolumeProviderCompat?) {
@@ -590,6 +655,7 @@ class AudiophilePlaybackService : Service() {
     applyPlaybackState()
     renotify()
     releaseLocks()
+    unregisterBecomingNoisyReceiver()
     emitTransport("pause", null)
   }
 
@@ -718,6 +784,7 @@ class AudiophilePlaybackService : Service() {
     }
 
     override fun onStop() {
+      unregisterBecomingNoisyReceiver()
       clearDuckingIfNeeded()
       abandonAudioFocus()
       activeVolumeProvider = null
@@ -865,6 +932,7 @@ class AudiophilePlaybackService : Service() {
       val svc = instance
       if (svc != null) {
         try {
+          svc.unregisterBecomingNoisyReceiver()
           svc.abandonAudioFocus()
           svc.mainHandler.removeCallbacksAndMessages(null)
           svc.releaseLocks()
