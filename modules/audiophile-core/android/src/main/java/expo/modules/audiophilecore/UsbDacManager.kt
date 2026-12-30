@@ -97,6 +97,7 @@ class UsbDacManager(
                   // ignore
                 }
               }
+              AudiophilePlaybackService.setVolumeProvider(null)
               AudiophilePlaybackService.stop(context)
               releaseConnection()
               onDacEvent(false, false, deviceToMap(device, false), "detached")
@@ -322,6 +323,7 @@ class UsbDacManager(
   fun isConnected(): Boolean = activeConnection != null
 
   fun disconnect(expectHalRebind: Boolean = false) {
+    AudiophilePlaybackService.setVolumeProvider(null)
     val dev = activeDevice
     val hadConn = activeConnection != null || dev != null
     NativeAudioCore.appendDiagnosticLog(

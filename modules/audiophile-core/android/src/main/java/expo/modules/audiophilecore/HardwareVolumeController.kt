@@ -1,6 +1,7 @@
 package expo.modules.audiophilecore
 
 import android.content.Context
+import android.media.AudioManager
 import android.os.Handler
 import android.os.Looper
 import android.support.v4.media.session.MediaSessionCompat
@@ -38,6 +39,12 @@ class HardwareVolumeController(
   private var volumeControlModeVal: String = "auto"
 
   @Volatile
+  private var outputModeVal: String = "auto"
+
+  @Volatile
+  private var usbPlaybackActive: Boolean = false
+
+  @Volatile
   private var isPlaying: Boolean = false
 
   fun configure(enabled: Boolean, stepDb: Float) {
@@ -51,8 +58,28 @@ class HardwareVolumeController(
     refreshState()
   }
 
+  fun setOutputMode(mode: String) {
+    outputModeVal = mode
+    if (mode != "usb_exclusive") {
+      usbPlaybackActive = false
+      AudiophilePlaybackService.setVolumeProvider(null)
+    }
+    refreshState()
+  }
+
+  fun onPlaybackThread(tid: Int, isUsbExclusive: Boolean) {
+    usbPlaybackActive = isUsbExclusive && tid > 0
+    if (!usbPlaybackActive) {
+      AudiophilePlaybackService.setVolumeProvider(null)
+    }
+    refreshState()
+  }
+
   fun onDacConnectionChanged(connected: Boolean, initialDb: Float?) {
-    if (connected && initialDb != null) {
+    if (!connected) {
+      usbPlaybackActive = false
+      AudiophilePlaybackService.setVolumeProvider(null)
+    } else if (initialDb != null) {
       syncCurrentDb(initialDb)
     }
     refreshState()
@@ -89,8 +116,10 @@ class HardwareVolumeController(
 
   private fun shouldIntercept(): Boolean {
     if (!enabled || !isPlaying || volumeControlModeVal == "fixed_100") return false
-    if (volumeControlModeVal == "digital") return true
-    return usbManager()?.activeVidPid() != null
+    if (outputModeVal != "usb_exclusive") return false
+    val mgr = usbManager()
+    if (mgr?.isConnected() != true || mgr.activeVidPid() == null) return false
+    return usbPlaybackActive
   }
 
   private fun refreshState() {
@@ -160,9 +189,16 @@ class HardwareVolumeController(
   fun activate() {
     mainHandler.post {
       try {
+        if (!shouldIntercept()) {
+          AudiophilePlaybackService.setVolumeProvider(null)
+          fallbackSession?.setPlaybackToLocal(AudioManager.STREAM_MUSIC)
+          fallbackSession?.isActive = false
+          return@post
+        }
         val provider = ensureProvider()
         if (AudiophilePlaybackService.isServiceRunning) {
           AudiophilePlaybackService.setVolumeProvider(provider)
+          fallbackSession?.setPlaybackToLocal(AudioManager.STREAM_MUSIC)
           fallbackSession?.isActive = false
           return@post
         }
@@ -190,6 +226,7 @@ class HardwareVolumeController(
     mainHandler.post {
       try {
         AudiophilePlaybackService.setVolumeProvider(null)
+        fallbackSession?.setPlaybackToLocal(AudioManager.STREAM_MUSIC)
         fallbackSession?.isActive = false
       } catch (_: Throwable) {
         // ignore
@@ -201,6 +238,7 @@ class HardwareVolumeController(
     mainHandler.post {
       try {
         AudiophilePlaybackService.setVolumeProvider(null)
+        fallbackSession?.setPlaybackToLocal(AudioManager.STREAM_MUSIC)
         fallbackSession?.isActive = false
         fallbackSession?.release()
       } catch (_: Throwable) {

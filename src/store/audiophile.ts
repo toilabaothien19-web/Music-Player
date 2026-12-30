@@ -956,7 +956,7 @@ export const useAudiophile = create<AudiophileState>((set, get) => ({
     const leavingUsbExclusive =
       (get().connectedDac != null || prev === 'usb_exclusive') && mode !== 'usb_exclusive';
     if (mode !== 'usb_exclusive') {
-      set({ outputMode: mode, connectedDac: null });
+      set({ outputMode: mode, connectedDac: null, usbVolumePromptDac: null });
     } else {
       set({ outputMode: mode });
     }

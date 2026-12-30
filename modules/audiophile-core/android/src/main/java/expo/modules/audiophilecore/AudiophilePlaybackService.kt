@@ -67,7 +67,12 @@ class AudiophilePlaybackService : Service() {
         MediaSessionCompat.FLAG_HANDLES_TRANSPORT_CONTROLS,
     )
     s.setCallback(SessionCallback())
-    activeVolumeProvider?.let { s.setPlaybackToRemote(it) }
+    val provider = activeVolumeProvider
+    if (provider != null) {
+      s.setPlaybackToRemote(provider)
+    } else {
+      s.setPlaybackToLocal(AudioManager.STREAM_MUSIC)
+    }
     s.isActive = true
     session = s
   }
@@ -84,6 +89,7 @@ class AudiophilePlaybackService : Service() {
   override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
     when (intent?.action) {
       ACTION_STOP -> {
+        activeVolumeProvider = null
         releaseLocks()
         releaseSession()
         notifyServiceStopped()
@@ -136,6 +142,9 @@ class AudiophilePlaybackService : Service() {
   }
 
   override fun onDestroy() {
+    if (instance === this) {
+      activeVolumeProvider = null
+    }
     releaseLocks()
     releaseSession()
     notifyServiceStopped()
@@ -182,12 +191,13 @@ class AudiophilePlaybackService : Service() {
 
   fun updateVolumeProvider(provider: VolumeProviderCompat?) {
     if (Looper.myLooper() != Looper.getMainLooper()) {
-      mainHandler.post { updateVolumeProvider(provider) }
+      mainHandler.post { updateVolumeProvider(activeVolumeProvider) }
       return
     }
+    val effective = activeVolumeProvider
     try {
-      if (provider != null) {
-        session?.setPlaybackToRemote(provider)
+      if (effective != null) {
+        session?.setPlaybackToRemote(effective)
       } else {
         session?.setPlaybackToLocal(AudioManager.STREAM_MUSIC)
       }
@@ -236,6 +246,11 @@ class AudiophilePlaybackService : Service() {
 
   private fun releaseSession() {
     session?.run {
+      try {
+        setPlaybackToLocal(AudioManager.STREAM_MUSIC)
+      } catch (_: Throwable) {
+        // ignore
+      }
       isActive = false
       release()
     }

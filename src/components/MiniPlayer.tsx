@@ -3,17 +3,25 @@
  * play/pause button; tapping it opens the player.
  */
 import Icon from '@/components/Icon';
-import { useEffect } from 'react';
-import { ActivityIndicator, Pressable, StyleSheet, Text, View } from 'react-native';
+import { useEffect, useLayoutEffect, useRef, useState } from 'react';
+import {
+  ActivityIndicator,
+  Pressable,
+  StyleSheet,
+  Text,
+  View,
+  type LayoutChangeEvent,
+} from 'react-native';
 import { Gesture, GestureDetector } from 'react-native-gesture-handler';
 import Animated, {
-  Easing,
+  cancelAnimation,
   Extrapolation,
   interpolate,
   useAnimatedStyle,
   useSharedValue,
   withSpring,
   withTiming,
+  type SharedValue,
 } from 'react-native-reanimated';
 import { scheduleOnRN } from 'react-native-worklets';
 
@@ -30,7 +38,7 @@ import { haptic } from '@/lib/haptics';
 import { router } from 'expo-router';
 import { playerOnTop, revealOffset } from '@/lib/playerReveal';
 import { pushOnce } from '@/lib/pushOnce';
-import { usePlaying } from '@/store/jam';
+import { useJam, usePlaying } from '@/store/jam';
 import { useAudiophile } from '@/store/audiophile';
 import { currentSong, useLiveInfo, usePlayerStore } from '@/store/player';
 import { usePlaylistPicker } from '@/store/playlistPicker';
@@ -44,16 +52,88 @@ import { Cover, playbackCoverUrl } from './Cover';
 import { FavoriteButton } from './FavoriteButton';
 import { MarqueeText } from './MarqueeText';
 
-// Gesture thresholds: a share of the width to change track, a fixed distance
-// downwards to dismiss. Measured while rendering rather than when this file was
-// first imported, so turning the phone does not leave the thresholds — and the
-// distance the card is thrown to get off screen — describing the other one (#131).
+// Gesture thresholds: a share of the viewport width (or flick velocity matching
+// the full-screen player) to change track, a fixed distance downwards to dismiss.
 const SWIPE_SHARE = 0.25;
+const SWIPE_VELOCITY = 600;
 const DISMISS_Y = 80;
 /** How far up the finger goes before the player starts coming up after it. */
 const REVEAL_START = 12;
 /** Past this share of the screen, letting go finishes opening it. */
 const REVEAL_COMMIT = 0.2;
+const SPRING_CAROUSEL = { damping: 22, stiffness: 240, mass: 0.9 } as const;
+
+function useMiniPaneStyle(
+  offset: SharedValue<number>,
+  k: number,
+  step: SharedValue<number>,
+) {
+  return useAnimatedStyle(() => {
+    const w = step.value;
+    if (w <= 0) {
+      return {
+        transform: [{ translateX: k === 0 ? 0 : 9999 }],
+        opacity: k === 0 ? 1 : 0,
+      };
+    }
+    const m = k + 3 * Math.round((-offset.value / w - k) / 3);
+    const x = m * w + offset.value;
+    return {
+      transform: [{ translateX: x }],
+      opacity: interpolate(Math.abs(x), [0, w * 0.85], [1, 0.35], Extrapolation.CLAMP),
+    };
+  });
+}
+
+function MiniTrackPane({
+  song,
+  isCurrent,
+  live,
+  active,
+  isPlaying,
+  marqueeTitles,
+  deviceIcon,
+  deviceName,
+}: {
+  song: Song;
+  isCurrent: boolean;
+  live?: { title?: string; artist?: string } | null;
+  active: boolean;
+  isPlaying: boolean;
+  marqueeTitles: boolean;
+  deviceIcon: keyof typeof Icon.glyphMap;
+  deviceName: string;
+}) {
+  const cover = playbackCoverUrl(song, COVER.thumb);
+  const titleText = live?.title ?? song.title;
+  const artistText = live?.artist ?? song.artist;
+  const lineOneText = artistText ? `${titleText} • ${artistText}` : titleText;
+  return (
+    <>
+      <Cover
+        uri={cover}
+        size={44}
+        transition={0}
+        autoplay={active && isCurrent}
+        station={stationOf(song)}
+      />
+      <View style={styles.info}>
+        <MarqueeText
+          text={lineOneText}
+          style={styles.title}
+          enabled={marqueeTitles && isCurrent}
+          active={isPlaying && isCurrent}
+        />
+        <View style={styles.deviceRow}>
+          <Icon name={deviceIcon} size={12} color={colors.accent} />
+          <Text style={styles.deviceText} numberOfLines={1}>
+            {deviceName}
+          </Text>
+        </View>
+      </View>
+    </>
+  );
+}
 
 /**
  * Isolated progress bar: the only thing that subscribes to `positionSec`
@@ -75,6 +155,20 @@ function MiniProgress({ song }: { song: Song }) {
 export function MiniPlayer({ active = true }: { active?: boolean }) {
   const { width: screenW, height: screenH, wide } = useScreenSize();
   const song = usePlayerStore(currentSong);
+  const queueLen = usePlayerStore((s) => s.queue.length);
+  const index = usePlayerStore((s) => s.index);
+  const repeat = usePlayerStore((s) => s.repeat);
+  const prevSong = usePlayerStore((s) =>
+    s.queue.length > 1 && s.index > 0 ? s.queue[s.index - 1] : undefined,
+  );
+  const nextSong = usePlayerStore((s) => {
+    if (s.queue.length <= 1) return undefined;
+    if (s.index < s.queue.length - 1) return s.queue[s.index + 1];
+    return s.repeat === 'all' ? s.queue[0] : undefined;
+  });
+  const jamHeld = useJam((s) => s.role === 'guest' && s.state?.ctl !== 'all');
+  const canPrev = !jamHeld && queueLen > 1 && index > 0;
+  const canNext = !jamHeld && queueLen > 1 && (index < queueLen - 1 || repeat === 'all');
   // A radio saying what it plays says it here too: down here there is only room
   // for the track and whoever is playing it, so the station stays in the player.
   const live = useLiveInfo(song);
@@ -83,71 +177,152 @@ export function MiniPlayer({ active = true }: { active?: boolean }) {
   const toggle = usePlayerStore((s) => s.toggle);
   const next = usePlayerStore((s) => s.next);
   const previous = usePlayerStore((s) => s.previous);
+  const jumpTo = usePlayerStore((s) => s.jumpTo);
   const reset = usePlayerStore((s) => s.reset);
   const t = useT();
 
-  // Mini-player gestures: swipe left → next, swipe right → previous (same as
-  // the player carousel), swipe down → dismiss (stop and clear), swipe up →
-  // open the player. The pan is locked to the dominant axis to prevent
-  // diagonal movement.
-  const translateX = useSharedValue(0);
-  const translateY = useSharedValue(0);
-  // 1 = next (slides out to the left), -1 = previous, 0 = not a track swap.
-  const trackDir = useSharedValue(0);
-  const switching = useSharedValue(false);
-  // The exit animation was cancelled (a new touch, or the song arriving early).
-  // Drop the lock so the next swipe still works; do not spring over a finger.
-  const releaseTrackSwitch = () => {
-    switching.value = false;
-    if (trackDir.value !== 0) trackDir.value = 0;
-  };
-  const commitTrackSwipe = (dir: number) => {
-    const st = usePlayerStore.getState();
-    const beforeId = st.queue[st.index]?.id;
-    const beforeIndex = st.index;
-    const positionBefore = st.positionSec;
-    const repeat = st.repeat;
-    if (dir > 0) next();
-    else previous();
-    const after = usePlayerStore.getState();
-    const idNow = after.queue[after.index]?.id;
-    // Restarting the current song, or a next that the queue will not take,
-    // never changes `song.id`, so the enter spring below would not run.
-    const restarted =
-      dir < 0 &&
-      idNow === beforeId &&
-      after.index === beforeIndex &&
-      positionBefore > 3 &&
-      after.positionSec === 0;
-    const nextWasNoop =
-      dir > 0 &&
-      idNow === beforeId &&
-      after.index === beforeIndex &&
-      (repeat === 'one' ||
-        st.queue.length <= 1 ||
-        (repeat !== 'all' && beforeIndex >= st.queue.length - 1));
-    if (restarted || nextWasNoop) {
-      trackDir.value = 0;
-      switching.value = false;
-      translateX.value = withSpring(0, { damping: 24, stiffness: 280, mass: 0.9 });
-      return;
+  // Derived carousel spin count (updated during render, never in effects, and
+  // never reading refs during render so React Compiler hooks rules stay quiet).
+  const [carousel, setCarousel] = useState({
+    spins: 0,
+    pendingSpins: 0,
+    id: song?.id,
+    index,
+    nextId: nextSong?.id,
+    prevId: prevSong?.id,
+    syncSeq: 0,
+  });
+  if (
+    carousel.id !== song?.id ||
+    carousel.index !== index ||
+    carousel.nextId !== nextSong?.id ||
+    carousel.prevId !== prevSong?.id
+  ) {
+    const trackChanged = !!song && (carousel.id !== song.id || carousel.index !== index);
+    if (trackChanged && carousel.pendingSpins !== 0) {
+      setCarousel({
+        spins: carousel.spins + carousel.pendingSpins,
+        pendingSpins: 0,
+        id: song.id,
+        index,
+        nextId: nextSong?.id,
+        prevId: prevSong?.id,
+        syncSeq: carousel.syncSeq,
+      });
+    } else if (trackChanged) {
+      const by =
+        song.id === carousel.nextId ? 1 : song.id === carousel.prevId ? -1 : 0;
+      setCarousel({
+        spins: carousel.spins + by,
+        pendingSpins: 0,
+        id: song.id,
+        index,
+        nextId: nextSong?.id,
+        prevId: prevSong?.id,
+        syncSeq: by !== 0 ? carousel.syncSeq + 1 : carousel.syncSeq,
+      });
+    } else {
+      setCarousel({
+        ...carousel,
+        nextId: nextSong?.id,
+        prevId: prevSong?.id,
+      });
     }
-    // History restore swaps the song before `previous()` returns. The effect
-    // glides that one in. `loadIndex` is the other path: the id changes only
-    // after the awaits, and if it never does the card must come back.
-    if (idNow !== beforeId) return;
-    setTimeout(() => {
-      const now = usePlayerStore.getState();
-      if (now.queue[now.index]?.id === beforeId && trackDir.value !== 0) {
-        trackDir.value = 0;
-        switching.value = false;
-        translateX.value = withSpring(0, { damping: 24, stiffness: 280, mass: 0.9 });
-      }
-    }, 1200);
-  };
+  }
+
+  // Mini-player gestures: continuous 3-frame carousel swipe left → next,
+  // swipe right → previous (matching player.tsx), swipe down → dismiss (stop
+  // and clear), swipe up → reveal the full-screen player.
+  const offset = useSharedValue(0);
+  const spinsSV = useSharedValue(0);
+  const stepSV = useSharedValue(Math.max(160, screenW - 160));
+  // 0 = unlocked, 1 = horizontal carousel, 2 = vertical reveal/dismiss.
+  const dragAxis = useSharedValue<0 | 1 | 2>(0);
+  const dragBase = useSharedValue(0);
+  const dragStartX = useSharedValue(0);
+  const canPrevSV = useSharedValue(canPrev);
+  const canNextSV = useSharedValue(canNext);
+  const translateY = useSharedValue(0);
   // Pulled up, the player comes with the finger (see `playerReveal`): it is
   // opened with no animation and `revealOffset` places it.
   const revealing = useSharedValue(false);
+
+  useLayoutEffect(() => {
+    canPrevSV.value = canPrev;
+    canNextSV.value = canNext;
+  }, [canPrev, canNext, canPrevSV, canNextSV]);
+
+  const lastSyncSeqRef = useRef(0);
+  useLayoutEffect(() => {
+    if (carousel.syncSeq === lastSyncSeqRef.current) return;
+    lastSyncSeqRef.current = carousel.syncSeq;
+    spinsSV.value = carousel.spins;
+    offset.value = -carousel.spins * stepSV.value;
+  }, [carousel.syncSeq, carousel.spins, offset, spinsSV, stepSV]);
+
+  // Rapid consecutive swipe tracking (refs are only accessed in callbacks,
+  // timers, and effects).
+  const pendingTargetRef = useRef<{ index: number; at: number } | null>(null);
+  const pendingDeltaRef = useRef(0);
+  const rollbackTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => {
+    pendingTargetRef.current = null;
+    pendingDeltaRef.current = 0;
+    if (rollbackTimerRef.current) {
+      clearTimeout(rollbackTimerRef.current);
+      rollbackTimerRef.current = null;
+    }
+    translateY.value = 0;
+  }, [song?.id, index, translateY]);
+
+  useEffect(() => {
+    return () => {
+      if (rollbackTimerRef.current) {
+        clearTimeout(rollbackTimerRef.current);
+        rollbackTimerRef.current = null;
+      }
+    };
+  }, []);
+
+  const commitSwipe = (advance: 1 | -1) => {
+    const st = usePlayerStore.getState();
+    const { queue, repeat: r } = st;
+    const pending = pendingTargetRef.current;
+    const baseIndex = pending && Date.now() - pending.at < 800 ? pending.index : st.index;
+    const to =
+      advance === 1
+        ? baseIndex < queue.length - 1
+          ? baseIndex + 1
+          : r === 'all' && queue.length > 1
+            ? 0
+            : -1
+        : baseIndex > 0
+          ? baseIndex - 1
+          : -1;
+    if (to < 0) {
+      spinsSV.value -= advance;
+      offset.value = withSpring(-spinsSV.value * stepSV.value, SPRING_CAROUSEL);
+      return;
+    }
+    pendingTargetRef.current = { index: to, at: Date.now() };
+    pendingDeltaRef.current += advance;
+    setCarousel((c) => ({ ...c, pendingSpins: c.pendingSpins + advance }));
+    if (rollbackTimerRef.current) clearTimeout(rollbackTimerRef.current);
+    rollbackTimerRef.current = setTimeout(() => {
+      rollbackTimerRef.current = null;
+      const delta = pendingDeltaRef.current;
+      pendingDeltaRef.current = 0;
+      pendingTargetRef.current = null;
+      if (delta !== 0) {
+        spinsSV.value -= delta;
+        offset.value = withSpring(-spinsSV.value * stepSV.value, SPRING_CAROUSEL);
+        setCarousel((c) => (c.pendingSpins !== 0 ? { ...c, pendingSpins: 0 } : c));
+      }
+    }, 700);
+    jumpTo(to, 'skip');
+  };
+
   const startReveal = () => pushOnce('/player?reveal=1');
   // Down at the bottom, out of sight: it is let go of (`revealOffset` back to
   // -1) by the player as it unmounts, or it would flash back up for a frame.
@@ -157,20 +332,42 @@ export function MiniPlayer({ active = true }: { active?: boolean }) {
   };
   const pan = Gesture.Pan()
     .minDistance(10)
+    .onStart(() => {
+      dragAxis.value = 0;
+    })
     .onUpdate((e) => {
       // Once the player is coming up, the pull is only ever vertical.
       if (revealing.value) {
         revealOffset.value = Math.min(screenH, Math.max(0, screenH + e.translationY + REVEAL_START));
         return;
       }
-      if (Math.abs(e.translationX) > Math.abs(e.translationY)) {
-        translateX.value = e.translationX;
-        translateY.value = 0;
+      if (dragAxis.value === 0) {
+        if (Math.abs(e.translationX) >= Math.abs(e.translationY)) {
+          dragAxis.value = 1;
+          cancelAnimation(offset);
+          dragBase.value = offset.value;
+          dragStartX.value = e.translationX;
+          translateY.value = 0;
+        } else {
+          dragAxis.value = 2;
+        }
+      }
+      if (dragAxis.value === 1) {
+        const w = stepSV.value > 0 ? stepSV.value : screenW;
+        const rest = -spinsSV.value * w;
+        const rawDelta = dragBase.value + (e.translationX - dragStartX.value) - rest;
+        const goingPrev = rawDelta > 0;
+        const blocked = goingPrev ? !canPrevSV.value : !canNextSV.value;
+        if (blocked) {
+          const damped = Math.max(-w * 0.35, Math.min(w * 0.35, rawDelta * 0.25));
+          offset.value = rest + damped;
+        } else {
+          const clamped = Math.max(-w, Math.min(w, rawDelta));
+          offset.value = rest + clamped;
+        }
       } else if (e.translationY >= 0) {
         translateY.value = e.translationY;
-        translateX.value = 0;
       } else {
-        translateX.value = 0;
         translateY.value = 0;
         if (e.translationY < -REVEAL_START) {
           revealing.value = true;
@@ -180,25 +377,21 @@ export function MiniPlayer({ active = true }: { active?: boolean }) {
       }
     })
     .onEnd((e) => {
-      const horizontal = !revealing.value && Math.abs(e.translationX) > Math.abs(e.translationY);
-      if (horizontal) {
-        const swipeX = screenW * SWIPE_SHARE;
-        const slideDist = Math.min(screenW * 0.45, 180);
-        const isNext = e.translationX < -swipeX || e.velocityX < -800;
-        const isPrev = !isNext && (e.translationX > swipeX || e.velocityX > 800);
-        if ((isNext || isPrev) && !switching.value) {
-          switching.value = true;
-          trackDir.value = isNext ? 1 : -1;
-          translateX.value = withTiming(
-            isNext ? -slideDist : slideDist,
-            { duration: 150, easing: Easing.out(Easing.cubic) },
-            (finished) => {
-              if (finished) scheduleOnRN(commitTrackSwipe, isNext ? 1 : -1);
-              else scheduleOnRN(releaseTrackSwitch);
-            },
-          );
-        } else if (!switching.value) {
-          translateX.value = withSpring(0, { damping: 24, stiffness: 280, mass: 0.9 });
+      if (dragAxis.value === 1) {
+        const w = stepSV.value > 0 ? stepSV.value : screenW;
+        const swipeX = w * SWIPE_SHARE;
+        const delta = offset.value - -spinsSV.value * w;
+        const wantNext = canNextSV.value && (delta < -swipeX || e.velocityX < -SWIPE_VELOCITY);
+        const wantPrev = canPrevSV.value && (delta > swipeX || e.velocityX > SWIPE_VELOCITY);
+        const advance: 1 | -1 | 0 = wantNext ? 1 : wantPrev ? -1 : 0;
+        const nextSpin = spinsSV.value + advance;
+        const target = -nextSpin * w;
+        if (advance !== 0) {
+          spinsSV.value = nextSpin;
+          offset.value = withSpring(target, { ...SPRING_CAROUSEL, velocity: e.velocityX });
+          scheduleOnRN(commitSwipe, advance);
+        } else {
+          offset.value = withSpring(target, SPRING_CAROUSEL);
         }
         translateY.value = 0;
       } else if (revealing.value) {
@@ -219,46 +412,46 @@ export function MiniPlayer({ active = true }: { active?: boolean }) {
           if (finished) scheduleOnRN(reset);
         });
       } else {
-        translateX.value = withSpring(0, { damping: 20, stiffness: 200 });
         translateY.value = withSpring(0, { damping: 20, stiffness: 200 });
       }
     })
     // A pull that was cut off (the system took the touch) still ends somewhere:
-    // opened, since the player is already up on the screen.
-    .onFinalize(() => {
-      if (!revealing.value) return;
-      revealing.value = false;
-      revealOffset.value = withTiming(0, { duration: motion.duration.move }, () => {
-        revealOffset.value = -1;
-      });
+    // opened if the player is already up on screen, otherwise spring back cleanly.
+    .onFinalize((_e, success) => {
+      if (revealing.value) {
+        revealing.value = false;
+        revealOffset.value = withTiming(0, { duration: motion.duration.move }, () => {
+          revealOffset.value = -1;
+        });
+      } else if (!success) {
+        if (dragAxis.value === 1) {
+          offset.value = withSpring(-spinsSV.value * stepSV.value, SPRING_CAROUSEL);
+        } else if (dragAxis.value === 2) {
+          translateY.value = withSpring(0, { damping: 20, stiffness: 200 });
+        }
+      }
+      dragAxis.value = 0;
     });
+
   // The entire card only moves (and fades) when dismissed downward.
   const cardStyle = useAnimatedStyle(() => ({
     transform: [{ translateY: translateY.value }],
     opacity: interpolate(translateY.value, [0, screenW * 0.6], [1, 0], Extrapolation.CLAMP),
   }));
-  // On horizontal swipe the bar stays fixed: only the song details slide/fade,
-  // to read as "changing track", not as dismissing.
-  const detailsStyle = useAnimatedStyle(() => ({
-    transform: [{ translateX: translateX.value }],
-    opacity: interpolate(Math.abs(translateX.value), [0, screenW * 0.5], [1, 0.15], Extrapolation.CLAMP),
-  }));
 
-  // A track change that this swipe started glides in from the other side.
-  // Anything else (a button, the notification, the queue) still snaps home.
-  useEffect(() => {
-    if (trackDir.value === 0) {
-      translateX.value = 0;
-      translateY.value = 0;
-      return;
+  const paneStyles = [
+    useMiniPaneStyle(offset, 0, stepSV),
+    useMiniPaneStyle(offset, 1, stepSV),
+    useMiniPaneStyle(offset, 2, stepSV),
+  ];
+  const paneRel = (k: number) => k + 3 * Math.round((carousel.spins - k) / 3) - carousel.spins;
+  const onViewportLayout = (e: LayoutChangeEvent) => {
+    const w = e.nativeEvent.layout.width;
+    if (w > 0 && Math.abs(w - stepSV.value) > 0.5) {
+      stepSV.value = w;
+      offset.value = -spinsSV.value * w;
     }
-    const dist = Math.min(screenW * 0.45, 180);
-    translateX.value = trackDir.value * dist * 0.7;
-    trackDir.value = 0;
-    switching.value = false;
-    translateX.value = withSpring(0, { damping: 24, stiffness: 260, mass: 0.9 });
-    translateY.value = 0;
-  }, [song?.id, translateX, translateY, trackDir, switching, screenW]);
+  };
 
   // A radio has no album, but the station may carry its own image.
   const cover = song ? playbackCoverUrl(song, COVER.thumb) : undefined;
@@ -310,9 +503,6 @@ export function MiniPlayer({ active = true }: { active?: boolean }) {
     ? () => usePlaylistPicker.getState().open([song])
     : undefined;
 
-  const titleText = live?.title ?? song.title;
-  const artistText = live?.artist ?? song.artist;
-  const lineOneText = artistText ? `${titleText} • ${artistText}` : titleText;
   const hasRealDevice =
     !!connectedDac ||
     bitPerfectActive ||
@@ -325,7 +515,7 @@ export function MiniPlayer({ active = true }: { active?: boolean }) {
     (outputDeviceName && outputDeviceName !== '—' ? outputDeviceName : '') ||
     route?.name ||
     t('Phone speaker');
-  const deviceIcon = connectedDac
+  const deviceIcon: keyof typeof Icon.glyphMap = connectedDac
     ? 'hardware-chip-outline'
     : route?.kind === 'bluetooth'
       ? 'bluetooth'
@@ -351,23 +541,32 @@ export function MiniPlayer({ active = true }: { active?: boolean }) {
           onPress={() => pushOnce('/player')}
         >
           {blur ? <BarBlur tint={bg} alpha={0.55} /> : null}
-      <Animated.View style={[styles.details, detailsStyle]}>
-        <Cover uri={cover} size={44} autoplay={active} station={stationOf(song)} />
-        <View style={styles.info}>
-          <MarqueeText
-            text={lineOneText}
-            style={styles.title}
-            enabled={marqueeTitles}
-            active={isPlaying}
-          />
-          <View style={styles.deviceRow}>
-            <Icon name={deviceIcon} size={12} color={colors.accent} />
-            <Text style={styles.deviceText} numberOfLines={1}>
-              {deviceName}
-            </Text>
+          <View style={styles.carouselViewport} onLayout={onViewportLayout}>
+            {paneStyles.map((paneStyle, k) => {
+              const rel = paneRel(k);
+              const paneSong = rel === 0 ? song : rel === 1 ? nextSong : prevSong;
+              return (
+                <Animated.View
+                  key={k}
+                  style={[styles.carouselPane, paneStyle]}
+                  pointerEvents={rel === 0 ? 'auto' : 'none'}
+                >
+                  {paneSong ? (
+                    <MiniTrackPane
+                      song={paneSong}
+                      isCurrent={rel === 0}
+                      live={rel === 0 ? live : undefined}
+                      active={active}
+                      isPlaying={isPlaying}
+                      marqueeTitles={marqueeTitles}
+                      deviceIcon={deviceIcon}
+                      deviceName={deviceName}
+                    />
+                  ) : null}
+                </Animated.View>
+              );
+            })}
           </View>
-        </View>
-      </Animated.View>
       <Pressable
         hitSlop={10}
         accessibilityRole="button"
@@ -502,8 +701,13 @@ const styles = themed((colors) => ({
   },
   progressFill: { height: 2.5, borderRadius: radius.pill, backgroundColor: colors.text },
   spinner: { width: 28, height: 28 },
-  details: {
+  carouselViewport: {
     flex: 1,
+    height: 44,
+    overflow: 'hidden',
+  },
+  carouselPane: {
+    ...StyleSheet.absoluteFill,
     flexDirection: 'row',
     alignItems: 'center',
     gap: spacing.md,
