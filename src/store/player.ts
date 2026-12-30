@@ -67,7 +67,9 @@ import {
   setAnimatedArtworkFetch,
 } from '@/lib/animatedArtwork';
 import { tg } from '@/i18n';
-import { transcodeTarget } from '@/lib/audioQuality';
+import { resolveTranscodeFormat, transcodeTarget } from '@/lib/audioQuality';
+import { computeReplayGain } from '@/lib/replayGain';
+import { canServeCachedEntry } from '@/lib/songCachePolicy';
 import { episodePlayed, episodeResumeAt } from '@/lib/episodeResume';
 import { hashKey } from '@/lib/localLibrary';
 import { getEpisodeProgress, saveEpisodeProgress } from '@/lib/podcastDb';
@@ -148,7 +150,7 @@ import { useSavedQueues } from './savedQueues';
 import { isIncognito } from './incognito';
 import { ratingsReady, songsToShuffle, songWanted } from './ratings';
 import { activeArtworkEndpoint, scrobbleThresholdSec, useSettings, type TranscodeFormat } from './settings';
-import { cachedUriFor, cacheKeyFor, useSongCache } from './songCache';
+import { cachedEntryFor, cachedUriFor, cacheKeyFor, useSongCache } from './songCache';
 import { useSourceFilter } from './sourceFilter';
 import { useToast } from './toast';
 import {
@@ -507,13 +509,16 @@ function shouldUseAudiophileEngine(): boolean {
 function syncAudiophileReplayGain(song: Song | null | undefined) {
   if (!audiophileNative || !audiophileActive) return;
   const settings = useSettings.getState();
-  const rg = song?.replayGain;
-  let trackDb = 0;
-  if (settings.replayGain !== 'off' && rg) {
-    trackDb = rg.trackGain ?? rg.albumGain ?? 0;
-  }
+  const st = usePlayerStore.getState();
+  const rg = computeReplayGain({
+    mode: settings.replayGain,
+    preampDb: settings.replayGainPreampDb,
+    song,
+    sourceHref: st.sourceHref,
+    shuffle: st.shuffle,
+  });
   try {
-    audiophileNative.setReplayGain(trackDb, settings.replayGainPreampDb);
+    audiophileNative.setReplayGain(rg.trackDb, rg.preampDb);
   } catch {
     // ignore
   }
@@ -582,7 +587,13 @@ registerAudiophilePlayerHandlers({
         posSec = pendingSeek.sec;
       }
     }
-    const durSec = e.durationMs > 0 ? e.durationMs / 1000 : usePlayerStore.getState().durationSec;
+    const stNow = usePlayerStore.getState();
+    const curSong = stNow.queue[stNow.index];
+    const durSec = plausibleDuration(
+      e.durationMs > 0 ? e.durationMs / 1000 : undefined,
+      stNow.durationSec,
+      curSong?.duration,
+    );
     if (e.isPlaying) clearLoadWatch();
     usePlayerStore.setState({
       isPlaying: e.isPlaying,
@@ -859,7 +870,10 @@ function effectiveMaxBitRate(): number {
 /** Codec to transcode to, by network, like the bitrate above it. */
 function effectiveStreamFormat(): TranscodeFormat {
   const s = useSettings.getState();
-  return useNetworkType.getState().cellular ? s.streamFormatCellular : s.streamFormat;
+  const cellular = useNetworkType.getState().cellular;
+  const maxBitRate = cellular ? s.maxBitRateCellular : s.maxBitRate;
+  const format = cellular ? s.streamFormatCellular : s.streamFormat;
+  return resolveTranscodeFormat(maxBitRate, format, cellular) as TranscodeFormat;
 }
 
 /**
@@ -930,15 +944,17 @@ export function localSourceFor(song: Song): string | undefined {
  * to the original. `always` is for when there is no stream to compare with.
  */
 function cachedSourceFor(song: Song, always: boolean): string | undefined {
-  const cachedUri = cachedUriFor(song);
-  const cached = cachedUri
-    ? Object.values(useSongCache.getState().entries).find((e) => e.uri === cachedUri)
-    : undefined;
+  const cached = cachedEntryFor(song);
   if (!cached) return undefined;
-  if (always || !cached.bitRate) return cached.uri;
-  if (audiophileActive || shouldUseAudiophileEngine()) return undefined;
   const { bitRate } = streamTargetFor(song);
-  return bitRate > 0 && cached.bitRate >= bitRate ? cached.uri : undefined;
+  return canServeCachedEntry(
+    cached,
+    bitRate,
+    always,
+    audiophileActive || shouldUseAudiophileEngine(),
+  )
+    ? cached.uri
+    : undefined;
 }
 
 function sourceFor(song: Song, timeOffsetSec = 0): AudioSource {
@@ -3181,26 +3197,14 @@ useSettings.subscribe((s) => {
 /** Linear ReplayGain factor for a song according to the setting mode. */
 function gainFactor(song: Song | null | undefined): number {
   const settings = useSettings.getState();
-  let mode = settings.replayGain;
-  const rg = song?.replayGain;
-  if (mode === 'off' || !rg) return 1;
-  if (mode === 'auto') {
-    // Like Spotify: whole album without shuffle → album gain (preserves
-    // its internal dynamics); playlists, favorites or shuffle → per track.
-    const st = usePlayerStore.getState();
-    mode = st.sourceHref?.startsWith('/album/') && !st.shuffle ? 'album' : 'track';
-  }
-  // Album mode without album gain (or vice versa): use whatever is available.
-  const gain = mode === 'album' ? (rg.albumGain ?? rg.trackGain) : (rg.trackGain ?? rg.albumGain);
-  if (typeof gain !== 'number' || !Number.isFinite(gain)) return 1;
-  // The pre-amp rides on top of the tag: it moves the target loudness the whole
-  // library normalizes to, which is the point of having one (#93).
-  let f = Math.pow(10, (gain + settings.replayGainPreampDb) / 20);
-  // With positive gain, don't exceed the file's peak (prevents clipping).
-  const peak = mode === 'album' ? (rg.albumPeak ?? rg.trackPeak) : (rg.trackPeak ?? rg.albumPeak);
-  if (typeof peak === 'number' && peak > 0) f = Math.min(f, 1 / peak);
-  // Safety clamp for wild tags.
-  return Math.min(Math.max(f, 0.05), 4);
+  const st = usePlayerStore.getState();
+  return computeReplayGain({
+    mode: settings.replayGain,
+    preampDb: settings.replayGainPreampDb,
+    song,
+    sourceHref: st.sourceHref,
+    shuffle: st.shuffle,
+  }).linearFactor;
 }
 
 /** Effective volume (user × ReplayGain) for the given song. */
@@ -4192,8 +4196,16 @@ let lastBgPositionPush = 0;
  * lasts is that, and the server's figure is kept instead.
  */
 function plausibleDuration(native: number | undefined, fallback: number, known?: number): number {
-  if (!native || !(native > 0)) return fallback;
-  if (known && known > 0 && native < known * 0.5) return known;
+  const safeFallback =
+    fallback > 0 && Number.isFinite(fallback)
+      ? fallback
+      : known && known > 0 && Number.isFinite(known)
+        ? known
+        : 0;
+  if (!native || !Number.isFinite(native) || native <= 0) return safeFallback;
+  if (known && known > 0 && Number.isFinite(known) && (native < known * 0.5 || native > known * 2.5)) {
+    return known;
+  }
   return native;
 }
 
@@ -6302,6 +6314,12 @@ export const usePlayerStore = create<PlayerState>((set, get) => ({
       });
     } else {
       set({ shuffle: false, queueDealt: false, originalQueue: null, queuedCount: 0 });
+    }
+    const activeSong = currentSong(get());
+    syncAudiophileReplayGain(activeSong);
+    if (!fadingOut && !pauseFadeTimer) {
+      const p = activePlayer();
+      if (p) p.volume = effectiveVolume(activeSong);
     }
     scheduleSync();
   },

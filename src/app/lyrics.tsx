@@ -18,6 +18,7 @@ import { SeekBar } from '@/components/SeekBar';
 import { useCoverWash, useDominantColor } from '@/hooks/useDominantColor';
 import { useLyrics } from '@/hooks/useLyrics';
 import { useT } from '@/i18n';
+import { kanaToRomaji } from '@/lib/japaneseRomaji';
 import { usePlaying } from '@/store/jam';
 import { currentSong, usePlayerStore } from '@/store/player';
 import {
@@ -55,6 +56,8 @@ export default function LyricsScreen() {
   const setLyricsSize = useSettings((s) => s.setLyricsSize);
   const setLyricsAlign = useSettings((s) => s.setLyricsAlign);
   const setLyricsBackground = useSettings((s) => s.setLyricsBackground);
+  const showJapaneseRomaji = useSettings((s) => s.showJapaneseRomaji);
+  const setShowJapaneseRomaji = useSettings((s) => s.setShowJapaneseRomaji);
   const [styleOpen, setStyleOpen] = useState(false);
 
   const cover = song ? songCoverUrl(song, COVER.card) : undefined;
@@ -94,16 +97,47 @@ export default function LyricsScreen() {
       {isLoading ? (
         <ActivityIndicator style={{ marginTop: spacing.xxl }} color={colors.text} />
       ) : data?.synced ? (
-        <SyncedLyricsView lines={data.lines} large fadeColor={fadeColor} fadingEdge={fadingEdge} />
+        <SyncedLyricsView
+          key={song?.id ?? 'none'}
+          lines={data.lines}
+          large
+          fadeColor={fadeColor}
+          fadingEdge={fadingEdge}
+        />
       ) : data ? (
         <ScrollView
+          key={song?.id ?? 'none'}
           contentContainerStyle={styles.plainContent}
           showsVerticalScrollIndicator={false}
           fadingEdgeLength={fadingEdge ? { start: fadingEdge, end: 0 } : undefined}
         >
-          <Text style={plainLineStyle} selectable>
-            {data.lines.map((l) => l.value).join('\n')}
-          </Text>
+          {showJapaneseRomaji ? (
+            data.lines.map((l, idx) => {
+              const romaji = !l.translation ? kanaToRomaji(l.value) : '';
+              return (
+                <View key={idx}>
+                  <Text style={plainLineStyle} selectable>
+                    {l.value || ' '}
+                  </Text>
+                  {romaji ? (
+                    <Text
+                      style={[
+                        styles.romajiLine,
+                        lyricsAlign === 'center' && styles.romajiCentered,
+                        lyricsAlign === 'right' && styles.romajiRight,
+                      ]}
+                    >
+                      {romaji}
+                    </Text>
+                  ) : null}
+                </View>
+              );
+            })
+          ) : (
+            <Text style={plainLineStyle} selectable>
+              {data.lines.map((l) => l.value).join('\n')}
+            </Text>
+          )}
         </ScrollView>
       ) : (
         <Text style={[styles.empty, isDynamicBg && [styles.onCover, styles.emptyOnCover]]}>{t('No lyrics available for this song.')}</Text>
@@ -147,6 +181,16 @@ export default function LyricsScreen() {
           ) : null}
         </View>
         <Pressable
+          hitSlop={8}
+          accessibilityRole="button"
+          accessibilityState={{ selected: showJapaneseRomaji }}
+          accessibilityLabel={t('Show Japanese Romaji')}
+          onPress={() => setShowJapaneseRomaji(!showJapaneseRomaji)}
+          style={[styles.romajiToggle, showJapaneseRomaji && styles.romajiToggleActive]}
+        >
+          <Text style={styles.romajiToggleText}>あ/A</Text>
+        </Pressable>
+        <Pressable
           hitSlop={12}
           accessibilityRole="button"
           accessibilityLabel={t('Lyrics style')}
@@ -179,6 +223,12 @@ export default function LyricsScreen() {
                 <Text style={styles.stylePillText}>{opt.label}</Text>
               </Pressable>
             ))}
+            <Pressable
+              onPress={() => setShowJapaneseRomaji(!showJapaneseRomaji)}
+              style={[styles.stylePill, showJapaneseRomaji && styles.stylePillActive]}
+            >
+              <Text style={styles.stylePillText}>{t('Romaji')}</Text>
+            </Pressable>
           </View>
           <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={styles.styleRow}>
             {bgOptions.map((opt) => (
@@ -269,6 +319,30 @@ const styles = themed((colors) => ({
   title: { color: colors.text, fontSize: fontSize.md, fontWeight: '500' },
   titleCustomFont: { color: colors.text, fontSize: fontSize.md },
   artist: { color: colors.textSecondary, fontSize: fontSize.xs },
+  romajiToggle: {
+    paddingHorizontal: spacing.sm,
+    paddingVertical: 4,
+    borderRadius: radius.pill,
+    backgroundColor: 'rgba(255,255,255,0.12)',
+  },
+  romajiToggleActive: {
+    backgroundColor: colors.accent,
+  },
+  romajiToggleText: {
+    color: colors.text,
+    fontSize: fontSize.xs,
+    fontWeight: '700',
+  },
+  romajiLine: {
+    color: colors.textSecondary,
+    fontSize: fontSize.md,
+    lineHeight: 24,
+    marginTop: -2,
+    paddingBottom: spacing.sm,
+    opacity: 0.85,
+  },
+  romajiCentered: { textAlign: 'center' },
+  romajiRight: { textAlign: 'right' },
   styleBar: {
     marginHorizontal: spacing.lg,
     marginBottom: spacing.sm,

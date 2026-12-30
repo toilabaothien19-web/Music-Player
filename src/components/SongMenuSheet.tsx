@@ -44,6 +44,7 @@ import { useArtistPicker } from '@/store/artistPicker';
 import { useAuthStore } from '@/store/auth';
 import { useSettings } from '@/store/settings';
 import { useDownloads } from '@/store/downloads';
+import { cacheKeyFor, useSongCache } from '@/store/songCache';
 import { usePlaylistPicker } from '@/store/playlistPicker';
 import { usePlayerStore } from '@/store/player';
 import { useSongInfo } from '@/store/songInfo';
@@ -181,6 +182,9 @@ export function SongMenuSheet() {
   const t = useT();
   const lang = useSettings((s) => s.language);
   const downloaded = useDownloads((s) => !!(song && s.files[song.id]));
+  const cacheKey = song ? cacheKeyFor(song) : '';
+  const cachedEntry = useSongCache((s) => (cacheKey ? s.entries[cacheKey] : undefined));
+  const isPinnedInCache = !!cachedEntry?.pinned;
   // The downloaded file itself, and what it was made at: exporting copies what
   // is on the phone, and a transcode should not be handed over as if it were
   // the server's original.
@@ -751,6 +755,22 @@ export function SongMenuSheet() {
                             });
                           else void downloadSong(song);
                           toast(t('Downloading…'));
+                          close();
+                        }}
+                      />
+                    ) : null}
+                    {!song.url && !song.localUri && !downloaded && (!offline || !!cachedEntry) ? (
+                      <Action
+                        icon={isPinnedInCache ? 'pin' : 'pin-outline'}
+                        label={isPinnedInCache ? t('Unpin from cache') : t('Pin in cache')}
+                        onPress={() => {
+                          if (isPinnedInCache) {
+                            void useSongCache.getState().unpinSong(song);
+                            toast(t('Unpinned from cache'));
+                          } else {
+                            void useSongCache.getState().pinSong(song);
+                            toast(t('Pinned in cache'));
+                          }
                           close();
                         }}
                       />

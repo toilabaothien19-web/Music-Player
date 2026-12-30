@@ -11,7 +11,7 @@ import Icon from '@/components/Icon';
 import { SheetModal } from '@/components/SheetModal';
 import { useAudioRoute } from '@/hooks/useAudioRoute';
 import { type TFunction, useT } from '@/i18n';
-import { transcodeTarget, usbContainerFormat } from '@/lib/audioQuality';
+import { resolveTranscodeFormat, transcodeTarget, usbContainerFormat } from '@/lib/audioQuality';
 import { routeLook } from '@/lib/audioRouteTypes';
 import { dbToVolumePercent, useAudiophile } from '@/store/audiophile';
 import { useAuthStore } from '@/store/auth';
@@ -109,7 +109,8 @@ export function SignalPathSheet({
   const audioRoute = useAudioRoute();
   const cellular = useNetworkType((s) => s.cellular);
   const maxBitRate = useSettings((s) => (cellular ? s.maxBitRateCellular : s.maxBitRate));
-  const streamFormat = useSettings((s) => (cellular ? s.streamFormatCellular : s.streamFormat));
+  const rawFormat = useSettings((s) => (cellular ? s.streamFormatCellular : s.streamFormat));
+  const streamFormat = resolveTranscodeFormat(maxBitRate, rawFormat, cellular);
   const losslessOnly = useSettings((s) => s.streamLosslessOnly);
   useSettings((s) => s.preferDownloads);
   useAuthStore((s) => s.offline);

@@ -5,7 +5,7 @@
      `src/i18n/context.jsonc`, and where a string shows up is read off the
      code, so both are fixed at the source and this page follows. -->
 
-Every string the app can show, under the screen it shows up on. 1596 of them.
+Every string the app can show, under the screen it shows up on. 1607 of them.
 The second column is only filled in where the English is ambiguous on its own.
 If one tripped you up and the column is empty, that is worth telling us, and
 the answer goes into `src/i18n/context.jsonc` where the next translator of the
@@ -239,7 +239,9 @@ you are actually typing into, which is easier than reading it here.
 | `Phone volume buttons adjust digital volume in-app. Ideal for dongles without physical buttons; reducing below 0 dB disables Bit-Perfect.` |  |
 | `Phone volume buttons control DAC internal gain` |  |
 | `Pick a date…` | Opens the calendar to choose the day the link stops working |
+| `Pin in cache` |  |
 | `Pin to top` | Keep this at the top of its list, above everything else. `Unpin` undoes it |
+| `Pinned in cache` |  |
 | `Play queue from beginning` |  |
 | `Playback speed` | How fast the audio plays, such as 1.5x |
 | `Playback stopped` | The mini player when there is nothing playing any more |
@@ -333,6 +335,8 @@ you are actually typing into, which is easier than reading it here.
 | `Unknown` |  |
 | `Unknown title` | Fallback when the file and the server have no title |
 | `Unpin` | Stop keeping it at the top of its list |
+| `Unpin from cache` |  |
+| `Unpinned from cache` |  |
 | `Update` | The button that installs a newer version of Resonus Extended. A verb, not a noun: `Update it`, not `An update` |
 | `Update available` |  |
 | `URB errors` |  |
@@ -713,7 +717,9 @@ you are actually typing into, which is easier than reading it here.
 | `Plain` | One flat colour, with no picture and no gradient. A value of the player's `Background`, and of the app's when it is a `Color` |
 | `Previous` | Player control: the previous track (accessibility label) |
 | `Right` | One of the values of “Lyrics alignment” |
+| `Romaji` |  |
 | `Show cover` | Lyrics screen: the button that goes back to the cover art |
+| `Show Japanese Romaji` |  |
 | `Show remaining time` | What a screen reader says for a tap on the time at the end of the progress bar: what is left of the song |
 | `Show total time` | What a screen reader says for a tap on the time at the end of the progress bar: the song's whole length |
 | `Small` | A lyrics size |
@@ -1219,6 +1225,7 @@ you are actually typing into, which is easier than reading it here.
 | `Playback DSP` |  |
 | `Recent playback & connection logs` |  |
 | `Removed preset for {device}` |  |
+| `ReplayGain is currently bypassed by Bit-Perfect mode.` |  |
 | `Reset PEQ bands` |  |
 | `Rust audio core binary is not loaded on this build. Settings are saved and will activate automatically on Android arm64-v8a builds.` |  |
 | `Safe volume on new DAC` |  |
@@ -1259,12 +1266,18 @@ you are actually typing into, which is easier than reading it here.
 | `Clear all` | Throw away the whole list: the history, the queue, or what you searched for |
 | `Clear song cache` |  |
 | `Clear song cache?` |  |
+| `Lossless` |  |
 | `Nothing cached yet` |  |
+| `Pin in cache` |  |
+| `Pinned` |  |
+| `Pinned in cache` |  |
 | `Played {date}` | Under a cached song: the last time it was played |
 | `Pre-cache next track` |  |
 | `Remove from cache` |  |
 | `Song cache cleared` |  |
 | `Songs you stream will show up here.` |  |
+| `Unpin from cache` |  |
+| `Unpinned from cache` |  |
 
 ## Settings › Diagnostics
 
@@ -1660,8 +1673,10 @@ you are actually typing into, which is easier than reading it here.
 | `Autoplay` | When the queue runs out, keep playing with similar songs instead of stopping |
 | `By album` | Volume normalization (ReplayGain) mode: even out loudness album by album |
 | `By track` | Volume normalization (ReplayGain) mode: even out loudness track by track |
+| `Bypassed by Bit-Perfect mode. Turn off Bit-Perfect in Audio Engine to apply ReplayGain.` |  |
 | `Convert lossless files only (streaming)` | Switch: files that are already compressed, like MP3, are not converted again |
 | `Crossfade` | One song fading into the next |
+| `Defaults to Opus on mobile data. Opus 192–256 kbps is recommended on 4G/5G for reliable seeking and duration.` |  |
 | `Done` | The button that accepts a fine-tuned number |
 | `Equalizer` |  |
 | `Exact seeking, but some tracks take a moment to start. Off, they start at once and a seek may land slightly off.` |  |
@@ -1694,7 +1709,7 @@ you are actually typing into, which is easier than reading it here.
 | `Streaming quality (mobile data)` |  |
 | `Streaming quality (Wi-Fi)` |  |
 | `Uses no data. Choose otherwise if your downloads are smaller copies. Offline they always play from the phone.` |  |
-| `Uses your files' ReplayGain tags.` | The line under “Normalize volume”, explaining it |
+| `Uses your files' ReplayGain tags.` |  |
 | `When its songs run out, another round from the same artists.` | The line under “Keep playing when a radio ends”, explaining it |
 | `Your server must support it.` |  |
 
@@ -1776,6 +1791,7 @@ you are actually typing into, which is easier than reading it here.
 | `Show album & year` |  |
 | `Show animated covers` | The switch for all of them: off, no cover moves anywhere in the app |
 | `Show artist card` | Switch: the card about the artist under the player |
+| `Show Japanese Romaji` |  |
 | `Show lyrics card` |  |
 | `Show lyrics on the cover` | A value of `On cover tap`: the lyrics take the cover's place, without leaving the player |
 | `Show previous tracks` | Whether the queue keeps the songs already played, dimmed, above the current one |

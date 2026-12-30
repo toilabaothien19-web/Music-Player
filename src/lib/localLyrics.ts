@@ -17,6 +17,7 @@ import { type Song, type SongLyrics } from '@/api/subsonic';
 import { hashKey, readTags } from './localLibrary';
 import { parseLrc } from './lrc';
 import { lyricsOf, pickLyrics, type LrclibResult } from './lrclibPick';
+import { isValidLyrics, lyricsPriorityScore, pickBestLyrics } from './lyricsQuality';
 import { parseTtml } from './ttml';
 import { withDeadline } from '@/api/deadline';
 import { isManualOffline } from '@/api/netGate';
@@ -57,17 +58,19 @@ async function getFileLyrics(song: Song): Promise<SongLyrics | null> {
   const ttmlUri = siblingUri(uri, '.ttml');
   const ttmlText = ttmlUri ? await readTextIfExists(ttmlUri) : null;
   const fromTtml = ttmlText ? parseTtml(ttmlText) : null;
-  if (fromTtml) return fromTtml;
+  if (lyricsPriorityScore(fromTtml) >= 3) return fromTtml;
 
   // 2) .lrc next to the audio file.
   const lrcUri = siblingLrcUri(uri);
   const lrcText = lrcUri ? await readTextIfExists(lrcUri) : null;
   const fromFile = lrcText ? parseLrc(lrcText) : null;
-  if (fromFile) return fromFile;
+  if (lyricsPriorityScore(fromFile) >= 3) return fromFile;
 
   // 3) Embedded USLT (may contain LRC-style timestamps inside).
   const tags = await readTags(uri);
-  return tags?.lyrics ? parseLrc(tags.lyrics) : null;
+  const fromTags = tags?.lyrics ? parseLrc(tags.lyrics) : null;
+  const best = pickBestLyrics([fromTtml, fromFile, fromTags]);
+  return isValidLyrics(best) ? best : null;
 }
 
 /**

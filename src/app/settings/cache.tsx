@@ -183,10 +183,34 @@ export default function CachedSongsScreen() {
                   ) : null}
                   <Text style={styles.meta} numberOfLines={1}>
                     {formatBytes(item.bytes)} ·{' '}
+                    {item.quality === 'transcoded' && item.bitRate
+                      ? `${(item.codec || 'opus').toUpperCase()} ${item.bitRate} kbps`
+                      : t('Lossless')}
+                    {item.pinned ? ` · ${t('Pinned')}` : ''} ·{' '}
                     {t('Played {date}', { date: shortDate(item.playedAt, lang) })} ·{' '}
                     {t('Cached {date}', { date: shortDate(item.cachedAt, lang) })}
                   </Text>
                 </View>
+                <Pressable
+                  hitSlop={10}
+                  accessibilityRole="button"
+                  accessibilityLabel={item.pinned ? t('Unpin from cache') : t('Pin in cache')}
+                  onPress={() => {
+                    if (item.pinned) {
+                      void useSongCache.getState().unpinSong(item.song);
+                      toast(t('Unpinned from cache'));
+                    } else {
+                      void useSongCache.getState().pinSong(item.song);
+                      toast(t('Pinned in cache'));
+                    }
+                  }}
+                >
+                  <Icon
+                    name={item.pinned ? 'pin' : 'pin-outline'}
+                    size={20}
+                    color={item.pinned ? colors.accent : colors.textSecondary}
+                  />
+                </Pressable>
                 <Pressable
                   hitSlop={10}
                   accessibilityRole="button"

@@ -12,7 +12,7 @@ import { type Song } from '@/api/subsonic';
 import Icon from '@/components/Icon';
 import { useAudioRoute } from '@/hooks/useAudioRoute';
 import { useT } from '@/i18n';
-import { transcodeTarget, usbContainerFormat } from '@/lib/audioQuality';
+import { resolveTranscodeFormat, transcodeTarget, usbContainerFormat } from '@/lib/audioQuality';
 import { useAudiophile } from '@/store/audiophile';
 import { useAuthStore } from '@/store/auth';
 import { useNetworkType } from '@/store/networkType';
@@ -67,7 +67,8 @@ export function AudioSignalBar({
 
   const cellular = useNetworkType((s) => s.cellular);
   const maxBitRate = useSettings((s) => (cellular ? s.maxBitRateCellular : s.maxBitRate));
-  const streamFormat = useSettings((s) => (cellular ? s.streamFormatCellular : s.streamFormat));
+  const rawFormat = useSettings((s) => (cellular ? s.streamFormatCellular : s.streamFormat));
+  const streamFormat = resolveTranscodeFormat(maxBitRate, rawFormat, cellular);
   const losslessOnly = useSettings((s) => s.streamLosslessOnly);
   useSettings((s) => s.preferDownloads);
   useAuthStore((s) => s.offline);

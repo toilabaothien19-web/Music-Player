@@ -404,6 +404,8 @@ export function LyricsSettings() {
   const setLyricsCardBackground = useSettings((s) => s.setLyricsCardBackground);
   const showLyricsCard = useSettings((s) => s.showLyricsCard);
   const setShowLyricsCard = useSettings((s) => s.setShowLyricsCard);
+  const showJapaneseRomaji = useSettings((s) => s.showJapaneseRomaji);
+  const setShowJapaneseRomaji = useSettings((s) => s.setShowJapaneseRomaji);
   return (
     <SettingsGroup>
       <SelectList<LyricsSource>
@@ -464,6 +466,11 @@ export function LyricsSettings() {
       />
       <SwitchList
         options={[
+          {
+            label: t('Show Japanese Romaji'),
+            value: showJapaneseRomaji,
+            onChange: setShowJapaneseRomaji,
+          },
           ...(Platform.OS === 'android'
             ? [{ label: t('Blur inactive lyrics'), value: blurInactiveLyrics, onChange: setBlurInactiveLyrics }]
             : []),

@@ -45,6 +45,7 @@ import { usePositionClock } from '@/hooks/usePositionClock';
 import { useT } from '@/i18n';
 import { haptic } from '@/lib/haptics';
 import { lyricBlurRadius, WORD_SWEEP_LEAD_MS } from '@/lib/lyricMotion';
+import { kanaToRomaji } from '@/lib/japaneseRomaji';
 import { lyricsShareText } from '@/lib/lyricShare';
 import { clamp01, hasGapAfter, hasIntroGap, lineEndMs } from '@/lib/lyricSweep';
 import { pushOnce } from '@/lib/pushOnce';
@@ -105,6 +106,7 @@ export function LyricsCard() {
   const bg = tinted ? dominant : colors.surface;
   const lineStyle = useLyricsLineStyle();
   const centered = useSettings((s) => s.lyricsAlign) === 'center';
+  const showJapaneseRomaji = useSettings((s) => s.showJapaneseRomaji);
 
   if (!data || !song) return null;
 
@@ -142,14 +144,31 @@ export function LyricsCard() {
       </View>
       <View style={styles.body}>
         {data.synced ? (
-          <SyncedLyricsView lines={data.lines} nested fadeColor={bg} />
+          <SyncedLyricsView key={song.id} lines={data.lines} nested fadeColor={bg} />
         ) : (
           <ScrollView
+            key={song.id}
             nestedScrollEnabled
             showsVerticalScrollIndicator={false}
             contentContainerStyle={[styles.content, centered && styles.contentCentered]}
           >
-            <Text style={lineStyle}>{data.lines.map((l) => l.value).join('\n')}</Text>
+            {showJapaneseRomaji ? (
+              data.lines.map((l, idx) => {
+                const romaji = !l.translation ? kanaToRomaji(l.value) : '';
+                return (
+                  <View key={idx}>
+                    <Text style={lineStyle}>{l.value || ' '}</Text>
+                    {romaji ? (
+                      <Text style={[styles.translationLine, centered && lyricsStyles.centered]}>
+                        {romaji}
+                      </Text>
+                    ) : null}
+                  </View>
+                );
+              })
+            ) : (
+              <Text style={lineStyle}>{data.lines.map((l) => l.value).join('\n')}</Text>
+            )}
           </ScrollView>
         )}
       </View>
@@ -170,6 +189,7 @@ export function CoverLyrics({ size, onClose }: { size: number; onClose: () => vo
   const { data, isLoading } = useLyrics(song ?? undefined);
   const lineStyle = useLyricsLineStyle();
   const centered = useSettings((s) => s.lyricsAlign) === 'center';
+  const showJapaneseRomaji = useSettings((s) => s.showJapaneseRomaji);
 
   return (
     // Transparent background: the lyrics go directly over the player background
@@ -181,14 +201,31 @@ export function CoverLyrics({ size, onClose }: { size: number; onClose: () => vo
             <ActivityIndicator color={colors.text} />
           </View>
         ) : data?.synced ? (
-          <SyncedLyricsView lines={data.lines} nested />
+          <SyncedLyricsView key={song?.id ?? 'none'} lines={data.lines} nested />
         ) : data ? (
           <ScrollView
+            key={song?.id ?? 'none'}
             nestedScrollEnabled
             showsVerticalScrollIndicator={false}
             contentContainerStyle={[styles.content, centered && styles.contentCentered]}
           >
-            <Text style={lineStyle}>{data.lines.map((l) => l.value).join('\n')}</Text>
+            {showJapaneseRomaji ? (
+              data.lines.map((l, idx) => {
+                const romaji = !l.translation ? kanaToRomaji(l.value) : '';
+                return (
+                  <View key={idx}>
+                    <Text style={lineStyle}>{l.value || ' '}</Text>
+                    {romaji ? (
+                      <Text style={[styles.translationLine, centered && lyricsStyles.centered]}>
+                        {romaji}
+                      </Text>
+                    ) : null}
+                  </View>
+                );
+              })
+            ) : (
+              <Text style={lineStyle}>{data.lines.map((l) => l.value).join('\n')}</Text>
+            )}
           </ScrollView>
         ) : (
           <View style={styles.coverStatus}>
@@ -257,23 +294,6 @@ export function SyncedLyricsView({
   // fires once per line, like before - only on time.
   const [liveCurrent, setLiveCurrent] = useState(-1);
   const startsRef = useSharedValue<number[]>([]);
-  useEffect(() => {
-    startsRef.value = lines.map((line) => line.start ?? 0);
-    setLiveCurrent(-1);
-  }, [lines, startsRef]);
-  useAnimatedReaction(
-    () => {
-      const posMs = gapClock.value + lead;
-      const starts = startsRef.value;
-      let at = -1;
-      for (let i = 0; i < starts.length && starts[i] <= posMs; i++) at = i;
-      return at;
-    },
-    (at, prev) => {
-      if (at !== prev) scheduleOnRN(setLiveCurrent, at);
-    },
-  );
-  const current = liveCurrent >= 0 ? liveCurrent : tickCurrent;
   const scrollRef = useAnimatedRef<Animated.ScrollView>();
   // Real scroll position (regardless of who moved it: user or auto-scroll).
   const liveY = useScrollViewOffset(scrollRef);
@@ -287,6 +307,31 @@ export function SyncedLyricsView({
   const resumeTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [viewH, setViewH] = useState(0);
   const [browsing, setBrowsing] = useState(false);
+  /** The line already positioned for, so a measurement only speaks up once. */
+  const placedFor = useRef(-1);
+  useEffect(() => {
+    startsRef.value = lines.map((line) => line.start ?? 0);
+    offsets.current = [];
+    placedFor.current = -1;
+    userScroll.current = false;
+    cancelAnimation(targetY);
+    targetY.value = 0;
+    scrollRef.current?.scrollTo({ y: 0, animated: false });
+    setLiveCurrent(-1);
+  }, [lines, startsRef, targetY, scrollRef]);
+  useAnimatedReaction(
+    () => {
+      const posMs = gapClock.value + lead;
+      const starts = startsRef.value;
+      let at = -1;
+      for (let i = 0; i < starts.length && starts[i] <= posMs; i++) at = i;
+      return at;
+    },
+    (at, prev) => {
+      if (at !== prev) scheduleOnRN(setLiveCurrent, at);
+    },
+  );
+  const current = liveCurrent >= 0 ? liveCurrent : tickCurrent;
   /**
    * Bumped when the line being aimed at finally reports where it is.
    *
@@ -314,6 +359,7 @@ export function SyncedLyricsView({
   const align = useSettings((s) => s.lyricsAlign);
   const centered = align === 'center';
   const blurInactiveLyrics = useSettings((s) => s.blurInactiveLyrics);
+  const showJapaneseRomaji = useSettings((s) => s.showJapaneseRomaji);
   const blurEnabled = blurInactiveLyrics && !browsing;
 
   const onMeasure = useCallback((index: number, y: number, h: number) => {
@@ -517,6 +563,8 @@ export function SyncedLyricsView({
           // Computed here so the leader below reads the same silence the
           // scroll lead was derived from.
           const gap = hasGapAfter(lines, i) ? gapBounds(lines, i) : null;
+          const subLine =
+            line.translation || (showJapaneseRomaji ? kanaToRomaji(line.value) || undefined : undefined);
           return (
           // Fragment, not a View: LyricRow's own onLayout must report `y`
           // relative to the scroll content. A wrapper would reset every row
@@ -526,7 +574,7 @@ export function SyncedLyricsView({
             key={i}
             index={i}
             text={line.value.trim() || '♪'}
-            translation={line.translation}
+            translation={subLine}
             words={line.words}
             active={i === current}
             past={current >= 0 && i < current}

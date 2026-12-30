@@ -13,6 +13,7 @@ import { useQuery } from '@tanstack/react-query';
 
 import { getSongLyrics } from '@/api/data';
 import { type OnlineProviders } from '@/lib/localLyrics';
+import { isValidLyrics } from '@/lib/lyricsQuality';
 import { type Song, type SubsonicAuth } from '@/api/backend';
 import { queryClient } from '@/lib/query';
 import { useAuthStore } from '@/store/auth';
@@ -31,7 +32,10 @@ function lyricsQueryOptions(song: Song, source: LyricsSource, providers: OnlineP
     // found can be a service that didn't answer, so that is asked again.
     staleTime: (query: { state: { data?: unknown } }) =>
       query.state.data ? Infinity : 5 * 60_000,
-    queryFn: () => getSongLyrics(song, source, providers),
+    queryFn: async () => {
+      const found = await getSongLyrics(song, source, providers);
+      return isValidLyrics(found) ? found : null;
+    },
   };
 }
 

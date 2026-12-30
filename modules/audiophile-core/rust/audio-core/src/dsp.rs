@@ -322,6 +322,28 @@ pub fn db_to_linear(db: f64) -> f64 {
     10.0_f64.powf(db / 20.0)
 }
 
+pub const REPLAY_GAIN_MIN_DB: f64 = -18.0;
+pub const REPLAY_GAIN_MAX_DB: f64 = 12.0;
+pub const REPLAY_GAIN_PREAMP_LIMIT_DB: f64 = 12.0;
+
+/// Sanitizes ReplayGain track/album gain and preamp dB values:
+/// non-finite values (`NaN`/`Inf`) become `0.0`, and finite values are clamped
+/// to safe bounds (`[-18, +12] dB` for gain, `[-12, +12] dB` for preamp).
+#[inline]
+pub fn sanitize_replay_gain_db(track_db: f64, preamp_db: f64) -> (f64, f64) {
+    let g = if track_db.is_finite() {
+        track_db.clamp(REPLAY_GAIN_MIN_DB, REPLAY_GAIN_MAX_DB)
+    } else {
+        0.0
+    };
+    let p = if preamp_db.is_finite() {
+        preamp_db.clamp(-REPLAY_GAIN_PREAMP_LIMIT_DB, REPLAY_GAIN_PREAMP_LIMIT_DB)
+    } else {
+        0.0
+    };
+    (g, p)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Bs2bPreset {
     Off,
@@ -1211,7 +1233,13 @@ impl DspPipeline {
         } else {
             self.preamp_linear = 1.0;
         }
-        self.rg_linear = db_to_linear(self.config.replay_gain_db + self.config.replay_gain_preamp_db);
+        self.rg_linear = {
+            let (rg_db, rg_preamp) = sanitize_replay_gain_db(
+                self.config.replay_gain_db,
+                self.config.replay_gain_preamp_db,
+            );
+            db_to_linear(rg_db + rg_preamp)
+        };
         self.digital_vol_linear = if self.config.digital_volume_db <= -95.5 {
             0.0
         } else if self.config.digital_volume_db < -0.01 {
@@ -1831,5 +1859,65 @@ mod tests {
         let mut bp_buf = orig.clone();
         dsp_bp.process_interleaved_f64(&mut bp_buf);
         assert_eq!(bp_buf, orig);
+    }
+
+    #[test]
+    fn replay_gain_sanitizes_nan_inf_and_clamps_extreme_tags() {
+        assert_eq!(sanitize_replay_gain_db(f64::NAN, f64::NAN), (0.0, 0.0));
+        assert_eq!(sanitize_replay_gain_db(f64::INFINITY, f64::NEG_INFINITY), (0.0, 0.0));
+        assert_eq!(sanitize_replay_gain_db(30.0, 20.0), (REPLAY_GAIN_MAX_DB, REPLAY_GAIN_PREAMP_LIMIT_DB));
+        assert_eq!(sanitize_replay_gain_db(-40.0, -25.0), (REPLAY_GAIN_MIN_DB, -REPLAY_GAIN_PREAMP_LIMIT_DB));
+
+        let mut dsp_nan = DspPipeline::new(
+            DspConfig {
+                bit_perfect: false,
+                replay_gain_db: f64::NAN,
+                replay_gain_preamp_db: f64::INFINITY,
+                ..DspConfig::default()
+            },
+            48_000,
+            2,
+        );
+        let mut buf_nan = vec![0.25f64, -0.25f64, 0.5f64, -0.5f64];
+        let expected_nan = buf_nan.clone();
+        dsp_nan.process_interleaved_f64(&mut buf_nan);
+        for (a, b) in buf_nan.iter().zip(expected_nan.iter()) {
+            assert!((a - b).abs() < 1e-12, "NaN RG corrupted sample: {a} vs {b}");
+        }
+
+        let mut dsp_extreme = DspPipeline::new(
+            DspConfig {
+                bit_perfect: false,
+                replay_gain_db: 30.0,
+                replay_gain_preamp_db: 12.0,
+                ..DspConfig::default()
+            },
+            48_000,
+            2,
+        );
+        let mut buf_ext = vec![0.8f64, -0.8f64, 0.5f64, -0.5f64];
+        dsp_extreme.process_interleaved_f64(&mut buf_ext);
+        assert!(buf_ext.iter().all(|v| v.is_finite() && v.abs() < 1.0));
+        assert!((dsp_extreme.rg_linear - db_to_linear(24.0)).abs() < 1e-6);
+    }
+
+    #[test]
+    fn replay_gain_bypasses_100_percent_in_bit_perfect() {
+        let orig = vec![0.123456789, -0.654321987, 0.8, -0.4];
+        let mut dsp_bp = DspPipeline::new(
+            DspConfig {
+                bit_perfect: true,
+                replay_gain_db: -9.0,
+                replay_gain_preamp_db: 4.0,
+                ..DspConfig::default()
+            },
+            48_000,
+            2,
+        );
+        let mut buf = orig.clone();
+        dsp_bp.process_interleaved_f64(&mut buf);
+        for (a, b) in orig.iter().zip(buf.iter()) {
+            assert_eq!(a.to_bits(), b.to_bits());
+        }
     }
 }

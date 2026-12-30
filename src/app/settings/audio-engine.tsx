@@ -54,6 +54,7 @@ import {
   type OutputMode,
   type PeqFilterType,
 } from '@/store/audiophile';
+import { useSettings } from '@/store/settings';
 import { useToast } from '@/store/toast';
 import { fontSize, radius, spacing, themed, useTheme } from '@/theme';
 
@@ -125,6 +126,7 @@ export default function AudioEngineSettings() {
   const insets = useSafeAreaInsets();
 
   const nativeAvailable = useAudiophile((s) => s.nativeAvailable);
+  const replayGain = useSettings((s) => s.replayGain);
   const outputMode = useAudiophile((s) => s.outputMode);
   const autoSwitchUsbDac = useAudiophile((s) => s.autoSwitchUsbDac);
   const bitPerfect = useAudiophile((s) => s.bitPerfect);
@@ -392,6 +394,11 @@ export default function AudioEngineSettings() {
               {t('Digital volume attenuation temporarily disables Bit-Perfect mode. Switch to DAC Hardware or Fixed 100% for pure bit-perfect output.')}
             </Text>
           </View>
+        ) : null}
+        {bitPerfect && replayGain !== 'off' ? (
+          <Text style={settingsStyles.sectionDescription}>
+            {t('ReplayGain is currently bypassed by Bit-Perfect mode.')}
+          </Text>
         ) : null}
         <Text style={settingsStyles.sectionDescription}>
           {t('USB Exclusive (usbdevfs) is the primary mode for all Android versions and Native DSD. Android 14+ Bit-Perfect (USB HAL) is an alternative fallback for DACs that reject usbdevfs.')}
