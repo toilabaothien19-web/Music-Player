@@ -131,7 +131,8 @@ class HardwareVolumeController(
   }
 
   private fun applyVolumeDb(nextDb: Float) {
-    val clamped = nextDb.coerceIn(-96f, 0f)
+    val raw = nextDb.coerceIn(-96f, 0f)
+    val clamped = if (raw > -0.01f) 0f else raw
     currentDb = clamped
     val pct = dbToVolumePercent(clamped)
     mainHandler.post {

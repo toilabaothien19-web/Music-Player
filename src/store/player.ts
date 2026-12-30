@@ -553,7 +553,8 @@ function publishAudiophileSession(
 ): void {
   if (!song || !audiophileNative) return;
   const art = coverArtUrl(song.coverArt ?? (song.url ? undefined : song.albumId), 512, song._serverKey);
-  const artworkUrl = art && /^https?:\/\//i.test(art) ? art : undefined;
+  const artworkUrl =
+    art && /^(https?:\/\/|file:\/\/|content:\/\/|\/)/i.test(art) ? art : '';
   const durationSec = song.duration || usePlayerStore.getState().durationSec;
   const meta = {
     title: override?.title ?? (song.title || 'Resonus Extended'),
@@ -562,7 +563,7 @@ function publishAudiophileSession(
     isPlaying,
     durationMs: Math.max(0, Math.round(durationSec * 1000)),
     positionMs: Math.max(0, Math.round(usePlayerStore.getState().positionSec * 1000)),
-    ...(artworkUrl ? { artworkUrl } : {}),
+    artworkUrl,
   };
   try {
     if (audiophileNative.updateMediaMetadata) audiophileNative.updateMediaMetadata(meta);

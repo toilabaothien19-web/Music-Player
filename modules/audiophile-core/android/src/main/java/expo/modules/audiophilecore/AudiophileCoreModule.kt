@@ -37,6 +37,8 @@ class AudiophileCoreModule : Module() {
   private var lastTitle: String = "Resonus Extended"
   private var lastArtist: String = "Audiophile Engine"
   @Volatile
+  private var lastArtworkUrl: String? = null
+  @Volatile
   private var currentOutputMode: String = "auto"
   @Volatile
   private var currentBitPerfect: Boolean = true
@@ -58,7 +60,9 @@ class AudiophileCoreModule : Module() {
     duckedViaHardware = false
     if (NativeAudioCore.isLoaded) {
       try {
-        NativeAudioCore.nativeSetDigitalVolumeDb(currentDigitalVolumeDb)
+        val restoredDig = if (currentDigitalVolumeDb > -0.01) 0.0 else currentDigitalVolumeDb
+        currentDigitalVolumeDb = restoredDig
+        NativeAudioCore.nativeSetDigitalVolumeDb(restoredDig)
         if (wasHw && usbManager?.isConnected() == true) {
           NativeAudioCore.nativeSetHardwareVolumeDb(currentHardwareVolumeDb)
         }
@@ -146,9 +150,15 @@ class AudiophileCoreModule : Module() {
           volumeStore = store,
           usbManager = { usbManager },
           onVolumeChanged = { db, isHardware ->
+            val snapped = if (db > -0.01f) 0f else db
+            if (isHardware) {
+              currentHardwareVolumeDb = snapped.coerceIn(-127f, 0f)
+            } else {
+              currentDigitalVolumeDb = snapped.toDouble().coerceIn(-96.0, 0.0)
+            }
             safeSendEvent(
               "onHardwareVolumeChange",
-              mapOf("volumeDb" to db.toDouble(), "isHardware" to isHardware),
+              mapOf("volumeDb" to snapped.toDouble(), "isHardware" to isHardware),
             )
           },
         )
@@ -220,6 +230,7 @@ class AudiophileCoreModule : Module() {
           }
         }
         AudiophilePlaybackService.onTaskRemovedCleanup = {
+          lastArtworkUrl = null
           clearAudioFocusDucking()
           AudiophilePlaybackService.setVolumeProvider(null)
           try {
@@ -468,7 +479,13 @@ class AudiophileCoreModule : Module() {
           }
           if (err.isEmpty()) {
             appContext.reactContext?.let {
-              AudiophilePlaybackService.startOrUpdate(it, lastTitle, lastArtist, true)
+              AudiophilePlaybackService.startOrUpdate(
+                it,
+                lastTitle,
+                lastArtist,
+                true,
+                artworkUrl = lastArtworkUrl,
+              )
             }
             promise.resolve(mapOf("ok" to true))
           } else {
@@ -547,6 +564,7 @@ class AudiophileCoreModule : Module() {
     }
 
     Function("stop") {
+      lastArtworkUrl = null
       clearAudioFocusDucking()
       volumeController?.onPlaybackThread(0, false)
       volumeController?.onPlaybackChanged(false)
@@ -576,7 +594,13 @@ class AudiophileCoreModule : Module() {
       // Stop already released the session. Starting the service again would
       // put it back in front of the default player's MediaSession.
       if (ctx != null && AudiophilePlaybackService.isServiceRunning) {
-        AudiophilePlaybackService.startOrUpdate(ctx, lastTitle, lastArtist, false)
+        AudiophilePlaybackService.startOrUpdate(
+          ctx,
+          lastTitle,
+          lastArtist,
+          false,
+          artworkUrl = lastArtworkUrl,
+        )
       }
     }
 
@@ -586,7 +610,13 @@ class AudiophileCoreModule : Module() {
         NativeAudioCore.nativeResume()
       }
       appContext.reactContext?.let {
-        AudiophilePlaybackService.startOrUpdate(it, lastTitle, lastArtist, true)
+        AudiophilePlaybackService.startOrUpdate(
+          it,
+          lastTitle,
+          lastArtist,
+          true,
+          artworkUrl = lastArtworkUrl,
+        )
       }
     }
 
@@ -614,7 +644,8 @@ class AudiophileCoreModule : Module() {
     }
 
     Function("setDigitalVolume") { db: Double ->
-      val clamped = db.coerceIn(-96.0, 0.0)
+      val rawClamped = db.coerceIn(-96.0, 0.0)
+      val clamped = if (rawClamped > -0.01) 0.0 else rawClamped
       currentDigitalVolumeDb = clamped
       volumeController?.syncCurrentDb(clamped.toFloat())
       if (NativeAudioCore.isLoaded) {
@@ -1026,7 +1057,13 @@ class AudiophileCoreModule : Module() {
       lastTitle = title
       lastArtist = artist
       appContext.reactContext?.let {
-        AudiophilePlaybackService.startOrUpdate(it, title, artist, isPlaying)
+        AudiophilePlaybackService.startOrUpdate(
+          it,
+          title,
+          artist,
+          isPlaying,
+          artworkUrl = lastArtworkUrl,
+        )
       }
     }
 
@@ -1037,12 +1074,19 @@ class AudiophileCoreModule : Module() {
       val playing = meta["isPlaying"] as? Boolean ?: true
       val duration = (meta["durationMs"] as? Number)?.toLong() ?: -1L
       val position = (meta["positionMs"] as? Number)?.toLong() ?: -1L
-      val artwork = meta["artworkUrl"] as? String
+      val hasArtworkKey = meta.containsKey("artworkUrl")
+      val rawArtwork = (meta["artworkUrl"] as? String)?.trim()
+      val artworkForService = if (hasArtworkKey) {
+        lastArtworkUrl = rawArtwork?.takeIf { it.isNotEmpty() }
+        rawArtwork ?: ""
+      } else {
+        lastArtworkUrl
+      }
       lastTitle = title
       lastArtist = artist
       appContext.reactContext?.let {
         AudiophilePlaybackService.startOrUpdate(
-          it, title, artist, playing, album, duration, position, artwork,
+          it, title, artist, playing, album, duration, position, artworkForService,
         )
       }
     }
@@ -1109,6 +1153,7 @@ class AudiophileCoreModule : Module() {
     "feedbackRateHz" to 0.0,
     "feedbackStale" to false,
     "hardwareVolumeDb" to -20.0,
+    "digitalVolumeDb" to 0.0,
     "urbErrors" to 0,
     "underruns" to 0,
     "audioSessionId" to -1,
