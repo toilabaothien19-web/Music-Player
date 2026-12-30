@@ -73,8 +73,28 @@ module.exports = function withAudiophileCore(config) {
             'android:enabled': 'true',
             'android:exported': 'false',
             'android:foregroundServiceType': 'mediaPlayback',
+            'android:stopWithTask': 'false',
           },
         });
+      } else {
+        existing.$ = existing.$ ?? {};
+        existing.$['android:stopWithTask'] = 'false';
+      }
+
+      const watcherName = 'expo.modules.audiophilecore.TaskRemovedCleanupService';
+      const existingWatcher = services.find((s) => s?.$?.['android:name'] === watcherName);
+      if (!existingWatcher) {
+        services.push({
+          $: {
+            'android:name': watcherName,
+            'android:enabled': 'true',
+            'android:exported': 'false',
+            'android:stopWithTask': 'false',
+          },
+        });
+      } else {
+        existingWatcher.$ = existingWatcher.$ ?? {};
+        existingWatcher.$['android:stopWithTask'] = 'false';
       }
       app.service = services;
     }

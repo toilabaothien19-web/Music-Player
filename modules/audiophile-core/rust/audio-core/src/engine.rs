@@ -19,8 +19,8 @@ use crate::decoder::{
     OpenTrack, PlaybackError, SourceKind, TrackFormat,
 };
 use crate::dsp::{
-    parse_autoeq_preset, Bs2bPreset, DopPacker, DspConfig, DspPipeline, PeqFilterSpec,
-    SignalStats, SineTestTone,
+    parse_autoeq_preset, sanitize_replay_gain_db, Bs2bPreset, DopPacker, DspConfig, DspPipeline,
+    PeqFilterSpec, SignalStats, SineTestTone,
 };
 use crate::resampler::HighQualityResampler;
 use crate::sink::audio_track::AudioTrackSink;
@@ -71,7 +71,8 @@ pub(crate) fn compute_bit_perfect_blockers(
         let peq_active = cfg.peq_enabled && cfg.peq_filters.iter().any(|f| f.enabled);
         let conv_active = cfg.convolver_enabled && !cfg.convolver_ir_path.trim().is_empty();
         let cf_active = cfg.crossfeed_enabled && cfg.crossfeed_preset != Bs2bPreset::Off;
-        let rg_total = cfg.replay_gain_db + cfg.replay_gain_preamp_db;
+        let (rg_db, rg_pre) = sanitize_replay_gain_db(cfg.replay_gain_db, cfg.replay_gain_preamp_db);
+        let rg_total = rg_db + rg_pre;
         let rg_active = rg_total.abs() > 0.05;
         let speed_active = (cfg.playback_speed - 1.0).abs() >= 0.01;
         let dig_vol_active = cfg.digital_volume_db < -0.05;

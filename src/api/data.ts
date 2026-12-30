@@ -36,6 +36,7 @@ import { outboxFileFor, useOfflineQueue, type PlayOp } from '@/store/offlineQueu
 import { usePlayHistory } from '@/store/playHistory';
 import { isManualOffline } from './netGate';
 import { anyOnline, getLocalLyrics, getOnlineLyrics, NO_ONLINE, type OnlineProviders } from '@/lib/localLyrics';
+import { isValidLyrics, lyricsPriorityScore, pickBestLyrics } from '@/lib/lyricsQuality';
 import { useSettings, type LyricsSource } from '@/store/settings';
 import { cachedUri } from '@/store/songCache';
 import * as Navidrome from './navidrome';
@@ -2103,28 +2104,45 @@ export async function getSongLyrics(
   }
   try {
     // 'online': the online providers first (they absorb its own network errors and answers
-    // null), then the server.
+    // null), then the server. If online returns less than word-timed lyrics, still ask
+    // the server and pick the higher-priority valid source.
+    let onlineFound: Subsonic.SongLyrics | null = null;
     if (preferOnline) {
-      const found = await getOnlineLyrics(song, online);
-      if (found) return found;
+      const candidate = await getOnlineLyrics(song, online);
+      onlineFound = isValidLyrics(candidate) ? candidate : null;
+      if (lyricsPriorityScore(onlineFound) >= 3) return onlineFound;
     }
     try {
       const structured = await Subsonic.getLyricsBySongId(lyricAuth, song.id);
-      if (structured) return structured;
+      if (isValidLyrics(structured)) {
+        return onlineFound ? pickBestLyrics([onlineFound, structured]) : structured;
+      }
+      if (onlineFound) return onlineFound;
       // It answered, and it has nothing. The classic endpoint reads the same
       // place, so asking it as well was a second request per song for an answer
       // already given: seventy of them in a twenty three minute session, queued
       // in front of what the screens were waiting for (#50). Only a server that
       // rejects the modern one, which throws, gets the old question.
-      return !preferOnline ? getOnlineLyrics(song, online) : null;
+      if (!preferOnline) {
+        const fallback = await getOnlineLyrics(song, online);
+        return isValidLyrics(fallback) ? fallback : null;
+      }
+      return null;
     } catch {
       // Server without the songLyrics extension: try the classic endpoint.
     }
     const plain = await Subsonic.getLyrics(lyricAuth, song.artist ?? '', song.title ?? '');
-    if (plain) return { synced: false, lines: plain.split('\n').map((value) => ({ value })) };
-    // The server has none: online if allowed and not already tried above.
-    if (!preferOnline) return getOnlineLyrics(song, online);
-    return null;
+    const plainLyrics = plain
+      ? { synced: false, lines: plain.split('\n').map((value) => ({ value })) }
+      : null;
+    const validPlain = isValidLyrics(plainLyrics) ? plainLyrics : null;
+    // The server has none (or plain only): online if allowed and not already tried above.
+    if (!preferOnline) {
+      const fallback = await getOnlineLyrics(song, online);
+      const validFallback = isValidLyrics(fallback) ? fallback : null;
+      return pickBestLyrics([validPlain, validFallback]);
+    }
+    return pickBestLyrics([onlineFound, validPlain]);
   } catch (e) {
     if (__DEV__) console.log('[lyrics] the server path threw', e);
     // Only reached with no network: with one, the inner catch has already

@@ -87,7 +87,11 @@ class CastMediaService : Service() {
   }
 
   override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-    when (intent?.action) {
+    if (intent == null) {
+      stopEverything()
+      return START_NOT_STICKY
+    }
+    when (intent.action) {
       ACTION_START -> {
         bootInfo?.let { info = it }
         bootInfo = null
@@ -112,7 +116,28 @@ class CastMediaService : Service() {
     return START_NOT_STICKY
   }
 
+  override fun onTaskRemoved(rootIntent: Intent?) {
+    super.onTaskRemoved(rootIntent)
+    CastMediaModule.instance?.emitCommand("stop", null)
+    mainHandler.removeCallbacksAndMessages(null)
+    session?.run {
+      isActive = false
+      release()
+    }
+    session = null
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+      stopForeground(STOP_FOREGROUND_REMOVE)
+    } else {
+      @Suppress("DEPRECATION")
+      stopForeground(true)
+    }
+    val nm = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
+    nm?.cancel(NOTIF_ID)
+    stopSelf()
+  }
+
   override fun onDestroy() {
+    mainHandler.removeCallbacksAndMessages(null)
     if (instance === this) instance = null
     session?.run {
       isActive = false

@@ -1,11 +1,14 @@
 package expo.modules.audiophilecore
 
+import android.app.Activity
+import android.app.Application
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import android.os.Build
+import android.os.Bundle
 import android.os.PowerManager
 import android.provider.Settings
 import expo.modules.kotlin.Promise
@@ -23,6 +26,7 @@ class AudiophileCoreModule : Module() {
   private var usbManager: UsbDacManager? = null
   private var volumeController: HardwareVolumeController? = null
   private var keepAliveManager: OneUiKeepAliveManager? = null
+  private var lifecycleCallbacks: Application.ActivityLifecycleCallbacks? = null
   private var ioExecutor = Executors.newSingleThreadExecutor()
   /** Serializes play / prepareNext / stop so an older play cannot run after a newer one. */
   private val playbackExecutor = Executors.newSingleThreadExecutor { runnable ->
@@ -153,6 +157,56 @@ class AudiophileCoreModule : Module() {
           volumeController?.onPlaybackChanged(false)
           keepAliveManager?.release()
         }
+        AudiophilePlaybackService.onTaskRemovedCleanup = {
+          AudiophilePlaybackService.setVolumeProvider(null)
+          try {
+            volumeController?.onPlaybackThread(0, false)
+          } catch (_: Throwable) {
+            // ignore
+          }
+          try {
+            volumeController?.onPlaybackChanged(false)
+          } catch (_: Throwable) {
+            // ignore
+          }
+          try {
+            volumeController?.deactivate()
+          } catch (_: Throwable) {
+            // ignore
+          }
+          try {
+            keepAliveManager?.release()
+          } catch (_: Throwable) {
+            // ignore
+          }
+          try {
+            usbManager?.disconnect()
+          } catch (_: Throwable) {
+            // ignore
+          }
+          try {
+            SmbLanClient.shutdown()
+          } catch (_: Throwable) {
+            // ignore
+          }
+        }
+        TaskRemovedCleanupService.arm(ctx)
+        val app = ctx.applicationContext as? Application
+        if (app != null && lifecycleCallbacks == null) {
+          val cb = object : Application.ActivityLifecycleCallbacks {
+            override fun onActivityResumed(activity: Activity) {
+              TaskRemovedCleanupService.arm(activity.applicationContext)
+            }
+            override fun onActivityCreated(activity: Activity, savedInstanceState: Bundle?) {}
+            override fun onActivityStarted(activity: Activity) {}
+            override fun onActivityPaused(activity: Activity) {}
+            override fun onActivityStopped(activity: Activity) {}
+            override fun onActivitySaveInstanceState(activity: Activity, outState: Bundle) {}
+            override fun onActivityDestroyed(activity: Activity) {}
+          }
+          app.registerActivityLifecycleCallbacks(cb)
+          lifecycleCallbacks = cb
+        }
 
         NativeAudioCore.playbackThreadListener = { tid, isUsbExclusive ->
           keepAliveManager?.onPlaybackThread(tid, isUsbExclusive)
@@ -208,6 +262,14 @@ class AudiophileCoreModule : Module() {
     }
 
     OnDestroy {
+      try {
+        val app = appContext.reactContext?.applicationContext as? Application
+        lifecycleCallbacks?.let { app?.unregisterActivityLifecycleCallbacks(it) }
+      } catch (_: Throwable) {
+        // ignore
+      }
+      lifecycleCallbacks = null
+      AudiophilePlaybackService.onTaskRemovedCleanup = null
       try {
         keepAliveManager?.release()
       } catch (_: Throwable) {

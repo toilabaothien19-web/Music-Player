@@ -14,8 +14,8 @@
  * makes them relative to the parent element, but Apple's files, and so every
  * file made to look like them, repeat the absolute time on every level.
  */
-import type { LyricBacking, LyricLine, SongLyrics } from '@/api/subsonic';
-import { trimmedWords, type WordMark } from './lyricWords';
+import type { LyricBacking, LyricLine, LyricVoice, SongLyrics } from '@/api/subsonic';
+import { stripVoicePrefix, trimmedWords, type WordMark } from './lyricWords';
 
 const TOKEN_RE =
   /<!--[\s\S]*?-->|<[?!][^>]*>|<(\/?)([A-Za-z_][\w.:-]*)((?:[^>"']|"[^"]*"|'[^']*')*)>|([^<]+)/g;
@@ -61,6 +61,14 @@ export function ttmlTime(value: string | undefined): number | undefined {
   return Math.round(sec * 1000);
 }
 
+function agentToVoice(agent: string | undefined): LyricVoice | undefined {
+  if (!agent) return undefined;
+  const a = agent.trim().toLowerCase();
+  if (a === 'v1') return 'v1';
+  if (/^v(?:[2-9]|\d{2,})$/.test(a)) return 'v2';
+  return undefined;
+}
+
 export function parseTtml(text: string): SongLyrics | null {
   const body = text.search(/<(?:[\w.-]+:)?body[\s>/]/);
   if (body < 0) return null;
@@ -70,8 +78,13 @@ export function parseTtml(text: string): SongLyrics | null {
     raw: string;
     marks: WordMark[];
   }
-  let line: { start?: number; raw: string; marks: WordMark[]; backing: LyricBacking[] } | null =
-    null;
+  let line: {
+    start?: number;
+    raw: string;
+    marks: WordMark[];
+    backing: LyricBacking[];
+    voice?: LyricVoice;
+  } | null = null;
   /**
    * One per open span: whether what is inside it is left out, or collected
    * as the backing vocal it belongs to.
@@ -93,13 +106,24 @@ export function parseTtml(text: string): SongLyrics | null {
     return { start, ...(end !== undefined ? { end } : {}), value, ...(words ? { words } : {}) };
   };
 
-  const finish = (l: { start?: number; raw: string; marks: WordMark[]; backing: LyricBacking[] }) => {
-    const { value, words } = trimmedWords(l.raw, l.marks);
+  const finish = (l: {
+    start?: number;
+    raw: string;
+    marks: WordMark[];
+    backing: LyricBacking[];
+    voice?: LyricVoice;
+  }) => {
+    const trimmed = trimmedWords(l.raw, l.marks);
+    const stripped = stripVoicePrefix(trimmed.value, trimmed.words);
+    const { value, words } = stripped;
     if (!value) return;
+    const voice = l.voice ?? stripped.voice;
     const start = l.start ?? words?.[0].start;
     lines.push({
       ...(start !== undefined ? { start } : {}),
       value,
+      ...(voice ? { voice } : {}),
+      ...(stripped.isBacking ? { isBacking: true } : {}),
       ...(words ? { words } : {}),
       ...(l.backing.length > 0 ? { backing: l.backing } : {}),
       // The first content of a later `div` (a new song part) opens a stanza.
@@ -135,7 +159,13 @@ export function parseTtml(text: string): SongLyrics | null {
         line = null;
         spans = [];
       } else if (!empty) {
-        line = { start: ttmlTime(attr(attrs, 'begin')), raw: '', marks: [], backing: [] };
+        line = {
+          start: ttmlTime(attr(attrs, 'begin')),
+          raw: '',
+          marks: [],
+          backing: [],
+          voice: agentToVoice(attr(attrs, 'agent')),
+        };
       }
     } else if (name === 'span' && line) {
       if (slash) {

@@ -67,7 +67,9 @@ import {
   setAnimatedArtworkFetch,
 } from '@/lib/animatedArtwork';
 import { tg } from '@/i18n';
-import { transcodeTarget } from '@/lib/audioQuality';
+import { resolveTranscodeFormat, transcodeTarget } from '@/lib/audioQuality';
+import { computeReplayGain } from '@/lib/replayGain';
+import { canServeCachedEntry } from '@/lib/songCachePolicy';
 import { episodePlayed, episodeResumeAt } from '@/lib/episodeResume';
 import { hashKey } from '@/lib/localLibrary';
 import { getEpisodeProgress, saveEpisodeProgress } from '@/lib/podcastDb';
@@ -135,6 +137,9 @@ import {
   scoreCandidateSong,
   type MultiSignalContext,
 } from '@/lib/similarity';
+import { stopBeat } from '@/lib/backgroundBeat';
+import { isServerMarkedOffline, statusForServerKey } from '@/lib/playbackFailover';
+import { canonicalServerKey, serverProfileKey } from '@/lib/profileIdentity';
 import { useLastPlayed } from './lastPlayed';
 import { useLibraryMirror } from './libraryMirror';
 import { offLocalNetwork, useNetworkType } from './networkType';
@@ -145,7 +150,7 @@ import { useSavedQueues } from './savedQueues';
 import { isIncognito } from './incognito';
 import { ratingsReady, songsToShuffle, songWanted } from './ratings';
 import { activeArtworkEndpoint, scrobbleThresholdSec, useSettings, type TranscodeFormat } from './settings';
-import { cachedUriFor, cacheKeyFor, useSongCache } from './songCache';
+import { cachedEntryFor, cachedUriFor, cacheKeyFor, useSongCache } from './songCache';
 import { useSourceFilter } from './sourceFilter';
 import { useToast } from './toast';
 import {
@@ -371,6 +376,89 @@ function reportPlaybackFailure(
   });
 }
 
+// ── Cross-source playback failover ──────────────────────────────────────────
+// When a track's home server is marked offline or fails with a network/timeout/
+// source error (and no local cache/download exists), transparently stream the
+// matching track from another enabled & synced online server without mutating
+// the original queue entry.
+let failoverOverride: {
+  queueSongKey: string;
+  replacement: Song;
+  fromLabel: string;
+  toLabel: string;
+} | null = null;
+const failedServerKeysByTrack = new Map<string, Set<string>>();
+
+function failoverTrackKey(song: Song): string {
+  return `${song._serverKey ?? ''}:${song.id}`;
+}
+
+function clearFailoverForOtherTrack(song: Song): void {
+  if (failoverOverride && failoverOverride.queueSongKey !== failoverTrackKey(song)) {
+    failoverOverride = null;
+  }
+}
+
+function effectiveSongForPlayback(song: Song): Song {
+  if (failoverOverride && failoverOverride.queueSongKey === failoverTrackKey(song)) {
+    return failoverOverride.replacement;
+  }
+  return song;
+}
+
+function serverLabelForKey(key: string): string {
+  if (!key) return 'unknown';
+  const row = statusForServerKey(useLibraryMirror.getState().serverStatus, key, canonicalServerKey);
+  return row?.name || key;
+}
+
+async function tryResolveCrossSourceFailover(
+  song: Song,
+  reason: 'offline_status' | 'stream_error',
+): Promise<Song | null> {
+  // Always prefer local downloads / song-cache first.
+  if (localSourceFor(song) || song.url) return null;
+  const authState = useAuthStore.getState();
+  if (authState.offline || authState.getActiveServerAuths().length <= 1) return null;
+
+  const originKey = song._serverKey ?? (authState.auth ? serverProfileKey(authState.auth) : '');
+  if (!originKey) return null;
+  const statuses = useLibraryMirror.getState().serverStatus;
+  if (
+    reason === 'offline_status' &&
+    !isServerMarkedOffline(statuses, originKey, canonicalServerKey)
+  ) {
+    return null;
+  }
+
+  const trackKey = failoverTrackKey(song);
+  let tried = failedServerKeysByTrack.get(trackKey);
+  if (!tried) {
+    tried = new Set<string>();
+    failedServerKeysByTrack.set(trackKey, tried);
+  }
+  const activeKey =
+    failoverOverride && failoverOverride.queueSongKey === trackKey
+      ? failoverOverride.replacement._serverKey ?? originKey
+      : originKey;
+  tried.add(canonicalServerKey(originKey));
+  tried.add(canonicalServerKey(activeKey));
+
+  const match = await useLibraryMirror.getState().findOnlineFailoverSong(song, [...tried]);
+  if (!match) return null;
+
+  const fromLabel = serverLabelForKey(activeKey);
+  failoverOverride = {
+    queueSongKey: trackKey,
+    replacement: match.song,
+    fromLabel,
+    toLabel: match.sourceLabel,
+  };
+  tried.add(canonicalServerKey(match.serverKey));
+  appendPlaybackLog(`[failover] Switched stream from ${fromLabel} to ${match.sourceLabel}`);
+  return match.song;
+}
+
 function startLoadWatch(token: number, songId: string, engineLabel: string): void {
   clearLoadWatch();
   loadWatchTimer = setTimeout(() => {
@@ -384,11 +472,19 @@ function startLoadWatch(token: number, songId: string, engineLabel: string): voi
       if (audiophileActive) {
         haltAudiophileEngine();
       }
-      reportPlaybackFailure(
-        'TIMEOUT',
-        'No audio frames received within 15s (stuck at 0:00)',
-        engineLabel,
-      );
+      const savedPos = Math.max(0, st.positionSec);
+      void tryResolveCrossSourceFailover(cur, 'stream_error').then((switched) => {
+        if (token !== loadToken) return;
+        if (switched) {
+          void loadIndex(st.index, true, savedPos);
+          return;
+        }
+        reportPlaybackFailure(
+          'TIMEOUT',
+          'No audio frames received within 15s (stuck at 0:00)',
+          engineLabel,
+        );
+      });
     }
   }, LOAD_WATCH_MS);
 }
@@ -397,10 +493,11 @@ function rawStreamUriFor(song: Song): { uri: string; headers: Record<string, str
   const local = localSourceFor(song);
   if (local) return { uri: local, headers: getLanHeaders(local) };
   if (song.url) return { uri: song.url, headers: { 'User-Agent': CLIENT_NAME, ...getLanHeaders(song.url) } };
-  const auth = playbackAuth(song);
+  const target = effectiveSongForPlayback(song);
+  const auth = playbackAuth(target);
   if (!auth) return null;
   // Always request untranscoded original stream (maxBitRate = 0, format = 'raw')
-  const uri = streamUrl(auth, song.id, 0, 0, 'raw');
+  const uri = streamUrl(auth, target.id, 0, 0, 'raw');
   const headers = streamHeaders(auth);
   return { uri, headers };
 }
@@ -412,13 +509,16 @@ function shouldUseAudiophileEngine(): boolean {
 function syncAudiophileReplayGain(song: Song | null | undefined) {
   if (!audiophileNative || !audiophileActive) return;
   const settings = useSettings.getState();
-  const rg = song?.replayGain;
-  let trackDb = 0;
-  if (settings.replayGain !== 'off' && rg) {
-    trackDb = rg.trackGain ?? rg.albumGain ?? 0;
-  }
+  const st = usePlayerStore.getState();
+  const rg = computeReplayGain({
+    mode: settings.replayGain,
+    preampDb: settings.replayGainPreampDb,
+    song,
+    sourceHref: st.sourceHref,
+    shuffle: st.shuffle,
+  });
   try {
-    audiophileNative.setReplayGain(trackDb, settings.replayGainPreampDb);
+    audiophileNative.setReplayGain(rg.trackDb, rg.preampDb);
   } catch {
     // ignore
   }
@@ -487,7 +587,13 @@ registerAudiophilePlayerHandlers({
         posSec = pendingSeek.sec;
       }
     }
-    const durSec = e.durationMs > 0 ? e.durationMs / 1000 : usePlayerStore.getState().durationSec;
+    const stNow = usePlayerStore.getState();
+    const curSong = stNow.queue[stNow.index];
+    const durSec = plausibleDuration(
+      e.durationMs > 0 ? e.durationMs / 1000 : undefined,
+      stNow.durationSec,
+      curSong?.duration,
+    );
     if (e.isPlaying) clearLoadWatch();
     usePlayerStore.setState({
       isPlaying: e.isPlaying,
@@ -543,6 +649,26 @@ registerAudiophilePlayerHandlers({
   onError: (e) => {
     if (!audiophileEventIsCurrent(e.playSeq)) return;
     if (e.code === 'SUPERSEDED') return;
+    const st = usePlayerStore.getState();
+    const cur = st.queue[st.index];
+    if (
+      cur &&
+      !localSourceFor(cur) &&
+      !cur.url &&
+      (isHardStreamError(e.code) || isStreamDrop(e.message))
+    ) {
+      const savedPos = Math.max(0, st.positionSec);
+      const tokenAtErr = loadToken;
+      void tryResolveCrossSourceFailover(cur, 'stream_error').then((switched) => {
+        if (tokenAtErr !== loadToken) return;
+        if (switched) {
+          void loadIndex(st.index, true, savedPos);
+          return;
+        }
+        reportPlaybackFailure(e.code, e.message, 'audiophile-core');
+      });
+      return;
+    }
     reportPlaybackFailure(e.code, e.message, 'audiophile-core');
   },
   onDacDetached: () => {
@@ -571,8 +697,38 @@ registerAudiophilePlayerHandlers({
     }
   },
   onTransport: (e) => {
-    if (!audiophileActive) return;
     const action = e.action || '';
+    if (action === 'task_removed') {
+      clearLoadWatch();
+      clearErrorRetry();
+      stopBgRetry();
+      clearResumeWatch();
+      saveQueueLocal(true);
+      stopAudiophileNow();
+      for (const p of players) {
+        if (!p) continue;
+        try {
+          p.pause();
+        } catch {
+          // ignore
+        }
+        try {
+          p.clearNextSource();
+        } catch {
+          // ignore
+        }
+        try {
+          p.clearLockScreenControls();
+        } catch {
+          // ignore
+        }
+      }
+      lockOwner = null;
+      stopBeat();
+      usePlayerStore.setState({ isPlaying: false, isBuffering: false });
+      return;
+    }
+    if (!audiophileActive) return;
     const now = Date.now();
     if (action !== 'seek' && action === lastTransport.action && now - lastTransport.at < 350) return;
     lastTransport = { action, at: now };
@@ -714,7 +870,10 @@ function effectiveMaxBitRate(): number {
 /** Codec to transcode to, by network, like the bitrate above it. */
 function effectiveStreamFormat(): TranscodeFormat {
   const s = useSettings.getState();
-  return useNetworkType.getState().cellular ? s.streamFormatCellular : s.streamFormat;
+  const cellular = useNetworkType.getState().cellular;
+  const maxBitRate = cellular ? s.maxBitRateCellular : s.maxBitRate;
+  const format = cellular ? s.streamFormatCellular : s.streamFormat;
+  return resolveTranscodeFormat(maxBitRate, format, cellular) as TranscodeFormat;
 }
 
 /**
@@ -785,15 +944,17 @@ export function localSourceFor(song: Song): string | undefined {
  * to the original. `always` is for when there is no stream to compare with.
  */
 function cachedSourceFor(song: Song, always: boolean): string | undefined {
-  const cachedUri = cachedUriFor(song);
-  const cached = cachedUri
-    ? Object.values(useSongCache.getState().entries).find((e) => e.uri === cachedUri)
-    : undefined;
+  const cached = cachedEntryFor(song);
   if (!cached) return undefined;
-  if (always || !cached.bitRate) return cached.uri;
-  if (audiophileActive || shouldUseAudiophileEngine()) return undefined;
   const { bitRate } = streamTargetFor(song);
-  return bitRate > 0 && cached.bitRate >= bitRate ? cached.uri : undefined;
+  return canServeCachedEntry(
+    cached,
+    bitRate,
+    always,
+    audiophileActive || shouldUseAudiophileEngine(),
+  )
+    ? cached.uri
+    : undefined;
 }
 
 function sourceFor(song: Song, timeOffsetSec = 0): AudioSource {
@@ -838,10 +999,11 @@ function sourceFor(song: Song, timeOffsetSec = 0): AudioSource {
       ? 'player · streamed although downloaded'
       : 'player · streamed, nothing downloaded',
   );
-  const auth = playbackAuth(song) ?? useAuthStore.getState().auth!;
-  const { bitRate, format } = streamTargetFor(song);
+  const target = effectiveSongForPlayback(song);
+  const auth = playbackAuth(target) ?? useAuthStore.getState().auth!;
+  const { bitRate, format } = streamTargetFor(target);
   return {
-    uri: streamUrl(auth, song.id, bitRate, timeOffsetSec, format),
+    uri: streamUrl(auth, target.id, bitRate, timeOffsetSec, format),
     metadata,
     mediaId,
     preferPreciseTiming,
@@ -1613,6 +1775,11 @@ async function loadIndex(
       : song.id === asked?.id
         ? resumeSec
         : 0;
+  clearFailoverForOtherTrack(song);
+  if (!localSourceFor(song) && !song.url && !failoverOverride) {
+    await tryResolveCrossSourceFailover(song, 'offline_status');
+    if (token !== loadToken) return true;
+  }
   if (shouldUseAudiophileEngine() && audiophileNative) {
     const raw = rawStreamUriFor(song);
     if (raw) {
@@ -1641,6 +1808,16 @@ async function loadIndex(
         onTrackChanged(song);
         if (!bootQuiet) scheduleNextSource();
         return true;
+      }
+      if (
+        !localSourceFor(song) &&
+        !song.url &&
+        (isHardStreamError(res.code) || isStreamDrop(res.error ?? ''))
+      ) {
+        const switched = await tryResolveCrossSourceFailover(song, 'stream_error');
+        if (switched && token === loadToken) {
+          return loadIndex(index, autoplay, startSec);
+        }
       }
       const mode = useAudiophile.getState().outputMode;
       if (isHardStreamError(res.code) || mode !== 'auto') {
@@ -3020,26 +3197,14 @@ useSettings.subscribe((s) => {
 /** Linear ReplayGain factor for a song according to the setting mode. */
 function gainFactor(song: Song | null | undefined): number {
   const settings = useSettings.getState();
-  let mode = settings.replayGain;
-  const rg = song?.replayGain;
-  if (mode === 'off' || !rg) return 1;
-  if (mode === 'auto') {
-    // Like Spotify: whole album without shuffle → album gain (preserves
-    // its internal dynamics); playlists, favorites or shuffle → per track.
-    const st = usePlayerStore.getState();
-    mode = st.sourceHref?.startsWith('/album/') && !st.shuffle ? 'album' : 'track';
-  }
-  // Album mode without album gain (or vice versa): use whatever is available.
-  const gain = mode === 'album' ? (rg.albumGain ?? rg.trackGain) : (rg.trackGain ?? rg.albumGain);
-  if (typeof gain !== 'number' || !Number.isFinite(gain)) return 1;
-  // The pre-amp rides on top of the tag: it moves the target loudness the whole
-  // library normalizes to, which is the point of having one (#93).
-  let f = Math.pow(10, (gain + settings.replayGainPreampDb) / 20);
-  // With positive gain, don't exceed the file's peak (prevents clipping).
-  const peak = mode === 'album' ? (rg.albumPeak ?? rg.trackPeak) : (rg.trackPeak ?? rg.albumPeak);
-  if (typeof peak === 'number' && peak > 0) f = Math.min(f, 1 / peak);
-  // Safety clamp for wild tags.
-  return Math.min(Math.max(f, 0.05), 4);
+  const st = usePlayerStore.getState();
+  return computeReplayGain({
+    mode: settings.replayGain,
+    preampDb: settings.replayGainPreampDb,
+    song,
+    sourceHref: st.sourceHref,
+    shuffle: st.shuffle,
+  }).linearFactor;
 }
 
 /** Effective volume (user × ReplayGain) for the given song. */
@@ -3840,16 +4005,40 @@ function onPlaybackError(message: string, wasPlaying: boolean): void {
     }
   }
   const songId = song.id;
-  errorRetryTimer = setTimeout(() => {
-    errorRetryTimer = null;
-    // Sound came back on its own: don't tear the stream down to resume it.
-    if (!playerFailed) return;
+  const startDelayedRetry = () => {
     const now = usePlayerStore.getState();
     if (now.queue[now.index]?.id !== songId) return;
-    void reloadCurrent(resumePos, wasPlaying).then((loaded) => {
-      if (!loaded) waitForNetwork(songId);
+    if (!playerFailed || errorRetryTimer) return;
+    errorRetryTimer = setTimeout(() => {
+      errorRetryTimer = null;
+      // Sound came back on its own: don't tear the stream down to resume it.
+      if (!playerFailed) return;
+      const cur = usePlayerStore.getState();
+      if (cur.queue[cur.index]?.id !== songId) return;
+      void reloadCurrent(resumePos, wasPlaying).then((loaded) => {
+        if (!loaded) waitForNetwork(songId);
+      });
+    }, delay);
+  };
+
+  if (isStreamDrop(message) && playingStream && !song.url) {
+    const tokenAtErr = loadToken;
+    void tryResolveCrossSourceFailover(song, 'stream_error').then((switched) => {
+      if (tokenAtErr !== loadToken) return;
+      if (switched) {
+        errorAttempts = 0;
+        clearErrorRetry();
+        void reloadCurrent(resumePos, wasPlaying).then((loaded) => {
+          if (!loaded) waitForNetwork(songId);
+        });
+        return;
+      }
+      startDelayedRetry();
     });
-  }, delay);
+    return;
+  }
+
+  startDelayedRetry();
 }
 
 /**
@@ -4007,8 +4196,16 @@ let lastBgPositionPush = 0;
  * lasts is that, and the server's figure is kept instead.
  */
 function plausibleDuration(native: number | undefined, fallback: number, known?: number): number {
-  if (!native || !(native > 0)) return fallback;
-  if (known && known > 0 && native < known * 0.5) return known;
+  const safeFallback =
+    fallback > 0 && Number.isFinite(fallback)
+      ? fallback
+      : known && known > 0 && Number.isFinite(known)
+        ? known
+        : 0;
+  if (!native || !Number.isFinite(native) || native <= 0) return safeFallback;
+  if (known && known > 0 && Number.isFinite(known) && (native < known * 0.5 || native > known * 2.5)) {
+    return known;
+  }
   return native;
 }
 
@@ -6118,6 +6315,12 @@ export const usePlayerStore = create<PlayerState>((set, get) => ({
     } else {
       set({ shuffle: false, queueDealt: false, originalQueue: null, queuedCount: 0 });
     }
+    const activeSong = currentSong(get());
+    syncAudiophileReplayGain(activeSong);
+    if (!fadingOut && !pauseFadeTimer) {
+      const p = activePlayer();
+      if (p) p.volume = effectiveVolume(activeSong);
+    }
     scheduleSync();
   },
 
@@ -6357,6 +6560,8 @@ export const usePlayerStore = create<PlayerState>((set, get) => ({
   reset: async (forProfile = false) => {
     get().cancelSleepTimer();
     clearPlayedHere();
+    failoverOverride = null;
+    failedServerKeysByTrack.clear();
     autoplayFetchedFor = null;
     autoplayRound = null;
     artistFill = null;

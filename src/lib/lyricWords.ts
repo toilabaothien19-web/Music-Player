@@ -5,7 +5,175 @@
  * TTML and enhanced LRC a timestamp in the middle of the text. What they all
  * come down to is where in the line each word starts, and when.
  */
-import type { LyricBacking, LyricLine, LyricWord, SongLyrics } from '@/api/subsonic';
+import type { LyricBacking, LyricLine, LyricVoice, LyricWord, SongLyrics } from '@/api/subsonic';
+
+const BG_WRAP_OPEN_RE = /^\s*\[bg:\s*/i;
+const BG_WRAP_CLOSE_RE = /\s*\]\s*$/;
+const BG_PREFIX_RE = /^\s*bg:\s*/i;
+const V1_PREFIX_RE = /^\s*v1:\s*/i;
+const V2_PREFIX_RE = /^\s*v(?:[2-9]|\d{2,}):\s*/i;
+
+/**
+ * Strips leading duet/backing voice prefixes (`v1:`, `v2:`/`v3:`..., `bg:`,
+ * `[bg: ...]`) from a lyric line while preserving exact word-by-word timestamps.
+ */
+export function stripVoicePrefix(
+  raw: string,
+  words?: LyricWord[],
+): { value: string; words?: LyricWord[]; voice?: LyricVoice; isBacking?: boolean } {
+  let text = raw;
+  let voice: LyricVoice | undefined;
+  let isBacking = false;
+  let stripLead = 0;
+  let stripTrail = 0;
+
+  for (;;) {
+    let matched = false;
+    const bgWrap = text.match(BG_WRAP_OPEN_RE);
+    if (bgWrap && BG_WRAP_CLOSE_RE.test(text.slice(bgWrap[0].length))) {
+      const closeMatch = text.match(BG_WRAP_CLOSE_RE);
+      const closeLen = closeMatch ? closeMatch[0].length : 0;
+      const openLen = bgWrap[0].length;
+      text = text.slice(openLen, text.length - closeLen);
+      stripLead += openLen;
+      stripTrail += closeLen;
+      isBacking = true;
+      matched = true;
+      continue;
+    }
+    const bg = text.match(BG_PREFIX_RE);
+    if (bg) {
+      text = text.slice(bg[0].length);
+      stripLead += bg[0].length;
+      isBacking = true;
+      matched = true;
+      continue;
+    }
+    const v1 = text.match(V1_PREFIX_RE);
+    if (v1) {
+      text = text.slice(v1[0].length);
+      stripLead += v1[0].length;
+      voice ??= 'v1';
+      matched = true;
+      continue;
+    }
+    const v2 = text.match(V2_PREFIX_RE);
+    if (v2) {
+      text = text.slice(v2[0].length);
+      stripLead += v2[0].length;
+      voice ??= 'v2';
+      matched = true;
+      continue;
+    }
+    if (!matched) break;
+  }
+
+  if (!voice && !isBacking) {
+    return words ? { value: raw, words } : { value: raw };
+  }
+
+  const trimmedLeadExtra = text.length - text.trimStart().length;
+  const trimmedTrailExtra = text.length - text.trimEnd().length;
+  const value = text.trim();
+  const totalLead = stripLead + trimmedLeadExtra;
+  const totalTrail = stripTrail + trimmedTrailExtra;
+
+  let nextWords = words;
+  if (words && words.length > 0 && (totalLead > 0 || totalTrail > 0)) {
+    let remLead = totalLead;
+    const sliced: LyricWord[] = [];
+    for (const w of words) {
+      if (remLead >= w.value.length) {
+        remLead -= w.value.length;
+        continue;
+      }
+      const nextVal = remLead > 0 ? w.value.slice(remLead) : w.value;
+      remLead = 0;
+      sliced.push(nextVal === w.value ? w : { ...w, value: nextVal });
+    }
+    let remTrail = totalTrail;
+    while (remTrail > 0 && sliced.length > 0) {
+      const last = sliced[sliced.length - 1];
+      if (remTrail >= last.value.length) {
+        remTrail -= last.value.length;
+        sliced.pop();
+      } else {
+        sliced[sliced.length - 1] = {
+          ...last,
+          value: last.value.slice(0, last.value.length - remTrail),
+        };
+        remTrail = 0;
+      }
+    }
+    if (sliced.length > 0) {
+      const firstTrimmed = sliced[0].value.trimStart();
+      if (firstTrimmed !== sliced[0].value) {
+        sliced[0] = { ...sliced[0], value: firstTrimmed };
+      }
+      const lastIdx = sliced.length - 1;
+      const lastTrimmed = sliced[lastIdx].value.trimEnd();
+      if (lastTrimmed !== sliced[lastIdx].value) {
+        sliced[lastIdx] = { ...sliced[lastIdx], value: lastTrimmed };
+      }
+      const filtered = sliced.filter((w) => w.value.length > 0);
+      nextWords = filtered.length > 0 ? filtered : undefined;
+    } else {
+      nextWords = undefined;
+    }
+  }
+
+  return {
+    value,
+    ...(nextWords ? { words: nextWords } : {}),
+    ...(voice ? { voice } : {}),
+    ...(isBacking ? { isBacking: true } : {}),
+  };
+}
+
+/** Normalizes voice/backing prefixes on a single `LyricLine` (and its `translation`). */
+export function normalizeLyricLine(line: LyricLine): LyricLine {
+  const stripped = stripVoicePrefix(line.value, line.words);
+  const voice = line.voice ?? stripped.voice;
+  const isBacking = line.isBacking || stripped.isBacking;
+  const nextTranslation = line.translation
+    ? stripVoicePrefix(line.translation).value
+    : undefined;
+  const changed =
+    stripped.value !== line.value ||
+    stripped.words !== line.words ||
+    voice !== line.voice ||
+    !!isBacking !== !!line.isBacking ||
+    nextTranslation !== line.translation;
+  if (!changed) return line;
+  return {
+    ...line,
+    value: stripped.value,
+    ...(stripped.words ? { words: stripped.words } : { words: undefined }),
+    ...(voice ? { voice } : {}),
+    ...(isBacking ? { isBacking: true } : {}),
+    ...(nextTranslation !== undefined ? { translation: nextTranslation } : {}),
+  };
+}
+
+/** Strips voice/backing prefixes across every line of a `SongLyrics` object. */
+export function normalizeLyricVoices(lyrics: SongLyrics): SongLyrics {
+  return {
+    ...lyrics,
+    lines: lyrics.lines.map(normalizeLyricLine),
+  };
+}
+
+/** True only when the song contains both `v1` and `v2` voices (Apple Music-style duet). */
+export function hasDuetVoices(lines: readonly LyricLine[]): boolean {
+  let seenV1 = false;
+  let seenV2 = false;
+  for (const line of lines) {
+    if (line.voice === 'v1') seenV1 = true;
+    else if (line.voice === 'v2') seenV2 = true;
+    if (seenV1 && seenV2) return true;
+  }
+  return false;
+}
 
 /** Where a word starts in its line (a string index) and when it is sung. */
 export interface WordMark {
@@ -233,7 +401,7 @@ export function structuredSongLyrics(pick: ServerStructuredLyrics): SongLyrics |
       const seg = backingFromCue(extra, offset);
       if (seg) backing.push(seg);
     }
-    return {
+    return normalizeLyricLine({
       // The cue line's own text when it has words, since they are cut out of
       // it, and `line` may carry the backing vocals alongside.
       value: words && text ? text : (ln.value ?? ''),
@@ -242,7 +410,7 @@ export function structuredSongLyrics(pick: ServerStructuredLyrics): SongLyrics |
         : {}),
       ...(words ? { words } : {}),
       ...(backing.length > 0 ? { backing } : {}),
-    };
+    });
   });
   return { synced, lines: synced ? inTimeOrder(lines) : lines };
 }

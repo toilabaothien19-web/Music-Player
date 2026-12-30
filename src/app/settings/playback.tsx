@@ -32,6 +32,7 @@ import {
 import { useLocalProfile } from '@/hooks/useLocalProfile';
 import { useT } from '@/i18n';
 import { useAuthStore } from '@/store/auth';
+import { useAudiophile } from '@/store/audiophile';
 import { useTheme } from '@/theme';
 import {
   BITRATE_OPTIONS,
@@ -52,6 +53,9 @@ export default function PlaybackSettings() {
   const offline = useAuthStore((s) => s.offline);
   const serverType = useAuthStore((s) => s.auth?.serverType);
   const local = useLocalProfile();
+  const audiophileAvailable = useAudiophile((s) => s.nativeAvailable);
+  const audiophileBitPerfect = useAudiophile((s) => s.bitPerfect);
+  const rgBypassed = Platform.OS === 'android' && audiophileAvailable && audiophileBitPerfect;
   const maxBitRate = useSettings((s) => s.maxBitRate);
   const setMaxBitRate = useSettings((s) => s.setMaxBitRate);
   const maxBitRateCellular = useSettings((s) => s.maxBitRateCellular);
@@ -230,7 +234,7 @@ export default function PlaybackSettings() {
                   label={t('Streaming codec (mobile data)')}
                   description={
                     maxBitRateCellular > 0
-                      ? t('Your server must support it.')
+                      ? t('Defaults to Opus on mobile data. Opus 192–256 kbps is recommended on 4G/5G for reliable seeking and duration.')
                       : t('At “Original” quality nothing is converted.')
                   }
                   options={codecOptions}
@@ -272,7 +276,11 @@ export default function PlaybackSettings() {
           />
           <SelectList
             label={t('Normalize volume')}
-            description={t("Uses your files' ReplayGain tags.")}
+            description={
+              rgBypassed
+                ? t('Bypassed by Bit-Perfect mode. Turn off Bit-Perfect in Audio Engine to apply ReplayGain.')
+                : t("Uses your files' ReplayGain tags.")
+            }
             options={[
               { value: 'off', label: t('Off') },
               { value: 'auto', label: t('Automatic') },

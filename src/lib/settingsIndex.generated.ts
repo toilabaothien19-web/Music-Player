@@ -1670,6 +1670,14 @@ export const SETTINGS_INDEX: SettingEntry[] = [
     ]
   },
   {
+    "label": "Show Japanese Romaji",
+    "screen": "player",
+    "root": "player",
+    "path": [
+      "Player"
+    ]
+  },
+  {
     "label": "Blur inactive lyrics",
     "screen": "player",
     "root": "player",

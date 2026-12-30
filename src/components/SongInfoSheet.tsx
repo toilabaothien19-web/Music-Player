@@ -21,7 +21,7 @@ import { useT } from '@/i18n';
 import { stationOf } from '@/lib/stationLook';
 import { albumHref } from '@/lib/albumHref';
 import { artistTargets } from '@/lib/artistNav';
-import { qualityLabel, sampleLabel, transcodeTarget } from '@/lib/audioQuality';
+import { qualityLabel, resolveTranscodeFormat, sampleLabel, transcodeTarget } from '@/lib/audioQuality';
 import { formatBytes, formatDuration } from '@/lib/format';
 import { pushOrReplace } from '@/lib/pushOrReplace';
 import { useDownloads } from '@/store/downloads';
@@ -85,7 +85,8 @@ export function SongInfoSheet() {
   const [atTop, setAtTop] = useState(true);
   const cellular = useNetworkType((s) => s.cellular);
   const maxBitRate = useSettings((s) => (cellular ? s.maxBitRateCellular : s.maxBitRate));
-  const streamFormat = useSettings((s) => (cellular ? s.streamFormatCellular : s.streamFormat));
+  const rawFormat = useSettings((s) => (cellular ? s.streamFormatCellular : s.streamFormat));
+  const streamFormat = resolveTranscodeFormat(maxBitRate, rawFormat, cellular);
   const losslessOnly = useSettings((s) => s.streamLosslessOnly);
   const dlUri = useDownloads((s) => (song ? s.files[song.id] : undefined));
   const dlBitRate = useDownloads((s) => (song ? s.dlBitRates[song.id] : undefined));

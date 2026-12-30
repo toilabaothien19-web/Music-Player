@@ -31,6 +31,7 @@ import {
   mirrorCoversInfo,
   type CoverWant,
 } from '@/lib/mirrorCovers';
+import { findFailoverMatch, isServerSyncedOnline } from '@/lib/playbackFailover';
 import { canonicalServerKey, sameServerKey, serverProfileKey } from '@/lib/profileIdentity';
 import { serverName } from '@/lib/serverLogo';
 import { primaryUrl } from '@/lib/serverUrls';
@@ -303,6 +304,15 @@ interface MirrorState {
   getUnifiedAlbums: (sourceFilter?: string) => Promise<Album[]>;
   getUnifiedArtists: (sourceFilter?: string) => Promise<Artist[]>;
   getUnifiedPlaylists: (sourceFilter?: string) => Promise<Playlist[]>;
+  findOnlineFailoverSong: (
+    song: Song,
+    excludeServerKeys?: string[],
+  ) => Promise<{
+    song: Song;
+    serverKey: string;
+    sourceLabel: string;
+    matchedBy: 'id' | 'metadata';
+  } | null>;
   saveStarred: (s: Starred) => void;
   savePlaylists: (list: Playlist[]) => void;
   savePlaylistDetail: (id: string, playlist: Playlist, songs: Song[]) => void;
@@ -629,6 +639,47 @@ export const useLibraryMirror = create<MirrorState>((set, get) => ({
       }
     }
     return out;
+  },
+
+  findOnlineFailoverSong: async (song, excludeServerKeys = []) => {
+    const authState = useAuthStore.getState();
+    const activeAuths = authState.getActiveServerAuths();
+    if (activeAuths.length <= 1) return null;
+
+    const statuses = get().serverStatus;
+    const excluded = new Set<string>();
+    const originKey = song._serverKey ?? (authState.auth ? serverProfileKey(authState.auth) : '');
+    if (originKey) excluded.add(canonicalServerKey(originKey));
+    for (const k of excludeServerKeys) {
+      if (k) excluded.add(canonicalServerKey(k));
+    }
+
+    const candidates: { serverKey: string; label: string; songs: Song[] }[] = [];
+    for (const a of activeAuths) {
+      const key = serverProfileKey(a);
+      if (!isServerSyncedOnline(statuses, key, canonicalServerKey, excluded)) continue;
+      const target = pathsFor(a);
+      try {
+        const songs = await Db.allSongs(target.dir, target.profile);
+        if (songs.length === 0) continue;
+        const label =
+          statuses[key]?.name ?? `${serverName(a.serverType)} · ${a.username}`;
+        candidates.push({ serverKey: key, label, songs });
+      } catch {
+        // Ignore a single unreadable mirror and keep scanning remaining synced sources.
+      }
+    }
+    if (candidates.length === 0) return null;
+
+    const match = findFailoverMatch(song, candidates, excluded, canonicalServerKey);
+    if (!match) return null;
+    const bucket = candidates.find((c) => c.serverKey === match.serverKey);
+    return {
+      song: { ...match.song, _serverKey: match.serverKey },
+      serverKey: match.serverKey,
+      sourceLabel: bucket?.label ?? match.serverKey,
+      matchedBy: match.matchedBy,
+    };
   },
 
   saveStarred: (starred) => {

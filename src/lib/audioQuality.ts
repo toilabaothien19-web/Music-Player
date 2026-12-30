@@ -86,6 +86,22 @@ export function transcodeTarget(
   return { bitRate, format };
 }
 
+/**
+ * Picks the effective transcode codec for the current network.
+ * On cellular with a bitrate cap and no explicit codec (`''`), defaults to
+ * `'opus'` to avoid MP3 VBR/missing-Xing duration and seeking issues on
+ * Navidrome while preserving explicit user choices (`'mp3'`, `'aac'`).
+ */
+export function resolveTranscodeFormat(
+  maxBitRate: number,
+  format: string,
+  cellular: boolean,
+): string {
+  if (maxBitRate <= 0) return '';
+  if (format) return format;
+  return cellular ? 'opus' : '';
+}
+
 /** What a Cast device plays by itself, by extension. */
 const CAST_PLAYS = new Set(['mp3', 'flac', 'ogg', 'oga', 'opus', 'aac', 'm4a', 'mp4', 'm4b', 'wav', 'wave', 'webm']);
 

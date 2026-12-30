@@ -20,6 +20,17 @@ export const WORD_SWEEP_EDGE_FRACTION = 0.12;
 /** Peak scale of the syllable bounce: 1 -> 1.05 -> 1. */
 export const WORD_BOUNCE_SCALE = 0.04;
 
+/** Active lyric row scale delta (1.0 -> 1.05) used on Android without live blur. */
+export const LYRICS_ACTIVE_SCALE_DELTA = 0.05;
+
+/** Spring configuration for fluid UI-thread auto-scroll on lyric transitions. */
+export const LYRICS_SCROLL_SPRING = {
+  damping: 26,
+  stiffness: 170,
+  mass: 0.9,
+  overshootClamping: true,
+} as const;
+
 /**
  * Primuse's depth model, calibrated for Android's stronger Gaussian filter.
  * Keeping the first step subtle prevents a newly completed line from looking
