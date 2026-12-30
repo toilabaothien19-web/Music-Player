@@ -1588,7 +1588,7 @@ impl AudioEngine {
     pub fn play_test_tone(&self, enabled: bool) -> Result<(), String> {
         self.stop_threads();
         if !enabled {
-            if let Ok(mut g) = self.inner.lock() {
+            if let Ok(g) = self.inner.lock() {
                 g.test_tone_enabled.store(false, Ordering::SeqCst);
             }
             return Ok(());

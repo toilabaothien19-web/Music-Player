@@ -1460,7 +1460,7 @@ impl AudioSink for UsbExclusiveSink {
             "fixed_100" | "digital" => 0.0,
             _ => db.clamp(-127.0, 0.0),
         };
-        if self.detached {
+        if self.detached || self.active_alt.is_none() {
             return Ok(());
         }
         let Some(fu) = self.descriptor.primary_volume_feature_unit() else {
@@ -1507,6 +1507,7 @@ impl AudioSink for UsbExclusiveSink {
 
     fn close(&mut self) {
         let _ = self.set_mute(true);
+        self.muted = true;
         self.clear_pending_buffers();
         self.discard_all_urbs();
         if let Some(alt) = self.active_alt.take() {

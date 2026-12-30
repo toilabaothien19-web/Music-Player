@@ -1079,7 +1079,7 @@ impl SignalStats {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct DspConfig {
     pub bit_perfect: bool,
     pub peq_enabled: bool,
@@ -1154,7 +1154,11 @@ pub struct DspPipeline {
     loaded_ir_path: String,
     skip_silence: SkipSilenceProcessor,
     speed_proc: PlaybackSpeedProcessor,
+    reset_fade_pos: usize,
+    reset_fade_total: usize,
 }
+
+const RESET_FADE_MS: f64 = 9.0;
 
 impl DspPipeline {
     pub fn new(config: DspConfig, sample_rate: u32, channels: usize) -> Self {
@@ -1188,14 +1192,24 @@ impl DspPipeline {
             dither: TpdfDither::default(),
             gain_left: 1.0,
             gain_right: 1.0,
+            reset_fade_pos: 0,
+            reset_fade_total: 0,
         };
-        p.rebuild();
+        p.rebuild(true);
         p
     }
 
     pub fn update_config(&mut self, config: DspConfig) {
+        if self.config == config {
+            return;
+        }
+        let filters_changed = self.config.peq_enabled != config.peq_enabled
+            || self.config.peq_filters != config.peq_filters;
         self.config = config;
-        self.rebuild();
+        self.rebuild(filters_changed);
+        if filters_changed && !self.config.bit_perfect {
+            self.arm_reset_fade();
+        }
     }
 
     pub fn set_format(&mut self, sample_rate: u32, channels: usize) {
@@ -1204,7 +1218,7 @@ impl DspPipeline {
         if (self.sample_rate - sr).abs() > 0.5 || self.channels != ch {
             self.sample_rate = sr;
             self.channels = ch;
-            self.rebuild();
+            self.rebuild(true);
         }
     }
 
@@ -1220,19 +1234,29 @@ impl DspPipeline {
         }
     }
 
-    fn rebuild(&mut self) {
-        self.biquads.clear();
-        if self.config.peq_enabled {
-            for spec in &self.config.peq_filters {
-                if spec.enabled {
-                    self.biquads
-                        .push(BiquadFilter::from_spec(spec, self.sample_rate, self.channels));
+    fn arm_reset_fade(&mut self) {
+        self.reset_fade_pos = 0;
+        self.reset_fade_total =
+            ((self.sample_rate * (RESET_FADE_MS / 1000.0)).round() as usize).max(1);
+    }
+
+    fn rebuild(&mut self, rebuild_biquads: bool) {
+        if rebuild_biquads {
+            self.biquads.clear();
+            if self.config.peq_enabled {
+                for spec in &self.config.peq_filters {
+                    if spec.enabled {
+                        self.biquads
+                            .push(BiquadFilter::from_spec(spec, self.sample_rate, self.channels));
+                    }
                 }
             }
-            self.preamp_linear = db_to_linear(self.config.peq_preamp_db);
-        } else {
-            self.preamp_linear = 1.0;
         }
+        self.preamp_linear = if self.config.peq_enabled {
+            db_to_linear(self.config.peq_preamp_db)
+        } else {
+            1.0
+        };
         self.rg_linear = {
             let (rg_db, rg_preamp) = sanitize_replay_gain_db(
                 self.config.replay_gain_db,
@@ -1304,6 +1328,9 @@ impl DspPipeline {
         }
         self.skip_silence.reset();
         self.speed_proc.reset();
+        if !self.config.bit_perfect {
+            self.arm_reset_fade();
+        }
     }
 
     /// Processes interleaved `f64` samples in place.
@@ -1320,8 +1347,16 @@ impl DspPipeline {
         const LSB_16: f64 = 1.0 / 32_768.0;
 
         for frame in samples.chunks_exact_mut(ch_count) {
+            let ramp = if self.reset_fade_pos < self.reset_fade_total {
+                let r = self.reset_fade_pos as f64 / self.reset_fade_total as f64;
+                self.reset_fade_pos += 1;
+                r
+            } else {
+                1.0
+            };
+            let frame_gain = combined_gain * ramp;
             for (ch, s) in frame.iter_mut().enumerate() {
-                let mut v = *s * combined_gain;
+                let mut v = *s * frame_gain;
                 if self.config.peq_enabled {
                     for bq in &mut self.biquads {
                         v = bq.process_sample(ch, v);
@@ -1919,5 +1954,67 @@ mod tests {
         for (a, b) in orig.iter().zip(buf.iter()) {
             assert_eq!(a.to_bits(), b.to_bits());
         }
+    }
+
+    #[test]
+    fn seek_reset_preserves_negative_preamp_and_ramps_smoothly() {
+        let cfg = DspConfig {
+            bit_perfect: false,
+            peq_enabled: true,
+            peq_preamp_db: -10.0,
+            peq_filters: vec![PeqFilterSpec {
+                enabled: true,
+                filter_type: FilterType::Peaking,
+                freq_hz: 1000.0,
+                gain_db: 6.0,
+                q: 1.0,
+            }],
+            ..DspConfig::default()
+        };
+        let mut dsp = DspPipeline::new(cfg.clone(), 48_000, 2);
+        let expected_preamp = db_to_linear(-10.0);
+
+        // Build a 1000 Hz stereo sine wave at 0.8 amplitude (2048 frames ≈ 42.6 ms).
+        let frames = 2048usize;
+        let make_sine = || {
+            let mut buf = Vec::with_capacity(frames * 2);
+            for i in 0..frames {
+                let s = 0.8 * (2.0 * PI * 1000.0 * (i as f64) / 48_000.0).sin();
+                buf.push(s);
+                buf.push(s);
+            }
+            buf
+        };
+
+        let mut first_buf = make_sine();
+        dsp.process_interleaved_f64(&mut first_buf);
+
+        // Simulate seek: reset DSP state, then hot-sync identical config (must not drop preamp).
+        dsp.reset();
+        dsp.update_config(cfg);
+        assert!((dsp.preamp_linear - expected_preamp).abs() < 1e-12);
+
+        let mut post_seek = make_sine();
+        dsp.process_interleaved_f64(&mut post_seek);
+
+        // First frame after reset starts strictly at 0.0 (no step-response click/spike).
+        assert_eq!(post_seek[0], 0.0);
+        assert_eq!(post_seek[1], 0.0);
+
+        // Peak across entire post-seek buffer stays bounded under preamp + peaking boost (< 0.70, never ~1.0).
+        let peak = post_seek.iter().copied().map(f64::abs).fold(0.0f64, f64::max);
+        assert!(peak < 0.70, "Post-seek peak exceeded safe preamp bound: {peak}");
+
+        // Steady-state after the ~9 ms fade-in reaches expected attenuated level (~0.8 * -4 dB ≈ 0.505).
+        let early_peak = post_seek[..100].iter().copied().map(f64::abs).fold(0.0f64, f64::max);
+        let tail_peak = post_seek[2000..].iter().copied().map(f64::abs).fold(0.0f64, f64::max);
+        assert!(
+            early_peak < tail_peak * 0.35,
+            "Expected smooth ramp from 0: early_peak={early_peak}, tail_peak={tail_peak}"
+        );
+        assert!(
+            tail_peak > 0.35 && tail_peak < 0.60,
+            "Unexpected steady-state attenuated peak: {tail_peak}"
+        );
     }
 }

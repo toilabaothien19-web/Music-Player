@@ -48,6 +48,7 @@ import {
   type Album,
   type PlaybackState,
   type Song,
+  type SongLyrics,
   type SubsonicAuth,
 } from '@/api/backend';
 import { CLIENT_NAME, streamReachable } from '@/api/subsonic';
@@ -72,7 +73,6 @@ import {
   createCarLyricsTracker,
   type CarLyricsMetadata,
 } from '@/lib/carBluetoothLyrics';
-import type { SongLyrics } from '@/api/backend';
 import { computeReplayGain } from '@/lib/replayGain';
 import { canServeCachedEntry } from '@/lib/songCachePolicy';
 import { episodePlayed, episodeResumeAt } from '@/lib/episodeResume';
