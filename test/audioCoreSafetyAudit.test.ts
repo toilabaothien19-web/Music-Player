@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import test from 'node:test';
 
-import { resolveEffectiveVolumeTarget } from '../src/lib/audiophileVolume.ts';
+import { resolveEffectiveVolumeTarget } from '@/lib/audiophileVolume';
 
 const ROOT = path.resolve(import.meta.dirname, '..');
 
@@ -84,7 +84,7 @@ test('resolveEffectiveVolumeTarget covers full routing and failure matrix', () =
     );
 
     // Non-USB routes (Bluetooth / speaker / Android Direct / Oboe) -> digital.
-    for (const out of ['android_direct', 'oboe_aaudio', 'oboe_opensles', 'audiotrack'] as const) {
+    for (const out of ['android_direct', 'aaudio', 'opensl_es', 'audio_track'] as const) {
       assert.equal(
         resolveEffectiveVolumeTarget({
           mode,
