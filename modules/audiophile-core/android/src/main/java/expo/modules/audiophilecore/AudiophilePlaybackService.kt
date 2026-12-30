@@ -87,9 +87,21 @@ class AudiophilePlaybackService : Service() {
   }
 
   override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-    when (intent?.action) {
+    if (intent == null) {
+      activeVolumeProvider = null
+      mainHandler.removeCallbacksAndMessages(null)
+      releaseLocks()
+      releaseSession()
+      notifyServiceStopped()
+      isServiceRunning = false
+      stopForeground(STOP_FOREGROUND_REMOVE)
+      stopSelf()
+      return START_NOT_STICKY
+    }
+    when (intent.action) {
       ACTION_STOP -> {
         activeVolumeProvider = null
+        mainHandler.removeCallbacksAndMessages(null)
         releaseLocks()
         releaseSession()
         notifyServiceStopped()
@@ -120,9 +132,9 @@ class AudiophilePlaybackService : Service() {
         applyPlaybackState()
         emitTransport("seek", ms)
       }
-      ACTION_START, ACTION_UPDATE, null -> {
+      ACTION_START, ACTION_UPDATE -> {
         isServiceRunning = true
-        if (intent != null) applyIntent(intent)
+        applyIntent(intent)
         val notification = buildNotification()
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
           startForeground(
@@ -138,10 +150,17 @@ class AudiophilePlaybackService : Service() {
         if (playing) acquireLocks() else releaseLocks()
       }
     }
-    return START_STICKY
+    return START_NOT_STICKY
+  }
+
+  override fun onTaskRemoved(rootIntent: Intent?) {
+    super.onTaskRemoved(rootIntent)
+    performTaskRemovedCleanup(this)
+    stopSelf()
   }
 
   override fun onDestroy() {
+    mainHandler.removeCallbacksAndMessages(null)
     if (instance === this) {
       activeVolumeProvider = null
     }
@@ -436,6 +455,9 @@ class AudiophilePlaybackService : Service() {
     var onServiceStopped: (() -> Unit)? = null
 
     @Volatile
+    var onTaskRemovedCleanup: (() -> Unit)? = null
+
+    @Volatile
     var activeVolumeProvider: VolumeProviderCompat? = null
       private set
 
@@ -450,6 +472,79 @@ class AudiophilePlaybackService : Service() {
     fun setVolumeProvider(provider: VolumeProviderCompat?) {
       activeVolumeProvider = provider
       instance?.updateVolumeProvider(provider)
+    }
+
+    /**
+     * Full clean shutdown invoked when the user swipes the app from Recents.
+     * Safe to call multiple times from either `AudiophilePlaybackService` or
+     * `TaskRemovedCleanupService`.
+     */
+    fun performTaskRemovedCleanup(context: Context) {
+      val appCtx = context.applicationContext
+      if (NativeAudioCore.isLoaded) {
+        try {
+          NativeAudioCore.nativeStop()
+        } catch (_: Throwable) {
+          // ignore
+        }
+      }
+      try {
+        onTaskRemovedCleanup?.invoke()
+      } catch (_: Throwable) {
+        // ignore
+      }
+      try {
+        onTransport?.invoke("task_removed", null)
+      } catch (_: Throwable) {
+        // ignore if JS runtime is suspended/gone
+      }
+      try {
+        val intent = Intent(TaskRemovedCleanupService.ACTION_TASK_REMOVED).apply {
+          setPackage(appCtx.packageName)
+        }
+        appCtx.sendBroadcast(intent)
+      } catch (_: Throwable) {
+        // ignore
+      }
+
+      activeVolumeProvider = null
+      val svc = instance
+      if (svc != null) {
+        try {
+          svc.mainHandler.removeCallbacksAndMessages(null)
+          svc.releaseLocks()
+          svc.releaseSession()
+          notifyServiceStopped()
+          isServiceRunning = false
+          svc.stopForeground(STOP_FOREGROUND_REMOVE)
+          svc.stopSelf()
+        } catch (_: Throwable) {
+          // ignore
+        }
+      } else {
+        notifyServiceStopped()
+        isServiceRunning = false
+        isWakeLockHeld = false
+      }
+
+      // Best-effort stop of sibling playback services (UPnP Cast & expo-audio Media3).
+      for (serviceClass in arrayOf(
+        "expo.modules.castmedia.CastMediaService",
+        "expo.modules.audio.service.AudioControlsService",
+      )) {
+        try {
+          appCtx.stopService(Intent().setClassName(appCtx.packageName, serviceClass))
+        } catch (_: Throwable) {
+          // ignore if service is absent or already stopped
+        }
+      }
+
+      try {
+        val nm = appCtx.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
+        nm?.cancelAll()
+      } catch (_: Throwable) {
+        // ignore
+      }
     }
 
     private const val CHANNEL_ID = "audiophile_engine_playback"

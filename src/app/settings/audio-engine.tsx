@@ -320,6 +320,16 @@ export default function AudioEngineSettings() {
     }
   };
 
+  const usbModeAllowed = outputMode === 'usb_exclusive' || outputMode === 'auto';
+  const fixedVolume = volumeControlMode === 'fixed_100';
+  const digitalVolBreaksBp =
+    bitPerfect &&
+    (volumeControlMode === 'digital' ||
+      (!signalPath.hasHardwareVolume && volumeControlMode === 'auto' && hardwareVolumeDb < -0.05));
+  const bitPerfectLockDesc = bitPerfect ? t('Locked while Bit-Perfect mode is on') : undefined;
+  const usbModeLockDesc = !usbModeAllowed ? t('Only applies to USB Exclusive / Auto') : undefined;
+  const fixedVolumeDesc = fixedVolume ? t('Locked at 0.0 dB (Fixed 100%)') : undefined;
+
   return (
     <SettingsPage title={t('Audio Engine & USB DAC')}>
       <SettingsScroll>
@@ -362,7 +372,9 @@ export default function AudioEngineSettings() {
             options={[
               {
                 label: t('Auto-switch to USB DAC'),
+                description: usbModeLockDesc,
                 value: autoSwitchUsbDac,
+                disabled: !usbModeAllowed,
                 onChange: setAutoSwitchUsbDac,
               },
               {
@@ -373,6 +385,14 @@ export default function AudioEngineSettings() {
             ]}
           />
         </SettingsGroup>
+        {digitalVolBreaksBp ? (
+          <View style={styles.warningBox}>
+            <Icon name="warning-outline" size={16} color="#F59E0B" />
+            <Text style={styles.warningText}>
+              {t('Digital volume attenuation temporarily disables Bit-Perfect mode. Switch to DAC Hardware or Fixed 100% for pure bit-perfect output.')}
+            </Text>
+          </View>
+        ) : null}
         <Text style={settingsStyles.sectionDescription}>
           {t('USB Exclusive (usbdevfs) is the primary mode for all Android versions and Native DSD. Android 14+ Bit-Perfect (USB HAL) is an alternative fallback for DACs that reject usbdevfs.')}
         </Text>
@@ -408,12 +428,13 @@ export default function AudioEngineSettings() {
           />
           <SliderRow
             label={t('Hardware volume')}
+            description={fixedVolumeDesc}
             value={hardwareVolumeDb}
             min={-96}
             max={0}
             step={0.5}
             formatValue={formatDb}
-            disabled={!connectedDac}
+            disabled={!connectedDac || fixedVolume}
             onChange={setHardwareVolumeDb}
           />
           <SwitchList
@@ -436,7 +457,9 @@ export default function AudioEngineSettings() {
             options={[
               {
                 label: t('Volume buttons control DAC gain'),
+                description: usbModeLockDesc ?? fixedVolumeDesc,
                 value: volumeButtonControlEnabled,
+                disabled: !usbModeAllowed || fixedVolume,
                 onChange: (on) => setVolumeButtonControl(on),
               },
             ]}
@@ -445,7 +468,7 @@ export default function AudioEngineSettings() {
             label={t('Volume button step')}
             options={VOLUME_STEPS}
             value={volumeStepDb}
-            disabled={!volumeButtonControlEnabled}
+            disabled={!usbModeAllowed || !volumeButtonControlEnabled || fixedVolume}
             onChange={(step) => setVolumeButtonControl(volumeButtonControlEnabled, step)}
           />
           <SelectList
@@ -463,7 +486,9 @@ export default function AudioEngineSettings() {
             options={[
               {
                 label: t('Ask volume mode on USB DAC connect'),
+                description: usbModeLockDesc,
                 value: askUsbVolumeOnConnect,
+                disabled: !usbModeAllowed,
                 onChange: setAskUsbVolumeOnConnect,
               },
             ]}
@@ -476,13 +501,16 @@ export default function AudioEngineSettings() {
             options={[
               {
                 label: t('Parametric EQ'),
+                description: bitPerfectLockDesc,
                 value: peqEnabled,
+                disabled: bitPerfect,
                 onChange: setPeqEnabled,
               },
             ]}
           />
           <SelectList
             label={t('Target sample rate')}
+            description={bitPerfectLockDesc}
             options={TARGET_RATES}
             value={targetSampleRate}
             disabled={bitPerfect}
@@ -490,6 +518,7 @@ export default function AudioEngineSettings() {
           />
           <SliderRow
             label={t('Channel balance')}
+            description={bitPerfectLockDesc}
             value={channelBalance}
             min={-1}
             max={1}
@@ -612,7 +641,9 @@ export default function AudioEngineSettings() {
             options={[
               {
                 label: t('Auto-switch EQ by output device'),
+                description: bitPerfectLockDesc,
                 value: autoDeviceEqEnabled,
+                disabled: bitPerfect,
                 onChange: setAutoDeviceEqEnabled,
               },
             ]}
@@ -645,6 +676,7 @@ export default function AudioEngineSettings() {
         <SettingsGroup>
           <SelectList
             label={t('BS2B Crossfeed preset')}
+            description={bitPerfectLockDesc}
             options={CROSSFEED_PRESETS}
             value={crossfeedPreset}
             disabled={bitPerfect}
@@ -676,7 +708,9 @@ export default function AudioEngineSettings() {
             options={[
               {
                 label: t('FIR Convolver'),
+                description: bitPerfectLockDesc,
                 value: convolverEnabled,
+                disabled: bitPerfect,
                 onChange: (on) => setConvolver(on),
               },
             ]}
@@ -706,7 +740,9 @@ export default function AudioEngineSettings() {
             options={[
               {
                 label: t('Skip silence'),
+                description: bitPerfectLockDesc,
                 value: skipSilenceEnabled,
+                disabled: bitPerfect,
                 onChange: (on) => setSkipSilence(on),
               },
             ]}
@@ -1004,6 +1040,23 @@ const styles = themed((colors) => ({
     color: '#EF4444',
     fontSize: fontSize.xs,
     marginTop: spacing.xs,
+  },
+  warningBox: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: spacing.sm,
+    marginTop: spacing.sm,
+    padding: spacing.sm,
+    borderRadius: radius.md,
+    backgroundColor: 'rgba(245, 158, 11, 0.14)',
+    borderWidth: 1,
+    borderColor: 'rgba(245, 158, 11, 0.35)',
+  },
+  warningText: {
+    flex: 1,
+    color: '#F59E0B',
+    fontSize: fontSize.xs,
+    lineHeight: 17,
   },
   logBox: {
     backgroundColor: colors.card,

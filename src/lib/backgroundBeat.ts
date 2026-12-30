@@ -21,3 +21,11 @@ export function startBeat(beat: () => void, everyMs: number, maxMs: number): () 
     native.stop();
   };
 }
+
+export function stopBeat(): void {
+  try {
+    native?.stop();
+  } catch {
+    // ignore
+  }
+}

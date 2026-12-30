@@ -5,7 +5,7 @@
      `src/i18n/context.jsonc`, and where a string shows up is read off the
      code, so both are fixed at the source and this page follows. -->
 
-Every string the app can show, under the screen it shows up on. 1589 of them.
+Every string the app can show, under the screen it shows up on. 1596 of them.
 The second column is only filled in where the English is ambiguous on its own.
 If one tripped you up and the column is empty, that is worth telling us, and
 the answer goes into `src/i18n/context.jsonc` where the next translator of the
@@ -1176,6 +1176,7 @@ you are actually typing into, which is easier than reading it here.
 | `Crossfeed, Convolver, Skip Silence, Crossfade, and Speed are automatically bypassed 100% when Bit-Perfect mode is on.` |  |
 | `Custom EQ source URL` |  |
 | `Custom source saved` |  |
+| `Digital volume attenuation temporarily disables Bit-Perfect mode. Switch to DAC Hardware or Fixed 100% for pure bit-perfect output.` |  |
 | `Disconnect USB DAC` |  |
 | `Engine playback speed` |  |
 | `Failed to load impulse response file` |  |
@@ -1197,12 +1198,15 @@ you are actually typing into, which is easier than reading it here.
 | `IR file: {name}` |  |
 | `Load WAV impulse response` |  |
 | `Loaded IR: {name}` |  |
+| `Locked at 0.0 dB (Fixed 100%)` |  |
+| `Locked while Bit-Perfect mode is on` |  |
 | `Minimum silence duration` |  |
 | `Mono or stereo .wav (FFT overlap-add)` | The line under “FIR Convolver”, explaining it |
 | `No headphones match` |  |
 | `No playback events logged yet.` |  |
 | `No USB DAC connected` |  |
 | `No USB DAC found or permission denied` |  |
+| `Only applies to USB Exclusive / Auto` |  |
 | `Open AutoEQ.app` |  |
 | `Open Squiglink` |  |
 | `Output mode` |  |
@@ -1888,6 +1892,7 @@ you are actually typing into, which is easier than reading it here.
 | `64-bit float internal pipeline · 100% bypassed when Bit-Perfect is active.` |  |
 | `Active` | Label showing which custom font is currently applied |
 | `Adaptive` |  |
+| `Adds a brief delay when opening the USB stream so slow-waking DACs don't clip the first second` |  |
 | `ADPF hint session` |  |
 | `Android mixer` |  |
 | `Ask volume mode on USB DAC connect` |  |
@@ -1905,6 +1910,8 @@ you are actually typing into, which is easier than reading it here.
 | `Compatibility` |  |
 | `Connect USB DAC` |  |
 | `Connected` |  |
+| `Converts mono or multi-channel sources to 2-channel stereo for stereo USB DACs` |  |
+| `Converts or zero-pads bit depth to a format your DAC accepts when native 24-bit is rejected` |  |
 | `Copy log` |  |
 | `DAC endpoint` |  |
 | `DAC hardware volume` |  |
@@ -1912,6 +1919,7 @@ you are actually typing into, which is easier than reading it here.
 | `Delayed USB output link` |  |
 | `Digital headroom` |  |
 | `Digital processing` |  |
+| `Digital volume attenuation temporarily disables Bit-Perfect mode. Switch to DAC Hardware or Fixed 100% for pure bit-perfect output.` |  |
 | `Direct UAC1/UAC2 usbdevfs routing bypassing the Android mixer.` |  |
 | `Disconnect USB DAC` |  |
 | `Foreground buffer` |  |
@@ -1919,10 +1927,13 @@ you are actually typing into, which is easier than reading it here.
 | `Idle` |  |
 | `Integer PCM` |  |
 | `Invalid` |  |
+| `Locked at 0.0 dB (Fixed 100%)` |  |
+| `Locked while Bit-Perfect mode is on` |  |
 | `No USB device recognized` |  |
 | `Not routed` |  |
 | `One UI background keep-alive` |  |
 | `One UI keep-alive` |  |
+| `Only applies to USB Exclusive / Auto` |  |
 | `Open battery settings` |  |
 | `Output bit depth` |  |
 | `Output format` |  |
@@ -1936,11 +1947,12 @@ you are actually typing into, which is easier than reading it here.
 | `Restores last saved volume per DAC` |  |
 | `Restricted` |  |
 | `Safe start` |  |
+| `Safe volume on new DAC` |  |
+| `Shows the USB permission prompt when plugging in a DAC while the app is closed (turn off if you use the DAC with other apps)` |  |
 | `Signal monitor` |  |
 | `Signal path` |  |
 | `Signal statistics reset` |  |
 | `Silent audio anchor + Android 14+ ADPF hint to prevent background stutter on Samsung One UI` |  |
-| `Smooth volume handoff` |  |
 | `Source file` |  |
 | `Standby` |  |
 | `Stop 440 Hz` |  |

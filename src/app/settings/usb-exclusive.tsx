@@ -89,9 +89,9 @@ export default function UsbExclusiveScreen() {
   const setHardwareVolumeDb = useAudiophile((s) => s.setHardwareVolumeDb);
   const volumeControlMode = useAudiophile((s) => s.volumeControlMode);
   const setVolumeControlMode = useAudiophile((s) => s.setVolumeControlMode);
-  const smoothVolumeHandoff = useAudiophile((s) => s.smoothVolumeHandoff);
   const setSmoothVolumeHandoff = useAudiophile((s) => s.setSmoothVolumeHandoff);
   const safeVolumeOnNewDac = useAudiophile((s) => s.safeVolumeOnNewDac);
+  const setSafeVolumeOnNewDac = useAudiophile((s) => s.setSafeVolumeOnNewDac);
   const safeVolumeDb = useAudiophile((s) => s.safeVolumeDb);
   const digitalHeadroomDb = useAudiophile((s) => s.digitalHeadroomDb);
   const setDigitalHeadroomDb = useAudiophile((s) => s.setDigitalHeadroomDb);
@@ -139,6 +139,12 @@ export default function UsbExclusiveScreen() {
   }, [refreshAll, refreshTelemetry, getBatteryDiagnostics]);
 
   const masterEnabled = outputMode === 'usb_exclusive';
+  const usbModeAllowed = outputMode === 'usb_exclusive' || outputMode === 'auto';
+  const fixedVolume = volumeControlMode === 'fixed_100';
+  const digitalVolBreaksBp =
+    bitPerfect &&
+    (volumeControlMode === 'digital' ||
+      (!signalPath.hasHardwareVolume && volumeControlMode === 'auto' && hardwareVolumeDb < -0.05));
   const usbRouted =
     connectedDac != null && signalPath.outputMode.toUpperCase().includes('USB EXCLUSIVE');
   const showWarning = signalPath.isPlaying && !usbRouted;
@@ -320,8 +326,9 @@ export default function UsbExclusiveScreen() {
               return (
                 <Pressable
                   key={opt.value}
+                  disabled={bitPerfect}
                   onPress={() => setTargetSampleRate(opt.value)}
-                  style={[styles.chip, active && styles.chipActive]}
+                  style={[styles.chip, active && styles.chipActive, bitPerfect && { opacity: 0.45 }]}
                 >
                   <Text style={[styles.chipText, active && styles.chipTextActive]}>
                     {opt.value === 0 ? t('Adaptive') : `${opt.label} kHz`}
@@ -338,8 +345,9 @@ export default function UsbExclusiveScreen() {
               return (
                 <Pressable
                   key={opt.value}
+                  disabled={bitPerfect}
                   onPress={() => setOutputBitDepthPref(opt.value)}
-                  style={[styles.chip, active && styles.chipActive]}
+                  style={[styles.chip, active && styles.chipActive, bitPerfect && { opacity: 0.45 }]}
                 >
                   <Text style={[styles.chipText, active && styles.chipTextActive]}>
                     {opt.value === 0 ? t('Adaptive') : opt.label}
@@ -348,6 +356,9 @@ export default function UsbExclusiveScreen() {
               );
             })}
           </View>
+          {bitPerfect ? (
+            <Text style={styles.subtle}>{t('Locked while Bit-Perfect mode is on')}</Text>
+          ) : null}
         </View>
 
         {/* 6. Signal Path */}
@@ -412,9 +423,10 @@ export default function UsbExclusiveScreen() {
               {dbToVolumePercent(hardwareVolumeDb)}% · {hardwareVolumeDb.toFixed(1)} dB
             </Text>
           </View>
-          <View style={styles.stepperRow}>
+          <View style={[styles.stepperRow, fixedVolume && { opacity: 0.5 }]}>
             <Pressable
               style={styles.stepBtn}
+              disabled={fixedVolume}
               onPress={() => setHardwareVolumeDb(hardwareVolumeDb - 2)}
             >
               <Icon name="remove" size={18} color={colors.text} />
@@ -424,11 +436,15 @@ export default function UsbExclusiveScreen() {
             </View>
             <Pressable
               style={styles.stepBtn}
+              disabled={fixedVolume}
               onPress={() => setHardwareVolumeDb(hardwareVolumeDb + 2)}
             >
               <Icon name="add" size={18} color={colors.text} />
             </Pressable>
           </View>
+          {fixedVolume ? (
+            <Text style={styles.subtle}>{t('Locked at 0.0 dB (Fixed 100%)')}</Text>
+          ) : null}
 
           <Text style={[styles.fieldLabel, { marginTop: spacing.md }]}>{t('Volume control')}</Text>
           <View style={styles.wrapRow}>
@@ -446,6 +462,15 @@ export default function UsbExclusiveScreen() {
             })}
           </View>
 
+          {digitalVolBreaksBp ? (
+            <View style={styles.warningBanner}>
+              <Icon name="warning-outline" size={18} color="#F59E0B" />
+              <Text style={styles.warningText}>
+                {t('Digital volume attenuation temporarily disables Bit-Perfect mode. Switch to DAC Hardware or Fixed 100% for pure bit-perfect output.')}
+              </Text>
+            </View>
+          ) : null}
+
           <View style={[styles.kvRow, { marginTop: spacing.md }]}>
             <Text style={styles.kvKey}>{t('DAC hardware volume')}</Text>
             <Text style={[styles.kvVal, signalPath.hasHardwareVolume && styles.textGreen]}>
@@ -457,7 +482,7 @@ export default function UsbExclusiveScreen() {
 
           <View style={styles.toggleRow}>
             <View style={styles.flex1}>
-              <Text style={styles.rowLabel}>{t('Smooth volume handoff')}</Text>
+              <Text style={styles.rowLabel}>{t('Safe volume on new DAC')}</Text>
               <Text style={styles.subtle}>
                 {safeVolumeOnNewDac
                   ? `${t('Safe start')}: ${safeVolumeDb.toFixed(0)} dB`
@@ -465,8 +490,11 @@ export default function UsbExclusiveScreen() {
               </Text>
             </View>
             <Switch
-              value={smoothVolumeHandoff}
-              onValueChange={setSmoothVolumeHandoff}
+              value={safeVolumeOnNewDac}
+              onValueChange={(on) => {
+                setSafeVolumeOnNewDac(on);
+                setSmoothVolumeHandoff(on);
+              }}
               trackColor={{ false: colors.control, true: colors.accent }}
               thumbColor={colors.knob}
             />
@@ -498,24 +526,31 @@ export default function UsbExclusiveScreen() {
               return (
                 <Pressable
                   key={db}
+                  disabled={bitPerfect}
                   onPress={() => setDigitalHeadroomDb(db)}
-                  style={[styles.chip, active && styles.chipActive, bitPerfect && { opacity: 0.5 }]}
+                  style={[styles.chip, active && styles.chipActive, bitPerfect && { opacity: 0.45 }]}
                 >
                   <Text style={[styles.chipText, active && styles.chipTextActive]}>{db} dB</Text>
                 </Pressable>
               );
             })}
           </View>
+          {bitPerfect ? (
+            <Text style={styles.subtle}>{t('Locked while Bit-Perfect mode is on')}</Text>
+          ) : null}
 
-          <View style={styles.toggleRow}>
+          <View style={[styles.toggleRow, bitPerfect && { opacity: 0.5 }]}>
             <View style={styles.flex1}>
               <Text style={styles.rowLabel}>{t('TPDF dither')}</Text>
               <Text style={styles.subtle}>
-                {t('Triangular PDF dither when outputting 16-bit PCM')}
+                {bitPerfect
+                  ? t('Locked while Bit-Perfect mode is on')
+                  : t('Triangular PDF dither when outputting 16-bit PCM')}
               </Text>
             </View>
             <Switch
               value={tpdfDitherEnabled}
+              disabled={bitPerfect}
               onValueChange={setTpdfDitherEnabled}
               trackColor={{ false: colors.control, true: colors.accent }}
               thumbColor={colors.knob}
@@ -579,7 +614,12 @@ export default function UsbExclusiveScreen() {
         <View style={styles.card}>
           <Text style={styles.cardTitle}>{t('Compatibility')}</Text>
           <View style={styles.toggleRow}>
-            <Text style={[styles.rowLabel, styles.flex1]}>{t('Bit depth compatibility')}</Text>
+            <View style={styles.flex1}>
+              <Text style={styles.rowLabel}>{t('Bit depth compatibility')}</Text>
+              <Text style={styles.subtle}>
+                {t('Converts or zero-pads bit depth to a format your DAC accepts when native 24-bit is rejected')}
+              </Text>
+            </View>
             <Switch
               value={bitDepthCompat}
               onValueChange={setBitDepthCompat}
@@ -588,7 +628,12 @@ export default function UsbExclusiveScreen() {
             />
           </View>
           <View style={styles.toggleRow}>
-            <Text style={[styles.rowLabel, styles.flex1]}>{t('Channel compatibility')}</Text>
+            <View style={styles.flex1}>
+              <Text style={styles.rowLabel}>{t('Channel compatibility')}</Text>
+              <Text style={styles.subtle}>
+                {t('Converts mono or multi-channel sources to 2-channel stereo for stereo USB DACs')}
+              </Text>
+            </View>
             <Switch
               value={channelCompat}
               onValueChange={setChannelCompat}
@@ -597,7 +642,12 @@ export default function UsbExclusiveScreen() {
             />
           </View>
           <View style={styles.toggleRow}>
-            <Text style={[styles.rowLabel, styles.flex1]}>{t('Delayed USB output link')}</Text>
+            <View style={styles.flex1}>
+              <Text style={styles.rowLabel}>{t('Delayed USB output link')}</Text>
+              <Text style={styles.subtle}>
+                {t("Adds a brief delay when opening the USB stream so slow-waking DACs don't clip the first second")}
+              </Text>
+            </View>
             <Switch
               value={delayedUsbLink}
               onValueChange={setDelayedUsbLink}
@@ -606,9 +656,14 @@ export default function UsbExclusiveScreen() {
             />
           </View>
           <View style={styles.toggleRow}>
-            <Text style={[styles.rowLabel, styles.flex1]}>
-              {t('USB prompt when Resonus Extended is closed')}
-            </Text>
+            <View style={styles.flex1}>
+              <Text style={styles.rowLabel}>
+                {t('USB prompt when Resonus Extended is closed')}
+              </Text>
+              <Text style={styles.subtle}>
+                {t('Shows the USB permission prompt when plugging in a DAC while the app is closed (turn off if you use the DAC with other apps)')}
+              </Text>
+            </View>
             <Switch
               value={usbPromptWhenClosed}
               onValueChange={setUsbPromptWhenClosed}
@@ -616,12 +671,20 @@ export default function UsbExclusiveScreen() {
               thumbColor={colors.knob}
             />
           </View>
-          <View style={styles.toggleRow}>
-            <Text style={[styles.rowLabel, styles.flex1]}>
-              {t('Ask volume mode on USB DAC connect')}
-            </Text>
+          <View style={[styles.toggleRow, !usbModeAllowed && { opacity: 0.5 }]}>
+            <View style={styles.flex1}>
+              <Text style={styles.rowLabel}>
+                {t('Ask volume mode on USB DAC connect')}
+              </Text>
+              {!usbModeAllowed ? (
+                <Text style={styles.subtle}>
+                  {t('Only applies to USB Exclusive / Auto')}
+                </Text>
+              ) : null}
+            </View>
             <Switch
               value={askUsbVolumeOnConnect}
+              disabled={!usbModeAllowed}
               onValueChange={setAskUsbVolumeOnConnect}
               trackColor={{ false: colors.control, true: colors.accent }}
               thumbColor={colors.knob}

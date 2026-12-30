@@ -1,6 +1,10 @@
 package expo.modules.backgroundbeat
 
+import android.content.BroadcastReceiver
 import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.os.PowerManager
@@ -22,6 +26,15 @@ class BackgroundBeatModule : Module() {
   private var lock: PowerManager.WakeLock? = null
   private var everyMs = 0L
   private var endsAt = 0L
+  private var taskRemovedRegistered = false
+
+  private val taskRemovedReceiver = object : BroadcastReceiver() {
+    override fun onReceive(context: Context?, intent: Intent?) {
+      if (intent?.action == ACTION_TASK_REMOVED) {
+        handler.post { stop() }
+      }
+    }
+  }
 
   private val beat = object : Runnable {
     override fun run() {
@@ -49,7 +62,7 @@ class BackgroundBeatModule : Module() {
   }
 
   private fun stop() {
-    handler.removeCallbacks(beat)
+    handler.removeCallbacksAndMessages(null)
     runCatching { lock?.takeIf { it.isHeld }?.release() }
     lock = null
   }
@@ -58,6 +71,20 @@ class BackgroundBeatModule : Module() {
     Name("BackgroundBeat")
 
     Events("beat")
+
+    OnCreate {
+      if (taskRemovedRegistered) return@OnCreate
+      val ctx = appContext.reactContext ?: return@OnCreate
+      runCatching {
+        val filter = IntentFilter(ACTION_TASK_REMOVED)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+          ctx.registerReceiver(taskRemovedReceiver, filter, Context.RECEIVER_NOT_EXPORTED)
+        } else {
+          ctx.registerReceiver(taskRemovedReceiver, filter)
+        }
+        taskRemovedRegistered = true
+      }
+    }
 
     Function("start") { everyMs: Double, maxMs: Double ->
       handler.post { start(everyMs.toLong(), maxMs.toLong()) }
@@ -70,7 +97,15 @@ class BackgroundBeatModule : Module() {
     }
 
     OnDestroy {
+      if (taskRemovedRegistered) {
+        runCatching { appContext.reactContext?.unregisterReceiver(taskRemovedReceiver) }
+        taskRemovedRegistered = false
+      }
       handler.post { stop() }
     }
+  }
+
+  companion object {
+    private const val ACTION_TASK_REMOVED = "expo.modules.audiophilecore.ACTION_TASK_REMOVED"
   }
 }
