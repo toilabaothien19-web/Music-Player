@@ -38,6 +38,18 @@ class AudiophileCoreModule : Module() {
   private var lastArtist: String = "Audiophile Engine"
   @Volatile
   private var currentOutputMode: String = "auto"
+  @Volatile
+  private var currentBitPerfect: Boolean = true
+  @Volatile
+  private var currentVolumeControlMode: String = "auto"
+  @Volatile
+  private var currentDigitalVolumeDb: Double = 0.0
+  @Volatile
+  private var currentHardwareVolumeDb: Float = -20f
+  @Volatile
+  private var audioFocusDucked: Boolean = false
+  @Volatile
+  private var duckedViaHardware: Boolean = false
 
   private fun noteSeq(playSeq: Double?) {
     val seq = playSeq?.toLong() ?: return
@@ -127,6 +139,7 @@ class AudiophileCoreModule : Module() {
         usbManager = UsbDacManager(ctx, store) { attached, connected, dacInfo, reason ->
           if (connected && dacInfo != null) {
             val initDb = (dacInfo["initialVolumeDb"] as? Number)?.toFloat()
+            if (initDb != null) currentHardwareVolumeDb = initDb.coerceIn(-127f, 0f)
             volumeController?.onDacConnectionChanged(true, initDb)
           } else {
             AudiophilePlaybackService.setVolumeProvider(null)
@@ -156,6 +169,45 @@ class AudiophileCoreModule : Module() {
           volumeController?.onPlaybackThread(0, false)
           volumeController?.onPlaybackChanged(false)
           keepAliveManager?.release()
+        }
+        AudiophilePlaybackService.onDuckStateChanged = { ducked ->
+          if (ducked) {
+            when {
+              !currentBitPerfect || currentVolumeControlMode == "digital" -> {
+                audioFocusDucked = true
+                duckedViaHardware = false
+                if (NativeAudioCore.isLoaded) {
+                  val duckDb = (currentDigitalVolumeDb - 12.0).coerceIn(-96.0, 0.0)
+                  NativeAudioCore.nativeSetDigitalVolumeDb(duckDb)
+                }
+                true
+              }
+              currentVolumeControlMode != "fixed_100" &&
+                usbManager?.isConnected() == true &&
+                usbManager?.activeHasVolumeControl() == true -> {
+                audioFocusDucked = true
+                duckedViaHardware = true
+                if (NativeAudioCore.isLoaded) {
+                  val duckDb = (currentHardwareVolumeDb - 12f).coerceIn(-127f, 0f)
+                  NativeAudioCore.nativeSetHardwareVolumeDb(duckDb)
+                }
+                true
+              }
+              else -> false
+            }
+          } else {
+            val wasHw = duckedViaHardware
+            audioFocusDucked = false
+            duckedViaHardware = false
+            if (NativeAudioCore.isLoaded) {
+              if (wasHw) {
+                NativeAudioCore.nativeSetHardwareVolumeDb(currentHardwareVolumeDb)
+              } else {
+                NativeAudioCore.nativeSetDigitalVolumeDb(currentDigitalVolumeDb)
+              }
+            }
+            true
+          }
         }
         AudiophilePlaybackService.onTaskRemovedCleanup = {
           AudiophilePlaybackService.setVolumeProvider(null)
@@ -270,6 +322,7 @@ class AudiophileCoreModule : Module() {
       }
       lifecycleCallbacks = null
       AudiophilePlaybackService.onTaskRemovedCleanup = null
+      AudiophilePlaybackService.onDuckStateChanged = null
       try {
         keepAliveManager?.release()
       } catch (_: Throwable) {
@@ -527,20 +580,32 @@ class AudiophileCoreModule : Module() {
 
     Function("setHardwareVolume") { db: Double ->
       val clamped = db.toFloat().coerceIn(-127f, 0f)
+      currentHardwareVolumeDb = clamped
       volumeController?.syncCurrentDb(clamped)
       usbManager?.activeVidPid()?.let { vidPid ->
         volumeStore?.saveVolume(vidPid, clamped)
       }
       if (NativeAudioCore.isLoaded) {
-        NativeAudioCore.nativeSetHardwareVolumeDb(clamped)
+        val applied = if (audioFocusDucked && duckedViaHardware) {
+          (clamped - 12f).coerceIn(-127f, 0f)
+        } else {
+          clamped
+        }
+        NativeAudioCore.nativeSetHardwareVolumeDb(applied)
       }
     }
 
     Function("setDigitalVolume") { db: Double ->
       val clamped = db.coerceIn(-96.0, 0.0)
+      currentDigitalVolumeDb = clamped
       volumeController?.syncCurrentDb(clamped.toFloat())
       if (NativeAudioCore.isLoaded) {
-        NativeAudioCore.nativeSetDigitalVolumeDb(clamped)
+        val applied = if (audioFocusDucked && !duckedViaHardware) {
+          (clamped - 12.0).coerceIn(-96.0, 0.0)
+        } else {
+          clamped
+        }
+        NativeAudioCore.nativeSetDigitalVolumeDb(applied)
       }
     }
 
@@ -549,6 +614,7 @@ class AudiophileCoreModule : Module() {
     }
 
     Function("setBitPerfect") { enabled: Boolean ->
+      currentBitPerfect = enabled
       if (NativeAudioCore.isLoaded) {
         NativeAudioCore.nativeSetBitPerfect(enabled)
       }
@@ -676,6 +742,7 @@ class AudiophileCoreModule : Module() {
       delayedUsbLink: Boolean,
       smoothVolumeHandoff: Boolean,
       volumeControlMode: String ->
+      currentVolumeControlMode = volumeControlMode
       volumeController?.setVolumeControlMode(volumeControlMode)
       usbManager?.configureVolumeControlMode(volumeControlMode)
       if (NativeAudioCore.isLoaded) {
@@ -694,6 +761,21 @@ class AudiophileCoreModule : Module() {
 
     Function("setOneUiKeepAliveEnabled") { enabled: Boolean ->
       keepAliveManager?.configureKeepAlive(enabled)
+    }
+
+    Function("setAudioFocusOptions") { enabled: Boolean, mode: String ->
+      val normalized = AudiophilePlaybackService.normalizeFocusMode(mode)
+      appContext.reactContext?.let {
+        AudiophilePlaybackService.saveAudioFocusOptions(it, enabled, normalized)
+      }
+      AudiophilePlaybackService.onAudioFocusSettingChanged(enabled)
+    }
+
+    Function("setNotificationOptions") { showCloseButton: Boolean, terminateOnTaskRemoved: Boolean ->
+      appContext.reactContext?.let {
+        AudiophilePlaybackService.saveNotificationOptions(it, showCloseButton, terminateOnTaskRemoved)
+      }
+      AudiophilePlaybackService.refreshNotification()
     }
 
     Function("resetSignalStats") {

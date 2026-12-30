@@ -406,6 +406,8 @@ export function LyricsSettings() {
   const setShowLyricsCard = useSettings((s) => s.setShowLyricsCard);
   const showJapaneseRomaji = useSettings((s) => s.showJapaneseRomaji);
   const setShowJapaneseRomaji = useSettings((s) => s.setShowJapaneseRomaji);
+  const carBluetoothLyrics = useSettings((s) => s.carBluetoothLyrics);
+  const setCarBluetoothLyrics = useSettings((s) => s.setCarBluetoothLyrics);
   return (
     <SettingsGroup>
       <SelectList<LyricsSource>
@@ -470,6 +472,14 @@ export function LyricsSettings() {
             label: t('Show Japanese Romaji'),
             value: showJapaneseRomaji,
             onChange: setShowJapaneseRomaji,
+          },
+          {
+            label: t('Car Bluetooth lyrics'),
+            description: t(
+              'Sends the active synced lyric line to car displays and Bluetooth devices via MediaSession.',
+            ),
+            value: carBluetoothLyrics,
+            onChange: setCarBluetoothLyrics,
           },
           ...(Platform.OS === 'android'
             ? [{ label: t('Blur inactive lyrics'), value: blurInactiveLyrics, onChange: setBlurInactiveLyrics }]

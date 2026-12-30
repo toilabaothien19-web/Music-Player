@@ -28,6 +28,10 @@ class TaskRemovedCleanupService : Service() {
   }
 
   override fun onTaskRemoved(rootIntent: Intent?) {
+    if (!AudiophilePlaybackService.isTerminateOnTaskRemovedEnabled(this)) {
+      super.onTaskRemoved(rootIntent)
+      return
+    }
     super.onTaskRemoved(rootIntent)
     AudiophilePlaybackService.performTaskRemovedCleanup(this)
     isRunning = false

@@ -5,7 +5,7 @@
      `src/i18n/context.jsonc`, and where a string shows up is read off the
      code, so both are fixed at the source and this page follows. -->
 
-Every string the app can show, under the screen it shows up on. 1607 of them.
+Every string the app can show, under the screen it shows up on. 1626 of them.
 The second column is only filled in where the English is ambiguous on its own.
 If one tripped you up and the column is empty, that is worth telling us, and
 the answer goes into `src/i18n/context.jsonc` where the next translator of the
@@ -1159,6 +1159,7 @@ you are actually typing into, which is easier than reading it here.
 | `Android 14+ Bit-Perfect (USB HAL)` |  |
 | `Ask volume mode on USB DAC connect` |  |
 | `Audio Engine & USB DAC` |  |
+| `Audio engine defaults restored` |  |
 | `Audio output` |  |
 | `Auto` | One of the values of “USB DAC volume mode” |
 | `Auto-switch EQ by output device` |  |
@@ -1223,10 +1224,13 @@ you are actually typing into, which is easier than reading it here.
 | `Per-device AutoEQ` |  |
 | `Play 440 Hz test tone` |  |
 | `Playback DSP` |  |
+| `Previous audio settings restored` |  |
 | `Recent playback & connection logs` |  |
 | `Removed preset for {device}` |  |
 | `ReplayGain is currently bypassed by Bit-Perfect mode.` |  |
 | `Reset PEQ bands` |  |
+| `Resets output mode, Bit-Perfect, EQ, DSP, USB buffers, and audio focus to defaults.` |  |
+| `Restore audio engine defaults` |  |
 | `Rust audio core binary is not loaded on this build. Settings are saved and will activate automatically on Android arm64-v8a builds.` |  |
 | `Safe volume on new DAC` |  |
 | `Save current EQ for {device}` |  |
@@ -1646,6 +1650,7 @@ you are actually typing into, which is easier than reading it here.
 | `Show disc titles` | On an album in several discs, whether each disc's own name shows |
 | `Show explicit tag` | A switch: whether to draw the E on anything carrying a parental advisory. "Explicit" here is the music-industry label for strong language, not "clear" or "stated outright" |
 | `Show genres` | Whether a song row says its genre |
+| `Show Play Next button in song lists` |  |
 | `Show rating` |  |
 | `Show song duration` | Whether a song row says how long the song is |
 | `Spacious` | List density option: roomier rows with bigger covers. |
@@ -1666,9 +1671,11 @@ you are actually typing into, which is easier than reading it here.
 | --- | --- |
 | `{n} stars or fewer` | Option of “Skip low-rated music”. `{n}` is 2, 3 or 4 |
 | `1 star` | Option of “Skip low-rated music”: only what has one star |
+| `Adds a one-tap Close button to stop playback, release the USB DAC, and dismiss the notification.` |  |
 | `Always` | A value of when a downloaded song is played from the file instead of streamed |
 | `Artists, albums and songs with this rating or lower stay out of shuffle, mixes, radios and Home. You can still play them yourself.` | Under “Skip low-rated music”. “Mixes” are the ones made from a song, “radios” the ones made around an artist, “Home” the first tab |
 | `At “Original” quality nothing is converted.` |  |
+| `Audio focus` |  |
 | `Automatic` | A value of `Normalize volume`: let the app decide between per track and per album |
 | `Autoplay` | When the queue runs out, keep playing with similar songs instead of stopping |
 | `By album` | Volume normalization (ReplayGain) mode: even out loudness album by album |
@@ -1682,7 +1689,10 @@ you are actually typing into, which is easier than reading it here.
 | `Exact seeking, but some tracks take a moment to start. Off, they start at once and a seek may land slightly off.` |  |
 | `Fade on pause and resume` | Setting: the volume ramps down/up briefly when pausing or resuming, instead of cutting. Options are Off or a length in ms. |
 | `For slow servers. Nothing is saved on the phone.` |  |
+| `Ignore` | One of the values of “Temporary audio focus loss” |
+| `In Bit-Perfect fixed-volume mode, ducking pauses instead of altering the signal.` |  |
 | `Keep playing when a radio ends` | Switch: here a radio is a mix built around an artist |
+| `Lower volume (duck)` | One of the values of “Temporary audio focus loss” |
 | `Mobile data` | Group header under `Streaming`: the settings that apply on mobile data, as opposed to Wi-Fi |
 | `Never` | A value of `Play downloaded songs from the phone`: always stream, never use the file on the phone. The share sheet's own "never expires" is a separate key, `Never::expiry`, so a language that needs two different words can have them |
 | `Normalize volume` | Switch: songs all sound about as loud as each other |
@@ -1693,6 +1703,8 @@ you are actually typing into, which is easier than reading it here.
 | `Only if it is the original file` | One of the values of “Play downloaded songs from the phone” |
 | `Only lossless files like FLAC are converted. MP3, AAC and Opus stream as they are.` |  |
 | `Original` | Quality option: the file exactly as it is on the server, nothing transcoded. It also appears in quotes inside two descriptions on those screens, so use the same wording in all three |
+| `Pause and resume` | One of the values of “Temporary audio focus loss” |
+| `Pause or lower volume when other apps play sound or navigation prompts.` |  |
 | `Pick up the queue from other players` | A switch: whether to take the queue another player left on the server when the app is opened with nothing playing |
 | `Play downloaded songs from the phone` |  |
 | `Play similar songs when the queue ends. Mixes always do.` | The line under “Autoplay”, explaining it |
@@ -1701,6 +1713,7 @@ you are actually typing into, which is easier than reading it here.
 | `Precise timing` | Switch: moving to a point of the song lands exactly there |
 | `Preload upcoming tracks` | Switch: starts loading the next songs before their turn |
 | `Quality & playback` |  |
+| `Show close button in notification` |  |
 | `Skip low-rated music` | Setting in Quality & playback: what the listener gave few stars is not picked by the app |
 | `Sound` | Section header: normalization and the pre-amp |
 | `Streaming` | Section header: everything about music coming from the server as it plays |
@@ -1708,6 +1721,10 @@ you are actually typing into, which is easier than reading it here.
 | `Streaming codec (Wi-Fi)` |  |
 | `Streaming quality (mobile data)` |  |
 | `Streaming quality (Wi-Fi)` |  |
+| `Swiping the app away from Recents stops playback, releases the USB DAC, and closes background services.` |  |
+| `System & audio focus` |  |
+| `Temporary audio focus loss` |  |
+| `Terminate when removed from Recents` |  |
 | `Uses no data. Choose otherwise if your downloads are smaller copies. Offline they always play from the phone.` |  |
 | `Uses your files' ReplayGain tags.` |  |
 | `When its songs run out, another round from the same artists.` | The line under “Keep playing when a radio ends”, explaining it |
@@ -1732,6 +1749,7 @@ you are actually typing into, which is easier than reading it here.
 | `Bold font weight` | A lyrics font weight: bold strokes (700) |
 | `Buttons` | Which player buttons to show |
 | `Buttons next to play` | Which buttons the mini player has beside the play one |
+| `Car Bluetooth lyrics` |  |
 | `Cassette` | A value of `Cover style`: a tape cassette with the cover as its label |
 | `CD` | A value of `Cover style`: the cover printed on a disc that turns |
 | `CD case` | A value of `Cover style`: the plastic case of a CD |
@@ -1788,6 +1806,7 @@ you are actually typing into, which is easier than reading it here.
 | `Right` | One of the values of “Lyrics alignment” |
 | `Scroll long titles` | A title too long to fit slides sideways, over and over, instead of being cut off |
 | `Semi-bold font weight` | A lyrics font weight: semi-bold strokes (600) |
+| `Sends the active synced lyric line to car displays and Bluetooth devices via MediaSession.` |  |
 | `Show album & year` |  |
 | `Show animated covers` | The switch for all of them: off, no cover moves anywhere in the app |
 | `Show artist card` | Switch: the card about the artist under the player |

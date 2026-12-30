@@ -59,7 +59,7 @@ import { appendPlaybackLog, classifyPlaybackError, sanitizeLogUrl } from '@/lib/
 // disk when the album is downloaded instead of an address on the server.
 import { stationArtUrl } from '@/lib/stationArtFile';
 import { CACHED_COVER, COVER, coverArtUrl, getRandomSongs } from '@/api/data';
-import { prefetchLyrics } from '@/hooks/useLyrics';
+import { lyricsQueryKeyFor, prefetchLyrics } from '@/hooks/useLyrics';
 import {
   animatedArtworkKey,
   fetchAnimatedArtwork,
@@ -68,6 +68,11 @@ import {
 } from '@/lib/animatedArtwork';
 import { tg } from '@/i18n';
 import { resolveTranscodeFormat, transcodeTarget } from '@/lib/audioQuality';
+import {
+  createCarLyricsTracker,
+  type CarLyricsMetadata,
+} from '@/lib/carBluetoothLyrics';
+import type { SongLyrics } from '@/api/backend';
 import { computeReplayGain } from '@/lib/replayGain';
 import { canServeCachedEntry } from '@/lib/songCachePolicy';
 import { episodePlayed, episodeResumeAt } from '@/lib/episodeResume';
@@ -533,14 +538,20 @@ export function activeDefaultAudioSessionId(): number | null {
   }
 }
 
-function publishAudiophileSession(song: Song | null | undefined, isPlaying: boolean): void {
+const carLyricsTracker = createCarLyricsTracker();
+
+function publishAudiophileSession(
+  song: Song | null | undefined,
+  isPlaying: boolean,
+  override?: CarLyricsMetadata | null,
+): void {
   if (!song || !audiophileNative) return;
   const art = coverArtUrl(song.coverArt ?? (song.url ? undefined : song.albumId), 512, song._serverKey);
   const artworkUrl = art && /^https?:\/\//i.test(art) ? art : undefined;
   const durationSec = song.duration || usePlayerStore.getState().durationSec;
   const meta = {
-    title: song.title || 'Resonus Extended',
-    artist: song.artist ?? '',
+    title: override?.title ?? (song.title || 'Resonus Extended'),
+    artist: override?.artist ?? (song.artist ?? ''),
     album: song.album ?? '',
     isPlaying,
     durationMs: Math.max(0, Math.round(durationSec * 1000)),
@@ -552,6 +563,45 @@ function publishAudiophileSession(song: Song | null | undefined, isPlaying: bool
     else audiophileNative.updateNotificationMetadata(meta.title, meta.artist, isPlaying);
   } catch {
     // Notification is optional. Playback must not depend on it.
+  }
+}
+
+function syncCarBluetoothLyrics(
+  song: Song | null | undefined,
+  positionSec: number,
+  isPlaying: boolean,
+): void {
+  const { carBluetoothLyrics, lyricsSource, lyricsProviders } = useSettings.getState();
+  const lyrics =
+    song && carBluetoothLyrics
+      ? queryClient.getQueryData<SongLyrics | null>(
+          lyricsQueryKeyFor(song.id, lyricsSource, lyricsProviders),
+        )
+      : null;
+  const res = carLyricsTracker.resolve({
+    enabled: carBluetoothLyrics,
+    isPlaying,
+    song,
+    lyrics,
+    positionSec,
+  });
+  if (!res.changed || !song) return;
+  if (audiophileActive && audiophileNative) {
+    publishAudiophileSession(song, isPlaying, res.override);
+    return;
+  }
+  const p = activePlayer();
+  if (p && lockOwner === p) {
+    const base = metadataFor(song);
+    try {
+      p.updateLockScreenMetadata(
+        res.override
+          ? { ...base, title: res.override.title, artist: res.override.artist }
+          : base,
+      );
+    } catch {
+      // Lock screen metadata update is best-effort.
+    }
   }
 }
 
@@ -567,6 +617,7 @@ function preservePauseForRouteChange(toastMsg?: string): void {
   pendingRouteResume = cur ? { index: st.index, songId: cur.id, positionSec: savedPos } : null;
   audiophileActive = false;
   audiophileQueuedNext = null;
+  carLyricsTracker.reset();
   usePlayerStore.setState({
     isPlaying: false,
     isBuffering: false,
@@ -602,6 +653,7 @@ registerAudiophilePlayerHandlers({
       durationSec: durSec,
       ...(e.isPlaying ? { playbackError: null } : {}),
     });
+    syncCarBluetoothLyrics(curSong, posSec, e.isPlaying);
     noteHeard(posSec, e.isPlaying);
     maybeScrobbleThreshold(posSec, e.isPlaying);
     maybePrecacheNext(posSec, durSec, e.isPlaying);
@@ -644,6 +696,7 @@ registerAudiophilePlayerHandlers({
     syncAudiophileReplayGain(song);
     onTrackChanged(song);
     scheduleNextSource();
+    carLyricsTracker.reset();
     publishAudiophileSession(song, true);
   },
   onError: (e) => {
@@ -1796,6 +1849,7 @@ async function loadIndex(
         playbackEngine: 'audiophile',
         playbackError: null,
       });
+      carLyricsTracker.reset();
       publishAudiophileSession(song, autoplay);
       if (autoplay) startLoadWatch(token, song.id, 'audiophile-core');
       else clearLoadWatch();
@@ -2951,6 +3005,7 @@ function silenceDefaultPlayer(): void {
 /** Stop Rust before expo-audio (or a remote renderer) starts. Does not bump. */
 function stopAudiophileNow(): void {
   audiophileActive = false;
+  carLyricsTracker.reset();
   clearAudiophileGapless();
   try {
     audiophileNative?.stop?.();
@@ -4340,6 +4395,7 @@ function onStatus(status: AudioStatus, live = false) {
       ...(status.playing && !buffering && prev.playbackError ? { playbackError: null } : {}),
     });
   }
+  syncCarBluetoothLyrics(currentSong(prev), positionSec, nextIsPlaying);
   noteEpisodeBeat(status, prev.isPlaying && !status.playing);
   maybeScrobbleThreshold(positionSec, status.playing);
   maybePrecacheNext(positionSec, nextDurationSec, status.playing);
@@ -5954,11 +6010,14 @@ export const usePlayerStore = create<PlayerState>((set, get) => ({
       if (get().isPlaying) {
         audiophileNative.pause();
         set({ isPlaying: false });
+        carLyricsTracker.reset();
         if (song) publishAudiophileSession(song, false);
       } else {
         audiophileNative.resume();
         set({ isPlaying: true });
+        carLyricsTracker.reset();
         if (song) publishAudiophileSession(song, true);
+        if (song) syncCarBluetoothLyrics(song, get().positionSec, true);
       }
       scheduleSync();
       return;
@@ -6764,4 +6823,11 @@ onFavoritesChange(() => {
   const p = activePlayer();
   const song = currentSong(usePlayerStore.getState());
   if (p && song && lockOwner === p) applyLockScreenFavorite(p, song);
+});
+
+// Toggling Car Bluetooth lyrics immediately pushes or restores MediaSession metadata.
+useSettings.subscribe((state, prev) => {
+  if (state.carBluetoothLyrics === prev.carBluetoothLyrics) return;
+  const st = usePlayerStore.getState();
+  syncCarBluetoothLyrics(currentSong(st), st.positionSec, st.isPlaying);
 });

@@ -393,6 +393,22 @@ export const SETTINGS_INDEX: SettingEntry[] = [
     ]
   },
   {
+    "label": "Restore audio engine defaults",
+    "screen": "audio-engine",
+    "root": "audio-engine",
+    "path": [
+      "Audio Engine & USB DAC"
+    ]
+  },
+  {
+    "label": "Undo",
+    "screen": "audio-engine",
+    "root": "audio-engine",
+    "path": [
+      "Audio Engine & USB DAC"
+    ]
+  },
+  {
     "label": "Downloads & offline",
     "screen": "downloads",
     "root": "downloads",
@@ -1082,6 +1098,14 @@ export const SETTINGS_INDEX: SettingEntry[] = [
     ]
   },
   {
+    "label": "Show Play Next button in song lists",
+    "screen": "personalization",
+    "root": "personalization",
+    "path": [
+      "Appearance"
+    ]
+  },
+  {
     "label": "Show explicit tag",
     "screen": "personalization",
     "root": "personalization",
@@ -1384,6 +1408,38 @@ export const SETTINGS_INDEX: SettingEntry[] = [
     ]
   },
   {
+    "label": "Audio focus",
+    "screen": "playback",
+    "root": "playback",
+    "path": [
+      "Quality & playback"
+    ]
+  },
+  {
+    "label": "Temporary audio focus loss",
+    "screen": "playback",
+    "root": "playback",
+    "path": [
+      "Quality & playback"
+    ]
+  },
+  {
+    "label": "Show close button in notification",
+    "screen": "playback",
+    "root": "playback",
+    "path": [
+      "Quality & playback"
+    ]
+  },
+  {
+    "label": "Terminate when removed from Recents",
+    "screen": "playback",
+    "root": "playback",
+    "path": [
+      "Quality & playback"
+    ]
+  },
+  {
     "label": "Player",
     "screen": "player",
     "root": "player",
@@ -1671,6 +1727,14 @@ export const SETTINGS_INDEX: SettingEntry[] = [
   },
   {
     "label": "Show Japanese Romaji",
+    "screen": "player",
+    "root": "player",
+    "path": [
+      "Player"
+    ]
+  },
+  {
+    "label": "Car Bluetooth lyrics",
     "screen": "player",
     "root": "player",
     "path": [
