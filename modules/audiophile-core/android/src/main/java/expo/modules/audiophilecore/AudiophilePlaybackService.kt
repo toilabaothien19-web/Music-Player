@@ -13,6 +13,7 @@ import android.graphics.BitmapFactory
 import android.media.AudioAttributes
 import android.media.AudioFocusRequest
 import android.media.AudioManager
+import android.net.Uri
 import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.Handler
@@ -26,6 +27,10 @@ import android.support.v4.media.session.PlaybackStateCompat
 import androidx.core.app.NotificationCompat
 import androidx.media.VolumeProviderCompat
 import androidx.media.app.NotificationCompat.MediaStyle
+import java.io.ByteArrayOutputStream
+import java.io.File
+import java.io.FileInputStream
+import java.io.InputStream
 import java.net.HttpURLConnection
 import java.net.URL
 import java.util.concurrent.Executors
@@ -231,11 +236,13 @@ class AudiophilePlaybackService : Service() {
     if (intent.hasExtra(EXTRA_POSITION)) {
       positionMs = intent.getLongExtra(EXTRA_POSITION, positionMs).coerceAtLeast(0L)
     }
-    val nextArt = intent.getStringExtra(EXTRA_ARTWORK)
-    if (nextArt != artUrl) {
-      artUrl = nextArt
-      artBitmap = null
-      if (!nextArt.isNullOrBlank()) loadArtwork(nextArt)
+    if (intent.hasExtra(EXTRA_ARTWORK)) {
+      val nextArt = intent.getStringExtra(EXTRA_ARTWORK)?.takeIf { it.isNotBlank() }
+      if (nextArt != artUrl) {
+        artUrl = nextArt
+        artBitmap = null
+        if (nextArt != null) loadArtwork(nextArt)
+      }
     }
   }
 
@@ -370,15 +377,105 @@ class AudiophilePlaybackService : Service() {
 
   private fun fetchBitmap(url: String): Bitmap? {
     return try {
-      val conn = (URL(url).openConnection() as HttpURLConnection).apply {
-        connectTimeout = 4000
-        readTimeout = 4000
-        instanceFollowRedirects = true
-      }
-      conn.inputStream.use { BitmapFactory.decodeStream(it) }
+      val bytes = readArtworkBytes(url) ?: return null
+      decodeScaledBitmap(bytes, MAX_ARTWORK_DIM_PX)
     } catch (_: Throwable) {
       null
     }
+  }
+
+  private fun readArtworkBytes(url: String): ByteArray? {
+    val trimmed = url.trim()
+    if (trimmed.isEmpty()) return null
+    val lower = trimmed.lowercase()
+    return when {
+      lower.startsWith("http://") || lower.startsWith("https://") -> fetchHttpBytes(trimmed)
+      lower.startsWith("content://") -> {
+        contentResolver.openInputStream(Uri.parse(trimmed))?.use {
+          readBoundedBytes(it, MAX_ARTWORK_BYTES)
+        }
+      }
+      lower.startsWith("file://") -> {
+        val path = Uri.parse(trimmed).path ?: trimmed.removePrefix("file://")
+        val file = File(path)
+        if (!file.exists() || !file.isFile) return null
+        FileInputStream(file).use { readBoundedBytes(it, MAX_ARTWORK_BYTES) }
+      }
+      trimmed.startsWith("/") -> {
+        val file = File(trimmed)
+        if (!file.exists() || !file.isFile) return null
+        FileInputStream(file).use { readBoundedBytes(it, MAX_ARTWORK_BYTES) }
+      }
+      else -> null
+    }
+  }
+
+  private fun fetchHttpBytes(initialUrl: String): ByteArray? {
+    var currentUrl = initialUrl
+    for (hop in 0..3) {
+      val conn = (URL(currentUrl).openConnection() as? HttpURLConnection) ?: return null
+      try {
+        conn.connectTimeout = 5000
+        conn.readTimeout = 5000
+        conn.instanceFollowRedirects = true
+        val code = conn.responseCode
+        if (code in 301..308 && code != 304) {
+          val location = conn.getHeaderField("Location")?.takeIf { it.isNotBlank() } ?: return null
+          currentUrl = URL(URL(currentUrl), location).toString()
+          continue
+        }
+        if (code !in 200..299) return null
+        return conn.inputStream.use { readBoundedBytes(it, MAX_ARTWORK_BYTES) }
+      } finally {
+        try {
+          conn.disconnect()
+        } catch (_: Throwable) {
+          // ignore
+        }
+      }
+    }
+    return null
+  }
+
+  private fun readBoundedBytes(input: InputStream, maxBytes: Int): ByteArray? {
+    val out = ByteArrayOutputStream()
+    val buf = ByteArray(8192)
+    var total = 0
+    while (true) {
+      val read = input.read(buf)
+      if (read <= 0) break
+      total += read
+      if (total > maxBytes) return null
+      out.write(buf, 0, read)
+    }
+    return if (total > 0) out.toByteArray() else null
+  }
+
+  private fun decodeScaledBitmap(bytes: ByteArray, maxDim: Int): Bitmap? {
+    val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+    BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+    if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
+
+    var sample = 1
+    while (
+      (bounds.outWidth / (sample * 2)) >= maxDim ||
+      (bounds.outHeight / (sample * 2)) >= maxDim
+    ) {
+      sample *= 2
+    }
+    val decodeOpts = BitmapFactory.Options().apply {
+      inSampleSize = sample
+      inPreferredConfig = Bitmap.Config.ARGB_8888
+    }
+    val bmp = BitmapFactory.decodeByteArray(bytes, 0, bytes.size, decodeOpts) ?: return null
+    if (bmp.width <= maxDim && bmp.height <= maxDim) return bmp
+
+    val scale = maxDim.toFloat() / maxOf(bmp.width, bmp.height).toFloat()
+    val targetW = (bmp.width * scale).toInt().coerceAtLeast(1)
+    val targetH = (bmp.height * scale).toInt().coerceAtLeast(1)
+    val scaled = Bitmap.createScaledBitmap(bmp, targetW, targetH, true)
+    if (scaled !== bmp) bmp.recycle()
+    return scaled
   }
 
   private fun renotify() {
@@ -807,6 +904,8 @@ class AudiophilePlaybackService : Service() {
 
     private const val CHANNEL_ID = "audiophile_engine_playback"
     private const val NOTIFICATION_ID = 4401
+    private const val MAX_ARTWORK_DIM_PX = 512
+    private const val MAX_ARTWORK_BYTES = 16 * 1024 * 1024
     private const val WAKE_LOCK_TAG = "ResonusExtended:AudiophileUsbPlayback"
     private const val WIFI_LOCK_TAG = "ResonusExtended:AudiophileWifi"
 

@@ -217,6 +217,7 @@ pub struct SignalPathSnapshot {
     pub feedback_rate_hz: f64,
     pub feedback_stale: bool,
     pub hardware_volume_db: f32,
+    pub digital_volume_db: f32,
     pub urb_errors: u64,
     pub underruns: u64,
     pub audio_session_id: i32,
@@ -463,7 +464,8 @@ impl AudioEngine {
 
     pub fn set_digital_volume_db(&self, db: f64) {
         if let Ok(mut g) = self.inner.lock() {
-            g.dsp_config.digital_volume_db = db.clamp(-96.0, 0.0);
+            let clamped = db.clamp(-96.0, 0.0);
+            g.dsp_config.digital_volume_db = if clamped > -0.01 { 0.0 } else { clamped };
         }
     }
 
@@ -1040,11 +1042,17 @@ impl AudioEngine {
                         let g = lock_or_recover(&engine_ref);
                         let mut cfg = g.dsp_config.clone();
                         cfg.output_bit_depth = negotiated.bit_depth;
-                        (
-                            cfg,
-                            g.hardware_volume_db,
-                            g.usb_exclusive_cfg.volume_control_mode.clone(),
-                        )
+                        let has_hw_vol = g
+                            .usb_conn
+                            .as_ref()
+                            .map(|u| u.has_volume_control)
+                            .unwrap_or(g.telemetry.has_hardware_volume);
+                        let eff_vol_mode = resolve_volume_mapping_mode(
+                            &g.usb_exclusive_cfg.volume_control_mode,
+                            has_hw_vol,
+                            is_usb_exclusive,
+                        );
+                        (cfg, g.hardware_volume_db, eff_vol_mode)
                     };
                     dsp.update_config(cur_dsp_cfg.clone());
                     if (cur_hw_vol_db - last_vol_db).abs() > 0.05 {
@@ -1823,10 +1831,21 @@ impl AudioEngine {
             || g.telemetry
                 .system_mixer_bypassed
                 .unwrap_or_else(|| neg.map(|n| n.system_mixer_bypassed).unwrap_or(false));
+        let has_hw_vol = g
+            .usb_conn
+            .as_ref()
+            .map(|u| u.has_volume_control)
+            .unwrap_or(g.telemetry.has_hardware_volume);
+        let volume_mapping_mode = resolve_volume_mapping_mode(
+            &g.usb_exclusive_cfg.volume_control_mode,
+            has_hw_vol,
+            is_usb_exclusive,
+        )
+        .to_string();
 
         let bit_perfect_blockers = compute_bit_perfect_blockers(
             &g.dsp_config,
-            &g.usb_exclusive_cfg.volume_control_mode,
+            &volume_mapping_mode,
             source_rate,
             source_bits,
             is_dsd_track,
@@ -1944,17 +1963,6 @@ impl AudioEngine {
             .map(|s| (s.peak_dbfs(), s.clipped_samples, s.invalid_samples))
             .unwrap_or((-120.0, 0, 0));
         let waterline_ms = g.buffer_waterline_ms.load(Ordering::Relaxed) as u32;
-        let has_hw_vol = g
-            .usb_conn
-            .as_ref()
-            .map(|u| u.has_volume_control)
-            .unwrap_or(g.telemetry.has_hardware_volume);
-        let volume_mapping_mode = resolve_volume_mapping_mode(
-            &g.usb_exclusive_cfg.volume_control_mode,
-            has_hw_vol,
-            is_usb_exclusive,
-        )
-        .to_string();
         let uac_version = g
             .usb_conn
             .as_ref()
@@ -2004,6 +2012,7 @@ impl AudioEngine {
             feedback_rate_hz: g.telemetry.feedback_hz,
             feedback_stale: g.telemetry.feedback_stale,
             hardware_volume_db: g.hardware_volume_db,
+            digital_volume_db: g.dsp_config.digital_volume_db as f32,
             urb_errors: g.telemetry.urb_errors,
             underruns: g.telemetry.underruns,
             audio_session_id: g.telemetry.audio_session_id,
@@ -2220,5 +2229,64 @@ mod play_seq_tests {
         assert_eq!(resolve_volume_mapping_mode("dac_hardware", true, false), "digital");
         assert_eq!(resolve_volume_mapping_mode("auto", true, true), "hardware_dac");
         assert_eq!(resolve_volume_mapping_mode("auto", false, true), "digital");
+    }
+
+    #[test]
+    fn signal_path_exports_digital_volume_db_and_syncs_auto_without_hw_vol() {
+        let eng = AudioEngine::new();
+        eng.set_bit_perfect(true);
+        eng.set_hardware_volume_db(-20.0);
+        eng.set_digital_volume_db(-12.0);
+        {
+            let mut g = eng.inner.lock().unwrap();
+            g.output_mode = OutputMode::UsbExclusive;
+            g.usb_exclusive_cfg.volume_control_mode = "auto".to_string();
+            g.usb_conn = Some(UsbConnectionInfo {
+                fd: -1,
+                raw_descriptors: Vec::new(),
+                device_name: "KT USB Audio".to_string(),
+                descriptor_tree: String::new(),
+                uac_version: "UAC2".to_string(),
+                has_volume_control: false,
+            });
+            g.negotiated = Some(usb_neg(96_000, 32, true));
+            g.active_track = Some(TrackFormat {
+                codec_name: "FLAC".to_string(),
+                kind: SourceKind::Pcm,
+                sample_rate: 96_000,
+                dsd_sample_rate: 0,
+                bit_depth: 24,
+                bitrate_kbps: 2800,
+                channels: 2,
+                duration_ms: 180_000,
+                uri: "file:///test.flac".to_string(),
+                source_path_or_server: "Local".to_string(),
+            });
+        }
+
+        let json_attenuated: serde_json::Value =
+            serde_json::from_str(&eng.signal_path_json()).expect("valid json");
+        assert_eq!(json_attenuated["volumeMappingMode"], "digital");
+        assert_eq!(json_attenuated["hardwareVolumeDb"], -20.0);
+        assert_eq!(json_attenuated["digitalVolumeDb"], -12.0);
+        let blockers = json_attenuated["bitPerfectBlockers"]
+            .as_array()
+            .expect("blockers array");
+        assert!(blockers.iter().any(|b| b == "Digital volume"));
+        assert_eq!(json_attenuated["bitPerfectActive"], false);
+
+        // Near-zero value snaps to exact 0.0 dB and re-enables pure integer PCM bypass.
+        eng.set_digital_volume_db(-0.001);
+        let json_full: serde_json::Value =
+            serde_json::from_str(&eng.signal_path_json()).expect("valid json");
+        assert_eq!(json_full["digitalVolumeDb"], 0.0);
+        assert!(json_full["bitPerfectBlockers"].as_array().unwrap().is_empty());
+        assert_eq!(json_full["bitPerfectActive"], true);
+
+        let cfg = eng.inner.lock().unwrap().dsp_config.clone();
+        let neg = usb_neg(96_000, 32, true);
+        let eff_mode = resolve_volume_mapping_mode("auto", false, true);
+        assert_eq!(eff_mode, "digital");
+        assert!(can_use_pure_integer_pcm(&cfg, eff_mode, 96_000, false, &neg));
     }
 }

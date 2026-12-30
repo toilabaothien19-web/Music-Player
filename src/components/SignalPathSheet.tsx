@@ -241,9 +241,16 @@ export function SignalPathSheet({
   const feedbackHz = signalPath.feedbackRateHz > 0
     ? signalPath.feedbackRateHz
     : signalPath.feedbackHz;
-  const volDb = isUsbExclusiveActive
-    ? (signalPath.hardwareVolumeDb ?? hardwareVolumeDb)
-    : hardwareVolumeDb;
+  const volMapMode =
+    signalPath.volumeMappingMode || (isUsbExclusiveActive ? 'hardware_dac' : 'digital');
+  const volDb =
+    volMapMode === 'fixed_100'
+      ? 0
+      : volMapMode === 'digital'
+        ? (signalPath.digitalVolumeDb ?? 0)
+        : isUsbExclusiveActive
+          ? (signalPath.hardwareVolumeDb ?? hardwareVolumeDb)
+          : hardwareVolumeDb;
   const volPct = dbToVolumePercent(volDb);
 
   const dspList = isAudiophile ? (signalPath.activeDspList ?? []) : [];
@@ -319,7 +326,6 @@ export function SignalPathSheet({
       : '—';
 
   const mixerBypassed = isAudiophile && !!signalPath.systemMixerBypassed;
-  const volMapMode = signalPath.volumeMappingMode || (isUsbExclusiveActive ? 'hardware_dac' : 'digital');
   const systemVolumeText = !isAudiophile
     ? t('Managed by Android mixer')
     : volMapMode === 'fixed_100'

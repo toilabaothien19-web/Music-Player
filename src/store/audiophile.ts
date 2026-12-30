@@ -102,6 +102,7 @@ export interface SignalPathInfo {
   feedbackRateHz: number;
   feedbackStale?: boolean;
   hardwareVolumeDb: number;
+  digitalVolumeDb?: number;
   urbErrors: number;
   underruns: number;
   audioSessionId: number;
@@ -372,6 +373,7 @@ const EMPTY_SIGNAL_PATH: SignalPathInfo = {
   feedbackRateHz: 0,
   feedbackStale: false,
   hardwareVolumeDb: -20,
+  digitalVolumeDb: 0,
   urbErrors: 0,
   underruns: 0,
   audioSessionId: -1,
@@ -756,7 +758,17 @@ export const useAudiophile = create<AudiophileState>((set, get) => ({
           'onHardwareVolumeChange',
           (e) => {
             if (typeof e.volumeDb === 'number') {
-              set({ hardwareVolumeDb: e.volumeDb });
+              const snapped = e.volumeDb > -0.01 ? 0 : e.volumeDb;
+              set((s) => ({
+                hardwareVolumeDb: snapped,
+                signalPath: {
+                  ...s.signalPath,
+                  ...(e.isHardware
+                    ? { hardwareVolumeDb: snapped }
+                    : { digitalVolumeDb: snapped }),
+                },
+              }));
+              get().refreshTelemetry();
             }
           },
         );
@@ -981,32 +993,39 @@ export const useAudiophile = create<AudiophileState>((set, get) => ({
   },
 
   setHardwareVolumeDb: (db) => {
-    const mode = get().volumeControlMode;
-    const clamped = Math.max(-96, Math.min(0, Math.round(db * 2) / 2));
+    const { volumeControlMode: mode, connectedDac } = get();
+    const rawClamped = Math.max(-96, Math.min(0, Math.round(db * 2) / 2));
+    const clamped = rawClamped > -0.01 ? 0 : rawClamped;
+    const effectiveDigital =
+      mode === 'digital' ||
+      (mode === 'auto' && connectedDac != null && !connectedDac.hasVolumeControl);
     if (mode === 'fixed_100') {
       set((s) => ({
         hardwareVolumeDb: 0,
-        signalPath: { ...s.signalPath, hardwareVolumeDb: 0 },
+        signalPath: { ...s.signalPath, hardwareVolumeDb: 0, digitalVolumeDb: 0 },
       }));
       audiophileNative?.setHardwareVolume(0);
       audiophileNative?.setDigitalVolume(0);
+      get().refreshTelemetry();
       return;
     }
-    if (mode === 'digital') {
+    if (effectiveDigital) {
       set((s) => ({
         hardwareVolumeDb: clamped,
-        signalPath: { ...s.signalPath, hardwareVolumeDb: clamped },
+        signalPath: { ...s.signalPath, digitalVolumeDb: clamped },
       }));
       audiophileNative?.setHardwareVolume(0);
       audiophileNative?.setDigitalVolume(clamped);
+      get().refreshTelemetry();
       return;
     }
     set((s) => ({
       hardwareVolumeDb: clamped,
-      signalPath: { ...s.signalPath, hardwareVolumeDb: clamped },
+      signalPath: { ...s.signalPath, hardwareVolumeDb: clamped, digitalVolumeDb: 0 },
     }));
     audiophileNative?.setDigitalVolume(0);
     audiophileNative?.setHardwareVolume(clamped);
+    get().refreshTelemetry();
   },
 
   setAutoDeviceEqEnabled: (on) => {
@@ -1150,16 +1169,32 @@ export const useAudiophile = create<AudiophileState>((set, get) => ({
   setVolumeControlMode: (mode) => {
     set({ volumeControlMode: mode });
     syncUsbExclusiveToNative(get());
+    const { connectedDac, hardwareVolumeDb } = get();
+    const vol = hardwareVolumeDb > -0.01 ? 0 : hardwareVolumeDb;
+    const effectiveDigital =
+      mode === 'digital' ||
+      (mode === 'auto' && connectedDac != null && !connectedDac.hasVolumeControl);
     if (mode === 'fixed_100') {
       audiophileNative?.setHardwareVolume(0);
       audiophileNative?.setDigitalVolume(0);
-      set({ hardwareVolumeDb: 0 });
-    } else if (mode === 'digital') {
+      set((s) => ({
+        hardwareVolumeDb: 0,
+        signalPath: { ...s.signalPath, hardwareVolumeDb: 0, digitalVolumeDb: 0 },
+      }));
+    } else if (effectiveDigital) {
       audiophileNative?.setHardwareVolume(0);
-      audiophileNative?.setDigitalVolume(get().hardwareVolumeDb);
+      audiophileNative?.setDigitalVolume(vol);
+      set((s) => ({
+        hardwareVolumeDb: vol,
+        signalPath: { ...s.signalPath, digitalVolumeDb: vol },
+      }));
     } else {
       audiophileNative?.setDigitalVolume(0);
-      audiophileNative?.setHardwareVolume(get().hardwareVolumeDb);
+      audiophileNative?.setHardwareVolume(vol);
+      set((s) => ({
+        hardwareVolumeDb: vol,
+        signalPath: { ...s.signalPath, hardwareVolumeDb: vol, digitalVolumeDb: 0 },
+      }));
     }
     persistPrefs(get());
     get().refreshTelemetry();
