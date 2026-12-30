@@ -8,7 +8,7 @@ import MaskedView from '@react-native-masked-view/masked-view';
 import { Image } from 'expo-image';
 import { LinearGradient } from 'expo-linear-gradient';
 import { useRouter } from 'expo-router';
-import { useState } from 'react';
+import { memo, useState } from 'react';
 import { ActivityIndicator, Platform, Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
@@ -16,9 +16,9 @@ import { COVER, songCoverUrl } from '@/api/data';
 import { SyncedLyricsView, useLyricsLineStyle } from '@/components/LyricsCard';
 import { SeekBar } from '@/components/SeekBar';
 import { useCoverWash, useDominantColor } from '@/hooks/useDominantColor';
+import { useJapaneseRomaji } from '@/hooks/useJapaneseRomaji';
 import { useLyrics } from '@/hooks/useLyrics';
 import { useT } from '@/i18n';
-import { kanaToRomaji } from '@/lib/japaneseRomaji';
 import { hasDuetVoices } from '@/lib/lyricWords';
 import { usePlaying } from '@/store/jam';
 import { currentSong, usePlayerStore } from '@/store/player';
@@ -30,6 +30,44 @@ import {
 } from '@/store/settings';
 import { colors, fontSize, radius, spacing, themed, useTheme } from '@/theme';
 import { centredPadding, useScreenSize } from '@/hooks/useScreenSize';
+
+const LyricsBackdrop = memo(function LyricsBackdrop({
+  background,
+  dominant,
+  coverUri,
+  wash,
+}: {
+  background: ScreenBackground;
+  dominant: string;
+  coverUri: string | undefined;
+  wash: string;
+}) {
+  if (background === 'gradient') {
+    return (
+      <LinearGradient
+        colors={[dominant, '#141619', '#0B0C0E']}
+        locations={[0, 0.55, 1]}
+        style={StyleSheet.absoluteFill}
+      />
+    );
+  }
+  if (background === 'cover' && coverUri) {
+    return (
+      <>
+        <Image
+          source={{ uri: coverUri }}
+          style={StyleSheet.absoluteFill}
+          contentFit="cover"
+          blurRadius={Platform.OS === 'android' ? 26 : 60}
+          cachePolicy="memory-disk"
+          transition={Platform.OS === 'android' ? 0 : 600}
+        />
+        <View style={[styles.coverScrim, { backgroundColor: wash }]} />
+      </>
+    );
+  }
+  return null;
+});
 
 export default function LyricsScreen() {
   // Repaints on a change of appearance or accent: a stack keeps this screen
@@ -61,20 +99,26 @@ export default function LyricsScreen() {
   const setShowJapaneseRomaji = useSettings((s) => s.setShowJapaneseRomaji);
   const [styleOpen, setStyleOpen] = useState(false);
 
-  const cover = song ? songCoverUrl(song, COVER.card) : undefined;
-  const wash = useCoverWash(cover);
-  // Only extract the palette when it's actually going to be used.
-  const dominant = useDominantColor(
-    background === 'color' || background === 'gradient' ? cover : undefined,
-  );
+  // Small thumbnail URL for the blurred backdrop so GPU/memory cost stays minimal.
+  const thumbCover = song ? songCoverUrl(song, COVER.thumb) : undefined;
+  const colorCover =
+    background === 'color' || background === 'gradient' ? thumbCover : undefined;
+  const wash = useCoverWash(background === 'cover' ? thumbCover : undefined);
+  const dominant = useDominantColor(colorCover);
   const bg = background === 'color' ? dominant : colors.background;
   const isDynamicBg = background === 'cover' || background === 'gradient';
   const fadeColor = isDynamicBg ? undefined : bg;
-  const fadingEdge = isDynamicBg && Platform.OS === 'android' ? MASK_FADE : undefined;
+  // Never pass fadingEdgeLength on Android: it triggers a full-screen offscreen saveLayer per frame.
   const masked = isDynamicBg && Platform.OS !== 'android';
   const duration = durationSec || song?.duration || 0;
   const insets = useSafeAreaInsets();
   const topPad = insets.top > 0 ? insets.top : 12;
+
+  const plainRomaji = useJapaneseRomaji(
+    song?.id,
+    data && !data.synced ? data.lines : undefined,
+    showJapaneseRomaji && !!data && !data.synced,
+  );
 
   const sizeOptions: { value: LyricsSize; label: string }[] = [
     { value: 'small', label: t('Small') },
@@ -106,17 +150,16 @@ export default function LyricsScreen() {
       ) : data?.synced ? (
         <SyncedLyricsView
           key={song?.id ?? 'none'}
+          songId={song?.id}
           lines={data.lines}
           large
           fadeColor={fadeColor}
-          fadingEdge={fadingEdge}
         />
       ) : data ? (
         <ScrollView
           key={song?.id ?? 'none'}
           contentContainerStyle={styles.plainContent}
           showsVerticalScrollIndicator={false}
-          fadingEdgeLength={fadingEdge ? { start: fadingEdge, end: 0 } : undefined}
         >
           {needsPerLinePlain ? (
             data.lines.map((l, idx) => {
@@ -126,7 +169,7 @@ export default function LyricsScreen() {
                   : hasPlainDuet && l.voice === 'v1'
                     ? 'left'
                     : lyricsAlign;
-              const romaji = showJapaneseRomaji && !l.translation ? kanaToRomaji(l.value) : '';
+              const romaji = showJapaneseRomaji && !l.translation ? plainRomaji[idx] : undefined;
               const subText = l.translation || romaji;
               return (
                 <View key={idx}>
@@ -171,24 +214,12 @@ export default function LyricsScreen() {
 
   return (
     <View style={[styles.root, { backgroundColor: bg }]}>
-      {background === 'gradient' ? (
-        <LinearGradient
-          colors={[dominant, '#141619', '#0B0C0E']}
-          locations={[0, 0.55, 1]}
-          style={StyleSheet.absoluteFill}
-        />
-      ) : background === 'cover' && cover ? (
-        <>
-          <Image
-            source={{ uri: cover }}
-            style={StyleSheet.absoluteFill}
-            contentFit="cover"
-            blurRadius={60}
-            transition={600}
-          />
-          <View style={[styles.coverScrim, { backgroundColor: wash }]} />
-        </>
-      ) : null}
+      <LyricsBackdrop
+        background={background}
+        dominant={dominant}
+        coverUri={thumbCover}
+        wash={wash}
+      />
       <View style={[styles.safe, { paddingTop: topPad, paddingBottom: insets.bottom }]}>
       <View style={styles.header}>
         <Pressable hitSlop={12} accessibilityRole="button" accessibilityLabel={t('Close')} onPress={() => router.back()}>
@@ -368,7 +399,7 @@ const styles = themed((colors) => ({
   romajiCentered: { textAlign: 'center' },
   romajiRight: { textAlign: 'right' },
   alignLeft: { textAlign: 'left' },
-  backingPlain: { opacity: 0.72, transform: [{ scale: 0.85 }] },
+  backingPlain: { opacity: 0.72, fontSize: fontSize.lg },
   backingSub: { fontSize: fontSize.sm, opacity: 0.65 },
   styleBar: {
     marginHorizontal: spacing.lg,

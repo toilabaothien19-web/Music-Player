@@ -8,7 +8,17 @@
 import Icon from '@/components/Icon';
 import { LinearGradient } from 'expo-linear-gradient';
 import * as Font from 'expo-font';
-import { Fragment, memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  Fragment,
+  memo,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type MutableRefObject,
+  type ReactNode,
+} from 'react';
 import {
   ActivityIndicator,
   BackHandler,
@@ -41,6 +51,7 @@ import { useCoverRadius } from '@/components/Cover';
 import { KaraokeWords } from '@/components/KaraokeWords';
 import { type LyricLine, type LyricVoice, type LyricWord } from '@/api/subsonic';
 import { useDominantColor } from '@/hooks/useDominantColor';
+import { useJapaneseRomaji } from '@/hooks/useJapaneseRomaji';
 import { useLyrics } from '@/hooks/useLyrics';
 import { usePositionClock } from '@/hooks/usePositionClock';
 import { useT } from '@/i18n';
@@ -52,7 +63,6 @@ import {
   WORD_SWEEP_LEAD_MS,
 } from '@/lib/lyricMotion';
 import { hasDuetVoices } from '@/lib/lyricWords';
-import { kanaToRomaji } from '@/lib/japaneseRomaji';
 import { lyricsShareText } from '@/lib/lyricShare';
 import { clamp01, hasGapAfter, hasIntroGap, lineEndMs } from '@/lib/lyricSweep';
 import { pushOnce } from '@/lib/pushOnce';
@@ -152,7 +162,7 @@ export function LyricsCard() {
       </View>
       <View style={styles.body}>
         {data.synced ? (
-          <SyncedLyricsView key={song.id} lines={data.lines} nested fadeColor={bg} />
+          <SyncedLyricsView key={song.id} songId={song.id} lines={data.lines} nested fadeColor={bg} />
         ) : (
           <ScrollView
             key={song.id}
@@ -161,6 +171,7 @@ export function LyricsCard() {
             contentContainerStyle={[styles.content, centered && styles.contentCentered]}
           >
             <PlainLyricsLines
+              songId={song.id}
               lines={data.lines}
               lineStyle={lineStyle}
               align={align}
@@ -199,7 +210,7 @@ export function CoverLyrics({ size, onClose }: { size: number; onClose: () => vo
             <ActivityIndicator color={colors.text} />
           </View>
         ) : data?.synced ? (
-          <SyncedLyricsView key={song?.id ?? 'none'} lines={data.lines} nested />
+          <SyncedLyricsView key={song?.id ?? 'none'} songId={song?.id} lines={data.lines} nested />
         ) : data ? (
           <ScrollView
             key={song?.id ?? 'none'}
@@ -208,6 +219,7 @@ export function CoverLyrics({ size, onClose }: { size: number; onClose: () => vo
             contentContainerStyle={[styles.content, centered && styles.contentCentered]}
           >
             <PlainLyricsLines
+              songId={song?.id}
               lines={data.lines}
               lineStyle={lineStyle}
               align={align}
@@ -235,17 +247,20 @@ export function CoverLyrics({ size, onClose }: { size: number; onClose: () => vo
 
 /** Renders plain (unsynced) lines with duet alignment, backing size, translation, and Romaji. */
 function PlainLyricsLines({
+  songId,
   lines,
   lineStyle,
   align,
   showJapaneseRomaji,
 }: {
+  songId?: string;
   lines: LyricLine[];
   lineStyle: ReturnType<typeof useLyricsLineStyle>;
   align: LyricsAlign;
   showJapaneseRomaji: boolean;
 }) {
   const hasDuet = useMemo(() => hasDuetVoices(lines), [lines]);
+  const romajiByIndex = useJapaneseRomaji(songId, lines, showJapaneseRomaji);
   const needsPerLine =
     showJapaneseRomaji || hasDuet || lines.some((l) => l.isBacking || l.translation);
 
@@ -264,7 +279,7 @@ function PlainLyricsLines({
       {lines.map((l, idx) => {
         const lineAlign: LyricsAlign =
           hasDuet && l.voice === 'v2' ? 'right' : hasDuet && l.voice === 'v1' ? 'left' : align;
-        const romaji = showJapaneseRomaji && !l.translation ? kanaToRomaji(l.value) : '';
+        const romaji = showJapaneseRomaji && !l.translation ? romajiByIndex[idx] : undefined;
         const subText = l.translation || romaji;
         return (
           <View key={idx}>
@@ -302,6 +317,221 @@ function PlainLyricsLines({
   );
 }
 
+interface SyncedScrollProps {
+  lines: LyricLine[];
+  nested?: boolean;
+  large?: boolean;
+  anchor: number;
+  centered: boolean;
+  hasDuet: boolean;
+  fadingEdge?: number;
+  current: number;
+  viewH: number;
+  placed: number;
+  picking: boolean;
+  offsets: MutableRefObject<{ y: number; h: number }[]>;
+  userScroll: MutableRefObject<boolean>;
+  placedFor: MutableRefObject<number>;
+  resumeTimer: MutableRefObject<ReturnType<typeof setTimeout> | null>;
+  scrollYRef: MutableRefObject<number>;
+  scrollVersion: number;
+  onLayoutHeight: (h: number) => void;
+  onDragStart: () => void;
+  onDragEnd: () => void;
+  lineGestures: ReturnType<typeof Gesture.Exclusive>;
+  children: ReactNode;
+}
+
+/**
+ * Android scroll host: plain native `ScrollView` with OverScroller 120Hz
+ * `scrollTo({ y, animated: true })`. Eliminates Reanimated `useScrollViewOffset`
+ * + `useAnimatedReaction` -> `scrollTo(..., false)` feedback loops and skips
+ * `fadingEdgeLength` offscreen `saveLayer` overhead.
+ */
+function AndroidSyncedScroll({
+  lines,
+  nested,
+  large,
+  anchor,
+  centered,
+  hasDuet,
+  current,
+  viewH,
+  placed,
+  picking,
+  offsets,
+  userScroll,
+  placedFor,
+  resumeTimer,
+  scrollYRef,
+  scrollVersion,
+  onLayoutHeight,
+  onDragStart,
+  onDragEnd,
+  lineGestures,
+  children,
+}: SyncedScrollProps) {
+  const scrollRef = useRef<ScrollView>(null);
+
+  useEffect(() => {
+    scrollYRef.current = 0;
+    scrollRef.current?.scrollTo({ y: 0, animated: false });
+  }, [lines, scrollYRef]);
+
+  useEffect(() => {
+    if (scrollVersion === 0) return;
+    if (current < 0 || viewH === 0 || userScroll.current) return;
+    const m = offsets.current[current];
+    if (m === undefined) return;
+    const dest = Math.max(0, m.y - viewH * anchor);
+    placedFor.current = current;
+    scrollRef.current?.scrollTo({ y: dest, animated: true });
+  }, [current, viewH, anchor, placed, scrollVersion, offsets, userScroll, placedFor]);
+
+  return (
+    <GestureDetector gesture={lineGestures}>
+      <ScrollView
+        ref={scrollRef}
+        nestedScrollEnabled={nested}
+        scrollEventThrottle={32}
+        onLayout={(e) => onLayoutHeight(e.nativeEvent.layout.height)}
+        onScroll={(e) => {
+          scrollYRef.current = e.nativeEvent.contentOffset.y;
+        }}
+        onScrollBeginDrag={() => {
+          userScroll.current = true;
+          if (resumeTimer.current) clearTimeout(resumeTimer.current);
+          onDragStart();
+        }}
+        onScrollEndDrag={() => {
+          if (picking) return;
+          onDragEnd();
+        }}
+        onMomentumScrollEnd={() => {
+          if (picking || !userScroll.current) return;
+          onDragEnd();
+        }}
+        contentContainerStyle={[
+          styles.content,
+          (centered || hasDuet) && styles.contentCentered,
+          large && viewH > 0 ? { paddingTop: viewH * anchor, paddingBottom: viewH * (1 - anchor) } : null,
+        ]}
+        showsVerticalScrollIndicator={false}
+      >
+        {children}
+      </ScrollView>
+    </GestureDetector>
+  );
+}
+
+/**
+ * Non-Android scroll host: preserves the Reanimated UI-thread spring scroll
+ * driver on iOS where it avoids rubber-band contention.
+ */
+function DefaultSyncedScroll({
+  lines,
+  nested,
+  large,
+  anchor,
+  centered,
+  hasDuet,
+  fadingEdge,
+  current,
+  viewH,
+  placed,
+  picking,
+  offsets,
+  userScroll,
+  placedFor,
+  resumeTimer,
+  scrollYRef,
+  scrollVersion,
+  onLayoutHeight,
+  onDragStart,
+  onDragEnd,
+  lineGestures,
+  children,
+}: SyncedScrollProps) {
+  const scrollRef = useAnimatedRef<Animated.ScrollView>();
+  const liveY = useScrollViewOffset(scrollRef);
+  const targetY = useSharedValue(0);
+  const isDragging = useSharedValue(false);
+
+  useAnimatedReaction(
+    () => liveY.value,
+    (y) => {
+      scrollYRef.current = y;
+    },
+  );
+
+  useEffect(() => {
+    isDragging.value = false;
+    cancelAnimation(targetY);
+    targetY.value = 0;
+    scrollYRef.current = 0;
+    scrollRef.current?.scrollTo({ y: 0, animated: false });
+  }, [lines, targetY, scrollRef, isDragging, scrollYRef]);
+
+  useAnimatedReaction(
+    () => targetY.value,
+    (y, prev) => {
+      if (!isDragging.value && prev !== null && y !== prev) {
+        scrollTo(scrollRef, 0, y, false);
+      }
+    },
+  );
+
+  useEffect(() => {
+    if (scrollVersion === 0) return;
+    if (current < 0 || viewH === 0 || userScroll.current) return;
+    const m = offsets.current[current];
+    if (m === undefined) return;
+    const dest = Math.max(0, m.y - viewH * anchor);
+    isDragging.value = false;
+    cancelAnimation(targetY);
+    placedFor.current = current;
+    targetY.value = liveY.value;
+    targetY.value = withSpring(dest, {
+      ...LYRICS_SCROLL_SPRING,
+      reduceMotion: motion.reduceMotion.essential,
+    });
+  }, [current, viewH, anchor, targetY, liveY, placed, scrollVersion, offsets, userScroll, placedFor, isDragging]);
+
+  return (
+    <GestureDetector gesture={lineGestures}>
+      <Animated.ScrollView
+        ref={scrollRef}
+        nestedScrollEnabled={nested}
+        fadingEdgeLength={fadingEdge ? { start: fadingEdge, end: 0 } : undefined}
+        onLayout={(e) => onLayoutHeight(e.nativeEvent.layout.height)}
+        onScrollBeginDrag={() => {
+          isDragging.value = true;
+          userScroll.current = true;
+          cancelAnimation(targetY);
+          if (resumeTimer.current) clearTimeout(resumeTimer.current);
+          onDragStart();
+        }}
+        onScrollEndDrag={() => {
+          if (picking) return;
+          onDragEnd();
+        }}
+        onMomentumScrollEnd={() => {
+          if (picking || !userScroll.current) return;
+          onDragEnd();
+        }}
+        contentContainerStyle={[
+          styles.content,
+          (centered || hasDuet) && styles.contentCentered,
+          large && viewH > 0 ? { paddingTop: viewH * anchor, paddingBottom: viewH * (1 - anchor) } : null,
+        ]}
+        showsVerticalScrollIndicator={false}
+      >
+        {children}
+      </Animated.ScrollView>
+    </GestureDetector>
+  );
+}
+
 /**
  * Reusable karaoke list (card and full screen): the current line lights up
  * and grows a little, the rest are dimmed. Auto-scroll keeps the
@@ -309,12 +539,14 @@ function PlainLyricsLines({
  * seeks to that point in the song.
  */
 export function SyncedLyricsView({
+  songId,
   lines,
   large,
   nested,
   fadeColor,
   fadingEdge,
 }: {
+  songId?: string;
   lines: LyricLine[];
   /** Large typography (full screen). */
   large?: boolean;
@@ -322,13 +554,12 @@ export function SyncedLyricsView({
   nested?: boolean;
   /** Color to which the top/bottom edges fade (the background). */
   fadeColor?: string;
-  /** Height the top edge itself fades out over, whatever is behind. Android only. */
+  /** Height the top edge itself fades out over, whatever is behind. Non-Android only. */
   fadingEdge?: number;
 }) {
+  const isAndroid = Platform.OS === 'android';
   // The line, not the position: the position moves twice a second and the
   // line every few, and only a new line has anything to redraw.
-  // Word timing is already precise, so it only gets a small pre-roll.
-  // Hand-tapped line LRC keeps a little more compensation for human reaction.
   const wordTimed = useMemo(
     () => lines.some((line) => line.words && line.words.length > 0),
     [lines],
@@ -346,18 +577,16 @@ export function SyncedLyricsView({
   const [liveCurrent, setLiveCurrent] = useState(-1);
   const [optimisticIndex, setOptimisticIndex] = useState<number | null>(null);
   const startsRef = useSharedValue<number[]>([]);
-  const scrollRef = useAnimatedRef<Animated.ScrollView>();
-  const liveY = useScrollViewOffset(scrollRef);
-  const targetY = useSharedValue(0);
-  const isDragging = useSharedValue(false);
   const offsets = useRef<{ y: number; h: number }[]>([]);
   const userScroll = useRef(false);
+  const scrollYRef = useRef(0);
   const resumeTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const optimisticTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [viewH, setViewH] = useState(0);
   const [browsing, setBrowsing] = useState(false);
   const placedFor = useRef(-1);
   const [placed, setPlaced] = useState(0);
+  const [scrollVersion, setScrollVersion] = useState(0);
   const currentRef = useRef(-1);
 
   useEffect(() => {
@@ -365,17 +594,14 @@ export function SyncedLyricsView({
     offsets.current = [];
     placedFor.current = -1;
     userScroll.current = false;
-    isDragging.value = false;
-    cancelAnimation(targetY);
-    targetY.value = 0;
-    scrollRef.current?.scrollTo({ y: 0, animated: false });
     if (optimisticTimer.current) {
       clearTimeout(optimisticTimer.current);
       optimisticTimer.current = null;
     }
     setOptimisticIndex(null);
     setLiveCurrent(-1);
-  }, [lines, startsRef, targetY, scrollRef, isDragging]);
+    setScrollVersion((v) => v + 1);
+  }, [lines, startsRef]);
 
   useAnimatedReaction(
     () => {
@@ -403,16 +629,10 @@ export function SyncedLyricsView({
   const showJapaneseRomaji = useSettings((s) => s.showJapaneseRomaji);
   // Per-row GPU blur (`filter: [{ blur }]`) creates expensive offscreen RenderEffects
   // on Android and tanks frame pacing; keep live blur strictly off on Android.
-  const blurEnabled = Platform.OS !== 'android' && blurInactiveLyrics && !browsing;
+  const blurEnabled = !isAndroid && blurInactiveLyrics && !browsing;
 
   const hasDuet = useMemo(() => hasDuetVoices(lines), [lines]);
-  const romajiByIndex = useMemo(
-    () =>
-      lines.map((l) =>
-        showJapaneseRomaji && !l.translation ? kanaToRomaji(l.value) || undefined : undefined,
-      ),
-    [lines, showJapaneseRomaji],
-  );
+  const romajiByIndex = useJapaneseRomaji(songId, lines, showJapaneseRomaji);
 
   const onMeasure = useCallback((index: number, y: number, h: number) => {
     const previous = offsets.current[index];
@@ -423,32 +643,25 @@ export function SyncedLyricsView({
     }
   }, []);
 
-  // Push targetY from the UI thread, never fighting an active user drag.
-  useAnimatedReaction(
-    () => targetY.value,
-    (y, prev) => {
-      if (!isDragging.value && prev !== null && y !== prev) {
-        scrollTo(scrollRef, 0, y, false);
-      }
-    },
-  );
-
   const scheduleAutoScrollResume = useCallback(() => {
     if (resumeTimer.current) clearTimeout(resumeTimer.current);
     resumeTimer.current = setTimeout(() => {
-      isDragging.value = false;
       userScroll.current = false;
-      setBrowsing(false);
+      if (!isAndroid) setBrowsing(false);
+      setPlaced((n) => n + 1);
     }, 3000);
-  }, [isDragging]);
+  }, [isAndroid]);
+
+  const onDragStart = useCallback(() => {
+    if (!isAndroid) setBrowsing(true);
+  }, [isAndroid]);
 
   const onLineTap = useCallback(
     (lineIndex: number, sec: number) => {
       if (resumeTimer.current) clearTimeout(resumeTimer.current);
       if (optimisticTimer.current) clearTimeout(optimisticTimer.current);
-      isDragging.value = false;
       userScroll.current = false;
-      setBrowsing(false);
+      if (!isAndroid) setBrowsing(false);
       // Immediate optimistic highlight + scroll response without waiting for JS heartbeat.
       setOptimisticIndex(lineIndex);
       setLiveCurrent(lineIndex);
@@ -457,19 +670,19 @@ export function SyncedLyricsView({
       }, 800);
       seekTo(sec);
     },
-    [seekTo, isDragging],
+    [seekTo, isAndroid],
   );
 
   const lineAt = useCallback(
     (yInView: number) => {
-      const contentY = yInView + liveY.value;
+      const contentY = yInView + scrollYRef.current;
       for (let i = 0; i < lines.length; i++) {
         const m = offsets.current[i];
         if (m && contentY >= m.y && contentY < m.y + m.h) return i;
       }
       return -1;
     },
-    [lines, liveY],
+    [lines],
   );
 
   // ── Picking lines to share (#315) ──────────────────────────────────────────
@@ -478,10 +691,9 @@ export function SyncedLyricsView({
   const picking = picked.size > 0;
   const stopPicking = useCallback(() => {
     setPicked(NO_LINES);
-    isDragging.value = false;
     userScroll.current = false;
-    setBrowsing(false);
-  }, [isDragging]);
+    if (!isAndroid) setBrowsing(false);
+  }, [isAndroid]);
   useEffect(() => stopPicking(), [lines, stopPicking]);
   const startPicking = useCallback(
     (yInView: number) => {
@@ -489,12 +701,11 @@ export function SyncedLyricsView({
       if (i < 0 || !lines[i].value.trim()) return;
       haptic('medium');
       if (resumeTimer.current) clearTimeout(resumeTimer.current);
-      isDragging.value = true;
       userScroll.current = true;
-      setBrowsing(true);
+      if (!isAndroid) setBrowsing(true);
       setPicked(new Set([i]));
     },
-    [lineAt, lines, isDragging],
+    [lineAt, lines, isAndroid],
   );
   const togglePicked = useCallback(
     (i: number) => {
@@ -545,20 +756,6 @@ export function SyncedLyricsView({
     });
   const lineGestures = Gesture.Exclusive(holdGesture, tapGesture);
 
-  useEffect(() => {
-    if (current < 0 || viewH === 0 || userScroll.current) return;
-    const m = offsets.current[current];
-    if (m === undefined) return;
-    const dest = Math.max(0, m.y - viewH * anchor);
-    cancelAnimation(targetY);
-    placedFor.current = current;
-    targetY.value = liveY.value;
-    targetY.value = withSpring(dest, {
-      ...LYRICS_SCROLL_SPRING,
-      reduceMotion: motion.reduceMotion.essential,
-    });
-  }, [current, viewH, anchor, targetY, liveY, placed]);
-
   useEffect(
     () => () => {
       if (resumeTimer.current) clearTimeout(resumeTimer.current);
@@ -568,36 +765,32 @@ export function SyncedLyricsView({
   );
 
   const fadeH = large ? 56 : 36;
+  const ScrollHost = isAndroid ? AndroidSyncedScroll : DefaultSyncedScroll;
 
   return (
     <View style={styles.wrap}>
-      <GestureDetector gesture={lineGestures}>
-      <Animated.ScrollView
-        ref={scrollRef}
-        nestedScrollEnabled={nested}
-        fadingEdgeLength={fadingEdge ? { start: fadingEdge, end: 0 } : undefined}
-        onLayout={(e) => setViewH(e.nativeEvent.layout.height)}
-        onScrollBeginDrag={() => {
-          isDragging.value = true;
-          userScroll.current = true;
-          setBrowsing(true);
-          cancelAnimation(targetY);
-          if (resumeTimer.current) clearTimeout(resumeTimer.current);
-        }}
-        onScrollEndDrag={() => {
-          if (picking) return;
-          scheduleAutoScrollResume();
-        }}
-        onMomentumScrollEnd={() => {
-          if (picking || !userScroll.current) return;
-          scheduleAutoScrollResume();
-        }}
-        contentContainerStyle={[
-          styles.content,
-          (centered || hasDuet) && styles.contentCentered,
-          large && viewH > 0 ? { paddingTop: viewH * anchor, paddingBottom: viewH * (1 - anchor) } : null,
-        ]}
-        showsVerticalScrollIndicator={false}
+      <ScrollHost
+        lines={lines}
+        nested={nested}
+        large={large}
+        anchor={anchor}
+        centered={centered}
+        hasDuet={hasDuet}
+        fadingEdge={isAndroid ? undefined : fadingEdge}
+        current={current}
+        viewH={viewH}
+        placed={placed}
+        picking={picking}
+        offsets={offsets}
+        userScroll={userScroll}
+        placedFor={placedFor}
+        resumeTimer={resumeTimer}
+        scrollYRef={scrollYRef}
+        scrollVersion={scrollVersion}
+        onLayoutHeight={setViewH}
+        onDragStart={onDragStart}
+        onDragEnd={scheduleAutoScrollResume}
+        lineGestures={lineGestures}
       >
         {hasIntroGap(lines) && (lines[0].start ?? 0) > 0 ? (
           <GapDots start={0} end={lines[0].start ?? 0} pos={gapClock} large={large} />
@@ -623,7 +816,7 @@ export function SyncedLyricsView({
                 words={line.words}
                 active={i === current}
                 past={current >= 0 && i < current}
-                blurRadius={Platform.OS === 'android' ? 0 : lyricBlurRadius(i, current, blurEnabled)}
+                blurRadius={isAndroid ? 0 : lyricBlurRadius(i, current, blurEnabled)}
                 large={large}
                 size={size}
                 weight={weight}
@@ -638,8 +831,7 @@ export function SyncedLyricsView({
             </Fragment>
           );
         })}
-      </Animated.ScrollView>
-      </GestureDetector>
+      </ScrollHost>
       {fadeColor ? (
         <>
           <LinearGradient
@@ -770,6 +962,7 @@ function LyricRowInner({
   const blur = useSharedValue(blurRadius);
 
   useEffect(() => {
+    if (Platform.OS === 'android') return;
     focus.value = withTiming(active ? 1 : 0, {
       duration: motion.duration.scroll,
       easing: motion.easing.move,
@@ -779,7 +972,7 @@ function LyricRowInner({
 
   useEffect(() => {
     dim.value = withTiming(targetOpacity, {
-      duration: motion.duration.scroll,
+      duration: Platform.OS === 'android' ? 190 : motion.duration.scroll,
       easing: motion.easing.move,
       reduceMotion: motion.reduceMotion.essential,
     });
@@ -798,7 +991,6 @@ function LyricRowInner({
     if (Platform.OS === 'android') {
       return {
         opacity: dim.value,
-        transform: [{ scale: 1 + focus.value * LYRICS_ACTIVE_SCALE_DELTA }],
       };
     }
     const radius = blur.value;
