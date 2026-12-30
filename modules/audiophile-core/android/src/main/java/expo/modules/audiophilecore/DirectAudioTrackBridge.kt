@@ -101,6 +101,68 @@ class DirectAudioTrackBridge(private val context: Context) {
       dev.type == AudioDeviceInfo.TYPE_USB_HEADSET
   }
 
+  private fun bytesPerSampleForEncoding(encoding: Int): Int {
+    return when {
+      encoding == AudioFormat.ENCODING_PCM_16BIT -> 2
+      encoding == AudioFormat.ENCODING_PCM_FLOAT -> 4
+      Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+        encoding == AudioFormat.ENCODING_PCM_24BIT_PACKED -> 3
+      Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+        encoding == AudioFormat.ENCODING_PCM_32BIT -> 4
+      else -> 2
+    }
+  }
+
+  private fun alignedBufferSize(
+    sampleRate: Int,
+    channelMask: Int,
+    channels: Int,
+    encoding: Int,
+  ): Int {
+    val minBuf = AudioTrack.getMinBufferSize(sampleRate, channelMask, encoding)
+    if (minBuf <= 0) return -1
+    val bytesPerSample = bytesPerSampleForEncoding(encoding)
+    val frameSize = channels.coerceAtLeast(1) * bytesPerSample
+    val raw = (minBuf * 4).coerceAtLeast(16_384)
+    return ((raw + frameSize - 1) / frameSize) * frameSize
+  }
+
+  private fun tryBuildAudioTrack(
+    attrs: AudioAttributes,
+    format: AudioFormat,
+    channels: Int,
+  ): Pair<AudioTrack?, String?> {
+    val chCount = format.channelCount.takeIf { it > 0 } ?: channels.coerceAtLeast(1)
+    val bufferSize = alignedBufferSize(format.sampleRate, format.channelMask, chCount, format.encoding)
+    if (bufferSize <= 0) {
+      return null to "getMinBufferSize returned <= 0 (${format.sampleRate}Hz, ${encodingName(format.encoding)}, ch=$chCount)"
+    }
+    return try {
+      val built = AudioTrack.Builder()
+        .setAudioAttributes(attrs)
+        .setAudioFormat(format)
+        .setBufferSizeInBytes(bufferSize)
+        .setTransferMode(AudioTrack.MODE_STREAM)
+        .build()
+      if (built.state != AudioTrack.STATE_INITIALIZED) {
+        try {
+          built.release()
+        } catch (_: Throwable) {
+          // ignore
+        }
+        null to "AudioTrack uninitialized (${format.sampleRate}Hz, ${encodingName(format.encoding)}, buf=$bufferSize)"
+      } else {
+        built to null
+      }
+    } catch (t: Throwable) {
+      null to "${t.javaClass.simpleName}: ${t.message} (${format.sampleRate}Hz, ${encodingName(format.encoding)}, buf=$bufferSize)"
+    }
+  }
+
+  private fun pickPreferredOutputDevice(outputs: Array<AudioDeviceInfo>): AudioDeviceInfo? {
+    return outputs.firstOrNull { isUsbAudioDeviceInfo(it) }
+  }
+
   private fun deviceTypeName(type: Int): String {
     return when {
       type == AudioDeviceInfo.TYPE_USB_DEVICE -> "TYPE_USB_DEVICE"
@@ -173,13 +235,7 @@ class DirectAudioTrackBridge(private val context: Context) {
       val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
       val allOutputs = audioManager?.getDevices(AudioManager.GET_DEVICES_OUTPUTS) ?: emptyArray()
       val usbDevices = allOutputs.filter { isUsbAudioDeviceInfo(it) }
-      var preferredDevice: AudioDeviceInfo? =
-        usbDevices.firstOrNull()
-          ?: allOutputs.firstOrNull {
-            it.type == AudioDeviceInfo.TYPE_WIRED_HEADPHONES ||
-              it.type == AudioDeviceInfo.TYPE_WIRED_HEADSET
-          }
-          ?: allOutputs.firstOrNull()
+      var preferredDevice: AudioDeviceInfo? = pickPreferredOutputDevice(allOutputs)
 
       diagLog(
         "[USB-HAL] open(rate=$sampleRate, ch=$channels, bits=$bitDepth, reqBP=$requestBitPerfect, sdk=${Build.VERSION.SDK_INT}) " +
@@ -292,19 +348,61 @@ class DirectAudioTrackBridge(private val context: Context) {
         }
       }
 
-      val minBuf = AudioTrack.getMinBufferSize(
-        chosenFormat.sampleRate,
-        chosenFormat.channelMask,
-        chosenFormat.encoding,
-      ).coerceAtLeast(16_384)
-      val bufferSize = minBuf * 4
+      val originalEncoding = chosenFormat.encoding
+      var (builtTrack, buildErr) = tryBuildAudioTrack(attrs, chosenFormat, channels)
+      if (builtTrack == null) {
+        diagLog(
+          "[USB-HAL] AudioTrack build failed for ${encodingName(originalEncoding)} (mode=$mode): $buildErr",
+        )
+        if (usedPreferredMixer && Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+          try {
+            val dev = activeDevice
+            val a = activeAttrs
+            if (audioManager != null && a != null && dev != null) {
+              audioManager.clearPreferredMixerAttributes(a, dev)
+            }
+          } catch (_: Throwable) {
+            // ignore
+          }
+          usedPreferredMixer = false
+          activeAttrs = null
+          activeDevice = null
+        }
+        mode = 0
 
-      val built = AudioTrack.Builder()
-        .setAudioAttributes(attrs)
-        .setAudioFormat(chosenFormat)
-        .setBufferSizeInBytes(bufferSize)
-        .setTransferMode(AudioTrack.MODE_STREAM)
-        .build()
+        val fallbackEncodings = listOf(
+          AudioFormat.ENCODING_PCM_FLOAT,
+          AudioFormat.ENCODING_PCM_16BIT,
+        ).filter { it != originalEncoding }
+
+        for (fallbackEnc in fallbackEncodings) {
+          val candidateFmt = AudioFormat.Builder()
+            .setSampleRate(sampleRate)
+            .setChannelMask(channelMask)
+            .setEncoding(fallbackEnc)
+            .build()
+          val (candidateTrack, candidateErr) = tryBuildAudioTrack(attrs, candidateFmt, channels)
+          if (candidateTrack != null) {
+            diagLog(
+              "[USB-HAL] Fallback encoding succeeded: ${encodingName(originalEncoding)} -> ${encodingName(fallbackEnc)} (${sampleRate}Hz, ch=$channels)",
+            )
+            chosenFormat = candidateFmt
+            builtTrack = candidateTrack
+            break
+          } else {
+            diagLog(
+              "[USB-HAL] Fallback encoding ${encodingName(fallbackEnc)} failed: $candidateErr",
+            )
+          }
+        }
+      }
+
+      val built = builtTrack ?: run {
+        diagLog("[USB-HAL] All AudioTrack encoding candidates failed for ${sampleRate}Hz/ch=$channels")
+        actualDeviceNameVal = ""
+        actualSystemMixerBypassedVal = false
+        return -1
+      }
 
       if (preferredDevice != null && (mode == 2 || isUsbAudioDeviceInfo(preferredDevice))) {
         try {
