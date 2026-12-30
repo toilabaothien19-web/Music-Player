@@ -53,9 +53,9 @@ export default function PlaybackSettings() {
   const offline = useAuthStore((s) => s.offline);
   const serverType = useAuthStore((s) => s.auth?.serverType);
   const local = useLocalProfile();
-  const audiophileEnabled = useAudiophile((s) => s.enabled);
+  const audiophileAvailable = useAudiophile((s) => s.nativeAvailable);
   const audiophileBitPerfect = useAudiophile((s) => s.bitPerfect);
-  const rgBypassed = Platform.OS === 'android' && audiophileEnabled && audiophileBitPerfect;
+  const rgBypassed = Platform.OS === 'android' && audiophileAvailable && audiophileBitPerfect;
   const maxBitRate = useSettings((s) => s.maxBitRate);
   const setMaxBitRate = useSettings((s) => s.setMaxBitRate);
   const maxBitRateCellular = useSettings((s) => s.maxBitRateCellular);

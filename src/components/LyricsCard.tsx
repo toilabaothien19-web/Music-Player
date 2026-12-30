@@ -8,7 +8,7 @@
 import Icon from '@/components/Icon';
 import { LinearGradient } from 'expo-linear-gradient';
 import * as Font from 'expo-font';
-import { Fragment, memo, useCallback, useEffect, useRef, useState } from 'react';
+import { Fragment, memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ActivityIndicator,
   BackHandler,
@@ -31,6 +31,7 @@ import Animated, {
   useScrollViewOffset,
   useSharedValue,
   type SharedValue,
+  withSpring,
   withTiming,
 } from 'react-native-reanimated';
 import { scheduleOnRN } from 'react-native-worklets';
@@ -38,13 +39,19 @@ import { scheduleOnRN } from 'react-native-worklets';
 import { COVER, songCoverUrl, type Song } from '@/api/data';
 import { useCoverRadius } from '@/components/Cover';
 import { KaraokeWords } from '@/components/KaraokeWords';
-import { type LyricLine, type LyricWord } from '@/api/subsonic';
+import { type LyricLine, type LyricVoice, type LyricWord } from '@/api/subsonic';
 import { useDominantColor } from '@/hooks/useDominantColor';
 import { useLyrics } from '@/hooks/useLyrics';
 import { usePositionClock } from '@/hooks/usePositionClock';
 import { useT } from '@/i18n';
 import { haptic } from '@/lib/haptics';
-import { lyricBlurRadius, WORD_SWEEP_LEAD_MS } from '@/lib/lyricMotion';
+import {
+  LYRICS_ACTIVE_SCALE_DELTA,
+  LYRICS_SCROLL_SPRING,
+  lyricBlurRadius,
+  WORD_SWEEP_LEAD_MS,
+} from '@/lib/lyricMotion';
+import { hasDuetVoices } from '@/lib/lyricWords';
 import { kanaToRomaji } from '@/lib/japaneseRomaji';
 import { lyricsShareText } from '@/lib/lyricShare';
 import { clamp01, hasGapAfter, hasIntroGap, lineEndMs } from '@/lib/lyricSweep';
@@ -105,7 +112,8 @@ export function LyricsCard() {
   );
   const bg = tinted ? dominant : colors.surface;
   const lineStyle = useLyricsLineStyle();
-  const centered = useSettings((s) => s.lyricsAlign) === 'center';
+  const align = useSettings((s) => s.lyricsAlign);
+  const centered = align === 'center';
   const showJapaneseRomaji = useSettings((s) => s.showJapaneseRomaji);
 
   if (!data || !song) return null;
@@ -152,23 +160,12 @@ export function LyricsCard() {
             showsVerticalScrollIndicator={false}
             contentContainerStyle={[styles.content, centered && styles.contentCentered]}
           >
-            {showJapaneseRomaji ? (
-              data.lines.map((l, idx) => {
-                const romaji = !l.translation ? kanaToRomaji(l.value) : '';
-                return (
-                  <View key={idx}>
-                    <Text style={lineStyle}>{l.value || ' '}</Text>
-                    {romaji ? (
-                      <Text style={[styles.translationLine, centered && lyricsStyles.centered]}>
-                        {romaji}
-                      </Text>
-                    ) : null}
-                  </View>
-                );
-              })
-            ) : (
-              <Text style={lineStyle}>{data.lines.map((l) => l.value).join('\n')}</Text>
-            )}
+            <PlainLyricsLines
+              lines={data.lines}
+              lineStyle={lineStyle}
+              align={align}
+              showJapaneseRomaji={showJapaneseRomaji}
+            />
           </ScrollView>
         )}
       </View>
@@ -188,7 +185,8 @@ export function CoverLyrics({ size, onClose }: { size: number; onClose: () => vo
   const song = usePlayerStore(currentSong);
   const { data, isLoading } = useLyrics(song ?? undefined);
   const lineStyle = useLyricsLineStyle();
-  const centered = useSettings((s) => s.lyricsAlign) === 'center';
+  const align = useSettings((s) => s.lyricsAlign);
+  const centered = align === 'center';
   const showJapaneseRomaji = useSettings((s) => s.showJapaneseRomaji);
 
   return (
@@ -209,23 +207,12 @@ export function CoverLyrics({ size, onClose }: { size: number; onClose: () => vo
             showsVerticalScrollIndicator={false}
             contentContainerStyle={[styles.content, centered && styles.contentCentered]}
           >
-            {showJapaneseRomaji ? (
-              data.lines.map((l, idx) => {
-                const romaji = !l.translation ? kanaToRomaji(l.value) : '';
-                return (
-                  <View key={idx}>
-                    <Text style={lineStyle}>{l.value || ' '}</Text>
-                    {romaji ? (
-                      <Text style={[styles.translationLine, centered && lyricsStyles.centered]}>
-                        {romaji}
-                      </Text>
-                    ) : null}
-                  </View>
-                );
-              })
-            ) : (
-              <Text style={lineStyle}>{data.lines.map((l) => l.value).join('\n')}</Text>
-            )}
+            <PlainLyricsLines
+              lines={data.lines}
+              lineStyle={lineStyle}
+              align={align}
+              showJapaneseRomaji={showJapaneseRomaji}
+            />
           </ScrollView>
         ) : (
           <View style={styles.coverStatus}>
@@ -243,6 +230,75 @@ export function CoverLyrics({ size, onClose }: { size: number; onClose: () => vo
         <Icon name="image-outline" size={16} color={colors.onInverse} />
       </Pressable>
     </View>
+  );
+}
+
+/** Renders plain (unsynced) lines with duet alignment, backing size, translation, and Romaji. */
+function PlainLyricsLines({
+  lines,
+  lineStyle,
+  align,
+  showJapaneseRomaji,
+}: {
+  lines: LyricLine[];
+  lineStyle: ReturnType<typeof useLyricsLineStyle>;
+  align: LyricsAlign;
+  showJapaneseRomaji: boolean;
+}) {
+  const hasDuet = useMemo(() => hasDuetVoices(lines), [lines]);
+  const needsPerLine =
+    showJapaneseRomaji || hasDuet || lines.some((l) => l.isBacking || l.translation);
+
+  if (!needsPerLine) {
+    return <Text style={lineStyle}>{lines.map((l) => l.value).join('\n')}</Text>;
+  }
+
+  const flattened = StyleSheet.flatten(lineStyle) as TextStyle;
+  const backingFontSize = flattened.fontSize ? Math.round(flattened.fontSize * 0.82) : undefined;
+  const backingLineHeight = flattened.lineHeight
+    ? Math.round(flattened.lineHeight * 0.82)
+    : undefined;
+
+  return (
+    <>
+      {lines.map((l, idx) => {
+        const lineAlign: LyricsAlign =
+          hasDuet && l.voice === 'v2' ? 'right' : hasDuet && l.voice === 'v1' ? 'left' : align;
+        const romaji = showJapaneseRomaji && !l.translation ? kanaToRomaji(l.value) : '';
+        const subText = l.translation || romaji;
+        return (
+          <View key={idx}>
+            <Text
+              style={[
+                lineStyle,
+                lineAlign === 'left' && lyricsStyles.leftAligned,
+                lineAlign === 'center' && lyricsStyles.centered,
+                lineAlign === 'right' && lyricsStyles.rightAligned,
+                l.isBacking && {
+                  opacity: 0.72,
+                  ...(backingFontSize ? { fontSize: backingFontSize } : {}),
+                  ...(backingLineHeight ? { lineHeight: backingLineHeight } : {}),
+                },
+              ]}
+            >
+              {l.value || ' '}
+            </Text>
+            {subText ? (
+              <Text
+                style={[
+                  styles.translationLine,
+                  lineAlign === 'center' && lyricsStyles.centered,
+                  lineAlign === 'right' && lyricsStyles.rightAligned,
+                  l.isBacking && styles.backingTranslation,
+                ]}
+              >
+                {subText}
+              </Text>
+            ) : null}
+          </View>
+        );
+      })}
+    </>
   );
 }
 
@@ -273,7 +329,10 @@ export function SyncedLyricsView({
   // line every few, and only a new line has anything to redraw.
   // Word timing is already precise, so it only gets a small pre-roll.
   // Hand-tapped line LRC keeps a little more compensation for human reaction.
-  const wordTimed = lines.some((line) => line.words && line.words.length > 0);
+  const wordTimed = useMemo(
+    () => lines.some((line) => line.words && line.words.length > 0),
+    [lines],
+  );
   const lead = wordTimed ? WORD_SWEEP_LEAD_MS : 250;
   const tickCurrent = usePlayerStore((s) => {
     const posMs = s.positionSec * 1000 + lead;
@@ -283,42 +342,41 @@ export function SyncedLyricsView({
   });
   const seekTo = usePlayerStore((s) => s.seekTo);
   const t = useT();
-  // Millisecond clock shared by the gap leaders: same runway pattern as the
-  // karaoke words (re-anchored on every store beat, gliding between them),
-  // one per list instead of one per row.
   const gapClock = usePositionClock();
-  // The store beats twice a second: a line whose first word is shorter than
-  // the wait mounts already sung, and the sweep jumps straight past it. The
-  // list clock glides on the UI thread instead, so the flip is derived from
-  // it exactly at the boundary (same rule as the store pass, same lead). It
-  // fires once per line, like before - only on time.
   const [liveCurrent, setLiveCurrent] = useState(-1);
+  const [optimisticIndex, setOptimisticIndex] = useState<number | null>(null);
   const startsRef = useSharedValue<number[]>([]);
   const scrollRef = useAnimatedRef<Animated.ScrollView>();
-  // Real scroll position (regardless of who moved it: user or auto-scroll).
   const liveY = useScrollViewOffset(scrollRef);
-  // Auto-scroll target. Animated with Reanimated (not native smooth-scroll) for
-  // two reasons: native respects the system animation scale (with "reduced
-  // motion" it snaps abruptly) and while running, the ScrollView swallows taps
-  // on the lines.
   const targetY = useSharedValue(0);
+  const isDragging = useSharedValue(false);
   const offsets = useRef<{ y: number; h: number }[]>([]);
   const userScroll = useRef(false);
   const resumeTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const optimisticTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [viewH, setViewH] = useState(0);
   const [browsing, setBrowsing] = useState(false);
-  /** The line already positioned for, so a measurement only speaks up once. */
   const placedFor = useRef(-1);
+  const [placed, setPlaced] = useState(0);
+  const currentRef = useRef(-1);
+
   useEffect(() => {
     startsRef.value = lines.map((line) => line.start ?? 0);
     offsets.current = [];
     placedFor.current = -1;
     userScroll.current = false;
+    isDragging.value = false;
     cancelAnimation(targetY);
     targetY.value = 0;
     scrollRef.current?.scrollTo({ y: 0, animated: false });
+    if (optimisticTimer.current) {
+      clearTimeout(optimisticTimer.current);
+      optimisticTimer.current = null;
+    }
+    setOptimisticIndex(null);
     setLiveCurrent(-1);
-  }, [lines, startsRef, targetY, scrollRef]);
+  }, [lines, startsRef, targetY, scrollRef, isDragging]);
+
   useAnimatedReaction(
     () => {
       const posMs = gapClock.value + lead;
@@ -331,28 +389,11 @@ export function SyncedLyricsView({
       if (at !== prev) scheduleOnRN(setLiveCurrent, at);
     },
   );
-  const current = liveCurrent >= 0 ? liveCurrent : tickCurrent;
-  /**
-   * Bumped when the line being aimed at finally reports where it is.
-   *
-   * The positioning below waits for that, and reads it out of a ref, and a ref
-   * filling up re-renders nothing: opening the lyrics part way through a song
-   * left them at the top, because by the time the line answered there was
-   * nothing listening. What ran the positioning next was the song moving on a
-   * line, so they sat still and then travelled, one line late, every time. Now
-   * the measurement says so itself.
-   */
-  const [placed, setPlaced] = useState(0);
-  /** The line already positioned for, so a measurement only speaks up once. */
-  const placedFor = useRef(-1);
-  /** What `onMeasure` needs to know without being rebuilt on every line. */
-  const currentRef = useRef(-1);
 
+  const current =
+    optimisticIndex !== null ? optimisticIndex : liveCurrent >= 0 ? liveCurrent : tickCurrent;
   currentRef.current = current;
 
-  // In full screen we anchor the active line near the center (and pad
-  // top/bottom) so that when the song starts, the lyrics begin centered and
-  // readable, not stuck to the top edge. On the small card, higher up.
   const anchor = large ? 0.42 : 0.3;
   const size = useSettings((s) => s.lyricsSize);
   const weight = useSettings((s) => s.lyricsWeight);
@@ -360,45 +401,65 @@ export function SyncedLyricsView({
   const centered = align === 'center';
   const blurInactiveLyrics = useSettings((s) => s.blurInactiveLyrics);
   const showJapaneseRomaji = useSettings((s) => s.showJapaneseRomaji);
-  const blurEnabled = blurInactiveLyrics && !browsing;
+  // Per-row GPU blur (`filter: [{ blur }]`) creates expensive offscreen RenderEffects
+  // on Android and tanks frame pacing; keep live blur strictly off on Android.
+  const blurEnabled = Platform.OS !== 'android' && blurInactiveLyrics && !browsing;
+
+  const hasDuet = useMemo(() => hasDuetVoices(lines), [lines]);
+  const romajiByIndex = useMemo(
+    () =>
+      lines.map((l) =>
+        showJapaneseRomaji && !l.translation ? kanaToRomaji(l.value) || undefined : undefined,
+      ),
+    [lines, showJapaneseRomaji],
+  );
 
   const onMeasure = useCallback((index: number, y: number, h: number) => {
     const previous = offsets.current[index];
     offsets.current[index] = { y, h };
-    // The active row speaks once when it first appears, then again only if a
-    // typography change actually moved or resized it. That recentres a line
-    // immediately after the listener changes the font size without turning
-    // every ordinary layout pass into another render.
     const changed = previous === undefined || previous.y !== y || previous.h !== h;
     if (index === currentRef.current && (placedFor.current !== index || changed)) {
       setPlaced((n) => n + 1);
     }
   }, []);
 
-  // Each targetY change pushes the scroll from the UI thread.
+  // Push targetY from the UI thread, never fighting an active user drag.
   useAnimatedReaction(
     () => targetY.value,
     (y, prev) => {
-      if (prev !== null && y !== prev) scrollTo(scrollRef, 0, y, false);
+      if (!isDragging.value && prev !== null && y !== prev) {
+        scrollTo(scrollRef, 0, y, false);
+      }
     },
   );
 
-  // Tapping a line is an intentional seek: we cancel the auto-scroll pause
-  // triggered by manual scroll (the user usually scrolled to reach this
-  // line), so the focus recenters on the chosen line instantly.
-  const onLineTap = useCallback(
-    (sec: number) => {
-      if (resumeTimer.current) clearTimeout(resumeTimer.current);
+  const scheduleAutoScrollResume = useCallback(() => {
+    if (resumeTimer.current) clearTimeout(resumeTimer.current);
+    resumeTimer.current = setTimeout(() => {
+      isDragging.value = false;
       userScroll.current = false;
       setBrowsing(false);
+    }, 3000);
+  }, [isDragging]);
+
+  const onLineTap = useCallback(
+    (lineIndex: number, sec: number) => {
+      if (resumeTimer.current) clearTimeout(resumeTimer.current);
+      if (optimisticTimer.current) clearTimeout(optimisticTimer.current);
+      isDragging.value = false;
+      userScroll.current = false;
+      setBrowsing(false);
+      // Immediate optimistic highlight + scroll response without waiting for JS heartbeat.
+      setOptimisticIndex(lineIndex);
+      setLiveCurrent(lineIndex);
+      optimisticTimer.current = setTimeout(() => {
+        setOptimisticIndex(null);
+      }, 800);
       seekTo(sec);
     },
-    [seekTo],
+    [seekTo, isDragging],
   );
 
-  // Taps are detected with a separate gesture (not each line's onPress): the
-  // gesture coexists with scroll and works even while auto-scroll is active.
-  // The line is located by vertical position using actual measurements.
   const lineAt = useCallback(
     (yInView: number) => {
       const contentY = yInView + liveY.value;
@@ -412,35 +473,28 @@ export function SyncedLyricsView({
   );
 
   // ── Picking lines to share (#315) ──────────────────────────────────────────
-  // Full screen only: the card in the player is a glance, not a place to work.
-  // A hold on a line picks it and starts the picking; while it lasts a tap adds
-  // or takes away a line instead of seeking, and the auto-scroll holds still so
-  // the lines stay under the finger. Picking the last one away, sharing, or
-  // Back ends it.
   const pickable = !!large;
   const [picked, setPicked] = useState<ReadonlySet<number>>(NO_LINES);
   const picking = picked.size > 0;
   const stopPicking = useCallback(() => {
     setPicked(NO_LINES);
+    isDragging.value = false;
     userScroll.current = false;
     setBrowsing(false);
-  }, []);
-  // Another song's lyrics are not a selection of this one's, and the
-  // auto-scroll comes back with them: emptying the selection alone would leave
-  // it held still, since nothing else wakes it up while picking.
+  }, [isDragging]);
   useEffect(() => stopPicking(), [lines, stopPicking]);
   const startPicking = useCallback(
     (yInView: number) => {
       const i = lineAt(yInView);
-      // A ♪ row of an instrumental gap has nothing in it to share.
       if (i < 0 || !lines[i].value.trim()) return;
       haptic('medium');
       if (resumeTimer.current) clearTimeout(resumeTimer.current);
+      isDragging.value = true;
       userScroll.current = true;
       setBrowsing(true);
       setPicked(new Set([i]));
     },
-    [lineAt, lines],
+    [lineAt, lines, isDragging],
   );
   const togglePicked = useCallback(
     (i: number) => {
@@ -473,7 +527,7 @@ export function SyncedLyricsView({
       const i = lineAt(yInView);
       if (i < 0) return;
       if (picking) togglePicked(i);
-      else if (lines[i].start !== undefined) onLineTap(lines[i].start! / 1000);
+      else if (lines[i].start !== undefined) onLineTap(i, lines[i].start! / 1000);
     },
     [lineAt, lines, onLineTap, picking, togglePicked],
   );
@@ -483,10 +537,6 @@ export function SyncedLyricsView({
     .onEnd((e) => {
       scheduleOnRN(handleTap, e.y);
     });
-  // Ahead of the tap: a tap is only a tap once the hold has failed, which it
-  // does the moment the finger lifts, so a quick tap still seeks at once. A
-  // hold fails on its own as soon as the finger moves, so scrolling is left
-  // alone too.
   const holdGesture = Gesture.LongPress()
     .enabled(pickable)
     .minDuration(450)
@@ -502,15 +552,9 @@ export function SyncedLyricsView({
     const dest = Math.max(0, m.y - viewH * anchor);
     cancelAnimation(targetY);
     placedFor.current = current;
-    // We start from the real position (the user may have scrolled) and animate
-    // ourselves: same path on any device, regardless of whether the system
-    // ignores animations. Opening part way through a song is the same journey
-    // as any other, taken as soon as there is somewhere to go rather than at
-    // the next line.
     targetY.value = liveY.value;
-    targetY.value = withTiming(dest, {
-      duration: motion.duration.scroll,
-      easing: motion.easing.move,
+    targetY.value = withSpring(dest, {
+      ...LYRICS_SCROLL_SPRING,
       reduceMotion: motion.reduceMotion.essential,
     });
   }, [current, viewH, anchor, targetY, liveY, placed]);
@@ -518,6 +562,7 @@ export function SyncedLyricsView({
   useEffect(
     () => () => {
       if (resumeTimer.current) clearTimeout(resumeTimer.current);
+      if (optimisticTimer.current) clearTimeout(optimisticTimer.current);
     },
     [],
   );
@@ -533,25 +578,23 @@ export function SyncedLyricsView({
         fadingEdgeLength={fadingEdge ? { start: fadingEdge, end: 0 } : undefined}
         onLayout={(e) => setViewH(e.nativeEvent.layout.height)}
         onScrollBeginDrag={() => {
+          isDragging.value = true;
           userScroll.current = true;
           setBrowsing(true);
           cancelAnimation(targetY);
           if (resumeTimer.current) clearTimeout(resumeTimer.current);
         }}
         onScrollEndDrag={() => {
-          // Scrolling to reach more lines to pick is part of the picking: the
-          // auto-scroll comes back when it ends, not three seconds after a drag.
           if (picking) return;
-          resumeTimer.current = setTimeout(() => {
-            userScroll.current = false;
-            setBrowsing(false);
-          }, 3000);
+          scheduleAutoScrollResume();
+        }}
+        onMomentumScrollEnd={() => {
+          if (picking || !userScroll.current) return;
+          scheduleAutoScrollResume();
         }}
         contentContainerStyle={[
           styles.content,
-          centered && styles.contentCentered,
-          // Padding so the first/last line can rest at the anchor (center)
-          // instead of being stuck at the top/bottom. Full screen only.
+          (centered || hasDuet) && styles.contentCentered,
           large && viewH > 0 ? { paddingTop: viewH * anchor, paddingBottom: viewH * (1 - anchor) } : null,
         ]}
         showsVerticalScrollIndicator={false}
@@ -560,35 +603,39 @@ export function SyncedLyricsView({
           <GapDots start={0} end={lines[0].start ?? 0} pos={gapClock} large={large} />
         ) : null}
         {lines.map((line, i) => {
-          // Computed here so the leader below reads the same silence the
-          // scroll lead was derived from.
           const gap = hasGapAfter(lines, i) ? gapBounds(lines, i) : null;
-          const subLine =
-            line.translation || (showJapaneseRomaji ? kanaToRomaji(line.value) || undefined : undefined);
+          const rowAlign: LyricsAlign =
+            hasDuet && line.voice === 'v2'
+              ? 'right'
+              : hasDuet && line.voice === 'v1'
+                ? 'left'
+                : align;
           return (
-          // Fragment, not a View: LyricRow's own onLayout must report `y`
-          // relative to the scroll content. A wrapper would reset every row
-          // to y≈0 and both auto-scroll and tap-to-seek would aim at the top.
-          <Fragment key={i}>
-          <LyricRow
-            key={i}
-            index={i}
-            text={line.value.trim() || '♪'}
-            translation={subLine}
-            words={line.words}
-            active={i === current}
-            past={current >= 0 && i < current}
-            blurRadius={lyricBlurRadius(i, current, blurEnabled)}
-            large={large}
-            size={size}
-            weight={weight}
-            centered={centered}
-            align={align}
-            onMeasure={onMeasure}
-            selected={picked.has(i)}
-          />
-            {gap ? <GapDots start={gap.start} end={gap.end} pos={gapClock} large={large} /> : null}
-          </Fragment>
+            // Fragment, not a View: LyricRow's own onLayout must report `y`
+            // relative to the scroll content. A wrapper would reset every row
+            // to y≈0 and both auto-scroll and tap-to-seek would aim at the top.
+            <Fragment key={i}>
+              <LyricRow
+                index={i}
+                text={line.value.trim() || '♪'}
+                translation={line.translation}
+                romaji={romajiByIndex[i]}
+                words={line.words}
+                active={i === current}
+                past={current >= 0 && i < current}
+                blurRadius={Platform.OS === 'android' ? 0 : lyricBlurRadius(i, current, blurEnabled)}
+                large={large}
+                size={size}
+                weight={weight}
+                centered={rowAlign === 'center'}
+                align={rowAlign}
+                voice={line.voice}
+                isBacking={line.isBacking}
+                onMeasure={onMeasure}
+                selected={picked.has(i)}
+              />
+              {gap ? <GapDots start={gap.start} end={gap.end} pos={gapClock} large={large} /> : null}
+            </Fragment>
           );
         })}
       </Animated.ScrollView>
@@ -632,11 +679,57 @@ export function SyncedLyricsView({
   );
 }
 
-/** A lyric line with animated focus. */
-const LyricRow = memo(({
+interface LyricRowProps {
+  index: number;
+  text: string;
+  translation?: string;
+  romaji?: string;
+  words?: LyricWord[];
+  active: boolean;
+  /** Lines before the current one: same colour as active, slightly dimmer. */
+  past: boolean;
+  /** Depth blur on non-Android platforms; always 0 on Android. */
+  blurRadius: number;
+  large?: boolean;
+  size: LyricsSize;
+  weight: LyricsWeight;
+  centered: boolean;
+  align?: LyricsAlign;
+  voice?: LyricVoice;
+  isBacking?: boolean;
+  onMeasure: (index: number, y: number, h: number) => void;
+  /** Picked to be shared (#315). */
+  selected?: boolean;
+}
+
+function areLyricRowPropsEqual(prev: LyricRowProps, next: LyricRowProps): boolean {
+  return (
+    prev.index === next.index &&
+    prev.text === next.text &&
+    prev.translation === next.translation &&
+    prev.romaji === next.romaji &&
+    prev.words === next.words &&
+    prev.active === next.active &&
+    prev.past === next.past &&
+    prev.blurRadius === next.blurRadius &&
+    prev.large === next.large &&
+    prev.size === next.size &&
+    prev.weight === next.weight &&
+    prev.centered === next.centered &&
+    prev.align === next.align &&
+    prev.voice === next.voice &&
+    prev.isBacking === next.isBacking &&
+    prev.selected === next.selected &&
+    prev.onMeasure === next.onMeasure
+  );
+}
+
+/** A lyric line with animated focus (strictly memoized so jumps re-render only 2 rows). */
+function LyricRowInner({
   index,
   text,
   translation,
+  romaji,
   words,
   active,
   past,
@@ -646,48 +739,36 @@ const LyricRow = memo(({
   weight,
   centered,
   align,
+  isBacking = false,
   onMeasure,
   selected = false,
-}: {
-  index: number;
-  text: string;
-  translation?: string;
-  words?: LyricWord[];
-  active: boolean;
-  /** Lines before the current one: same colour as active, slightly dimmer. */
-  past: boolean;
-  /** Primuse-style depth blur; zero keeps the row's filter layer disabled. */
-  blurRadius: number;
-  large?: boolean;
-  size: LyricsSize;
-  weight: LyricsWeight;
-  centered: boolean;
-  align?: LyricsAlign;
-  onMeasure: (index: number, y: number, h: number) => void;
-  /** Picked to be shared (#315). */
-  selected?: boolean;
-}) => {
+}: LyricRowProps) {
   const effectiveAlign: LyricsAlign = align ?? (centered ? 'center' : 'left');
-  // Memoized, so the screen repainting is not enough to bring this one along.
   useTheme();
-  // Same custom-font rule as the style hook below: with a user font file the
-  // weight is dropped or iOS falls back to the system font.
   const appFont = useSettings((s) => s.appFont);
   const customFontFamily = useSettings((s) => s.customFontFamily);
   const customFont = appFont === 'custom' && !!customFontFamily;
-  // Animated texts skip the global family injection (it only patches `Text`),
-  // so the karaoke words carry the resolved family explicitly. Unloaded custom
-  // files resolve to nothing and the system font stands in until they load.
   const fontFamily =
     appFont === 'custom'
       ? (customFontFamily && Font.isLoaded(customFontFamily) ? customFontFamily : undefined)
       : APP_FONT_FAMILY[appFont];
-  // The line takeover coordinates scale and opacity with auto-scroll.
-  // Blur takes a gentler path because a fast change reads as the completed
-  // line suddenly losing focus.
+
+  const targetOpacity = isBacking
+    ? active
+      ? 0.85
+      : past
+        ? 0.28
+        : 0.36
+    : active
+      ? 1
+      : past
+        ? 0.36
+        : 0.46;
+
   const focus = useSharedValue(active ? 1 : 0);
-  const dim = useSharedValue(active ? 1 : past ? 0.36 : 0.46);
+  const dim = useSharedValue(targetOpacity);
   const blur = useSharedValue(blurRadius);
+
   useEffect(() => {
     focus.value = withTiming(active ? 1 : 0, {
       duration: motion.duration.scroll,
@@ -695,56 +776,68 @@ const LyricRow = memo(({
       reduceMotion: motion.reduceMotion.essential,
     });
   }, [active, focus]);
+
   useEffect(() => {
-    dim.value = withTiming(active ? 1 : past ? 0.36 : 0.46, {
+    dim.value = withTiming(targetOpacity, {
       duration: motion.duration.scroll,
       easing: motion.easing.move,
       reduceMotion: motion.reduceMotion.essential,
     });
-  }, [active, past, dim]);
+  }, [targetOpacity, dim]);
+
   useEffect(() => {
+    if (Platform.OS === 'android') return;
     blur.value = withTiming(blurRadius, {
       duration: motion.duration.depth,
       easing: motion.easing.depth,
       reduceMotion: motion.reduceMotion.essential,
     });
   }, [blur, blurRadius]);
-  // The growth (8%) is compensated by the right margin of `content` so the
-  // active line, scaling from the left, doesn't overflow the edge. iOS is
-  // left out of the magnification: like the word bounce, scaling rasterized
-  // masked text softens the glyphs, so there the takeover is dim only.
+
   const anim = useAnimatedStyle(() => {
+    if (Platform.OS === 'android') {
+      return {
+        opacity: dim.value,
+        transform: [{ scale: 1 + focus.value * LYRICS_ACTIVE_SCALE_DELTA }],
+      };
+    }
     const radius = blur.value;
     return {
       opacity: dim.value,
-      transform: Platform.OS === 'ios' ? [] : [{ scale: 1 + focus.value * 0.08 }],
-      // RN's Android filter clips descendants. Omitting it entirely at zero
-      // keeps the active word bounce free to rise outside its glyph box.
+      // iOS skips magnification so masked karaoke glyphs stay crisp.
+      transform: Platform.OS === 'ios' ? [] : [{ scale: 1 + focus.value * LYRICS_ACTIVE_SCALE_DELTA }],
       filter: radius > 0.01 ? [{ blur: radius }] : undefined,
     };
   });
-  const lineStyle = lyricsLineStyle(large, size, weight, effectiveAlign, customFont);
-  const flattened = StyleSheet.flatten(lineStyle) as TextStyle;
-  // No `undefined` keys, ever: RN's flatten copies them over earlier styles,
-  // which would wipe the injected font family (killing custom fonts) and the
-  // Android weight fix. Only set keys carry over.
+
+  const baseLineStyle = lyricsLineStyle(large, size, weight, effectiveAlign, customFont);
+  const flattened = StyleSheet.flatten(baseLineStyle) as TextStyle;
+  const effectiveFontSize =
+    isBacking && flattened.fontSize ? Math.round(flattened.fontSize * 0.82) : flattened.fontSize;
+  const effectiveLineHeight =
+    isBacking && flattened.lineHeight
+      ? Math.round(flattened.lineHeight * 0.82)
+      : flattened.lineHeight;
+  const lineStyle = isBacking
+    ? [baseLineStyle, { fontSize: effectiveFontSize, lineHeight: effectiveLineHeight }]
+    : baseLineStyle;
+
   const wordTextStyle: TextStyle = {
     ...(fontFamily ? { fontFamily } : {}),
-    fontSize: flattened.fontSize,
+    fontSize: effectiveFontSize,
     ...(flattened.fontStyle ? { fontStyle: flattened.fontStyle } : {}),
     ...(flattened.fontWeight ? { fontWeight: flattened.fontWeight } : {}),
     ...(flattened.letterSpacing ? { letterSpacing: flattened.letterSpacing } : {}),
-    lineHeight: flattened.lineHeight,
+    lineHeight: effectiveLineHeight,
   };
   const paddingVertical = typeof flattened.paddingVertical === 'number'
     ? flattened.paddingVertical
     : 0;
+  const subText = translation || romaji;
 
   return (
     <View
       onLayout={(e) => onMeasure(index, e.nativeEvent.layout.y, e.nativeEvent.layout.height)}
-      // A tint and nothing else: no padding or margin, so a picked row keeps
-      // the exact place and height the auto-scroll measured it at.
       style={selected ? [styles.picked, { backgroundColor: `${colors.accent}33` }] : undefined}
     >
       <Animated.View
@@ -771,22 +864,24 @@ const LyricRow = memo(({
         ) : (
           <Text style={lineStyle}>{text}</Text>
         )}
-        {translation ? (
+        {subText ? (
           <Text
             style={[
               styles.translationLine,
               large && styles.translationLineLarge,
               effectiveAlign === 'center' && lyricsStyles.centered,
               effectiveAlign === 'right' && lyricsStyles.rightAligned,
+              isBacking && styles.backingTranslation,
             ]}
           >
-            {translation}
+            {subText}
           </Text>
         ) : null}
       </Animated.View>
     </View>
   );
-});
+}
+const LyricRow = memo(LyricRowInner, areLyricRowPropsEqual);
 LyricRow.displayName = 'LyricRow';
 
 /** One dot of an instrumental gap leader, lit as the silence travels. */
@@ -886,6 +981,7 @@ export const lyricsStyles = themed((colors) => ({
     paddingVertical: spacing.xs,
   },
   lineLarge: { paddingVertical: spacing.sm },
+  leftAligned: { textAlign: 'left' },
   centered: { textAlign: 'center' },
   rightAligned: { textAlign: 'right' },
 }));
@@ -928,6 +1024,7 @@ function lyricsLineStyle(
     // No weight key at all with a custom font file (see above): even an
     // `undefined` would read as set here.
     { fontSize: textSize, lineHeight, ...(customFont ? {} : { fontWeight: weight }) },
+    align === 'left' && lyricsStyles.leftAligned,
     align === 'center' && lyricsStyles.centered,
     align === 'right' && lyricsStyles.rightAligned,
   ];
@@ -993,6 +1090,11 @@ const styles = themed((colors) => ({
     marginTop: 2,
     paddingBottom: spacing.xs,
     opacity: 0.85,
+  },
+  backingTranslation: {
+    fontSize: fontSize.xs,
+    lineHeight: 16,
+    opacity: 0.7,
   },
   translationLineLarge: {
     fontSize: fontSize.md,

@@ -1598,12 +1598,19 @@ export interface LyricWord {
   value: string;
 }
 
+/** Voice assignment for duet lyrics (`v1:` lead/left, `v2:`/`v3:` second/right). */
+export type LyricVoice = 'v1' | 'v2';
+
 export interface LyricLine {
   /** Milliseconds from the start of the track; only in synced lyrics. */
   start?: number;
   value: string;
   /** Optional translated/secondary line sharing the same timestamp (bilingual LRC). */
   translation?: string;
+  /** Duet voice tag parsed from `v1:` / `v2:` (or TTML `ttm:agent`). */
+  voice?: LyricVoice;
+  /** True when the line is a backing vocal parsed from `bg:` / `[bg:...]`. */
+  isBacking?: boolean;
   /**
    * Word by word, when the lyrics were timed that finely (#165). Put back
    * together they are `value`, spaces included.

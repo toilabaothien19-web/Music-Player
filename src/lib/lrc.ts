@@ -9,7 +9,7 @@
  * the karaoke is still there offline.
  */
 import type { LyricLine, LyricWord, SongLyrics } from '@/api/subsonic';
-import { trimmedWords, type WordMark } from './lyricWords';
+import { stripVoicePrefix, trimmedWords, type WordMark } from './lyricWords';
 
 /** LRC metadata tags that are ignored (except `offset`, which is applied). */
 const META_RE = /^\[(ar|ti|al|au|by|la|re|ve|tool|length|id|#):[^\]]*\]$/i;
@@ -87,17 +87,25 @@ export function parseLrc(text: string): SongLyrics | null {
       pos = STAMP_RE.lastIndex;
     }
     if (starts.length === 0) {
-      plain.push({ value: line });
+      const strippedPlain = stripVoicePrefix(line);
+      plain.push({
+        value: strippedPlain.value,
+        ...(strippedPlain.voice ? { voice: strippedPlain.voice } : {}),
+        ...(strippedPlain.isBacking ? { isBacking: true } : {}),
+      });
       continue;
     }
     // A line stamped more than once (a chorus) keeps its text but not its
     // words: those only have the one time.
-    const { value, words } = wordStamps(line.slice(pos));
+    const stamped = wordStamps(line.slice(pos));
+    const stripped = stripVoicePrefix(stamped.value, stamped.words);
     for (const start of starts) {
       timed.push({
         start,
-        value,
-        ...(words && starts.length === 1 ? { words } : {}),
+        value: stripped.value,
+        ...(stripped.voice ? { voice: stripped.voice } : {}),
+        ...(stripped.isBacking ? { isBacking: true } : {}),
+        ...(stripped.words && starts.length === 1 ? { words: stripped.words } : {}),
         ...(stanza ? { newStanza: true } : {}),
       });
     }
@@ -112,8 +120,11 @@ export function parseLrc(text: string): SongLyrics | null {
     for (const raw of timed) {
       const shifted = shift(raw, offset);
       const prev = paired[paired.length - 1];
+      const separateVoice =
+        !!shifted.isBacking || !!prev?.isBacking || !!shifted.voice;
       if (
         prev &&
+        !separateVoice &&
         prev.start === shifted.start &&
         !prev.translation &&
         prev.value.trim() &&

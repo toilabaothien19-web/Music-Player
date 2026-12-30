@@ -19,6 +19,7 @@ import { useCoverWash, useDominantColor } from '@/hooks/useDominantColor';
 import { useLyrics } from '@/hooks/useLyrics';
 import { useT } from '@/i18n';
 import { kanaToRomaji } from '@/lib/japaneseRomaji';
+import { hasDuetVoices } from '@/lib/lyricWords';
 import { usePlaying } from '@/store/jam';
 import { currentSong, usePlayerStore } from '@/store/player';
 import {
@@ -92,6 +93,12 @@ export default function LyricsScreen() {
     { value: 'none', label: t('Plain') },
   ];
 
+  const hasPlainDuet = !!data && !data.synced && hasDuetVoices(data.lines);
+  const needsPerLinePlain =
+    !!data &&
+    !data.synced &&
+    (showJapaneseRomaji || hasPlainDuet || data.lines.some((l) => l.isBacking || l.translation));
+
   const lyricsContent = (
     <View style={[styles.bodyContent, { paddingHorizontal: centredPadding(width, spacing.xl) }]}>
       {isLoading ? (
@@ -111,23 +118,40 @@ export default function LyricsScreen() {
           showsVerticalScrollIndicator={false}
           fadingEdgeLength={fadingEdge ? { start: fadingEdge, end: 0 } : undefined}
         >
-          {showJapaneseRomaji ? (
+          {needsPerLinePlain ? (
             data.lines.map((l, idx) => {
-              const romaji = !l.translation ? kanaToRomaji(l.value) : '';
+              const lineAlign: LyricsAlign =
+                hasPlainDuet && l.voice === 'v2'
+                  ? 'right'
+                  : hasPlainDuet && l.voice === 'v1'
+                    ? 'left'
+                    : lyricsAlign;
+              const romaji = showJapaneseRomaji && !l.translation ? kanaToRomaji(l.value) : '';
+              const subText = l.translation || romaji;
               return (
                 <View key={idx}>
-                  <Text style={plainLineStyle} selectable>
+                  <Text
+                    style={[
+                      plainLineStyle,
+                      lineAlign === 'left' && styles.alignLeft,
+                      lineAlign === 'center' && styles.romajiCentered,
+                      lineAlign === 'right' && styles.romajiRight,
+                      l.isBacking && styles.backingPlain,
+                    ]}
+                    selectable
+                  >
                     {l.value || ' '}
                   </Text>
-                  {romaji ? (
+                  {subText ? (
                     <Text
                       style={[
                         styles.romajiLine,
-                        lyricsAlign === 'center' && styles.romajiCentered,
-                        lyricsAlign === 'right' && styles.romajiRight,
+                        lineAlign === 'center' && styles.romajiCentered,
+                        lineAlign === 'right' && styles.romajiRight,
+                        l.isBacking && styles.backingSub,
                       ]}
                     >
-                      {romaji}
+                      {subText}
                     </Text>
                   ) : null}
                 </View>
@@ -343,6 +367,9 @@ const styles = themed((colors) => ({
   },
   romajiCentered: { textAlign: 'center' },
   romajiRight: { textAlign: 'right' },
+  alignLeft: { textAlign: 'left' },
+  backingPlain: { opacity: 0.72, transform: [{ scale: 0.85 }] },
+  backingSub: { fontSize: fontSize.sm, opacity: 0.65 },
   styleBar: {
     marginHorizontal: spacing.lg,
     marginBottom: spacing.sm,

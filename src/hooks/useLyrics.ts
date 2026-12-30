@@ -14,6 +14,7 @@ import { useQuery } from '@tanstack/react-query';
 import { getSongLyrics } from '@/api/data';
 import { type OnlineProviders } from '@/lib/localLyrics';
 import { isValidLyrics } from '@/lib/lyricsQuality';
+import { normalizeLyricVoices } from '@/lib/lyricWords';
 import { type Song, type SubsonicAuth } from '@/api/backend';
 import { queryClient } from '@/lib/query';
 import { useAuthStore } from '@/store/auth';
@@ -34,7 +35,7 @@ function lyricsQueryOptions(song: Song, source: LyricsSource, providers: OnlineP
       query.state.data ? Infinity : 5 * 60_000,
     queryFn: async () => {
       const found = await getSongLyrics(song, source, providers);
-      return isValidLyrics(found) ? found : null;
+      return isValidLyrics(found) ? normalizeLyricVoices(found) : null;
     },
   };
 }
