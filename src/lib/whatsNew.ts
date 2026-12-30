@@ -13,7 +13,7 @@
  * be translated into every language in time.
  */
 import { withDeadline } from '@/api/deadline';
-import { currentVersion, GITHUB_MS } from '@/lib/appUpdate';
+import { currentVersion, GITHUB_MS, UPSTREAM_UPDATES_DISABLED } from '@/lib/appUpdate';
 import { parseReleaseNotes, type ReleaseNotes } from '@/lib/releaseNotes';
 import { getItem, setItem } from '@/lib/storage';
 
@@ -32,7 +32,7 @@ export interface WhatsNew {
   pageUrl: string;
 }
 
-const REPO = 'juananzzz/resonus';
+const REPO = 'toilabaothien19-web/Music-Player';
 const RAW = `https://raw.githubusercontent.com/${REPO}`;
 const API = `https://api.github.com/repos/${REPO}/releases/tags`;
 
@@ -52,6 +52,7 @@ function read<T>(url: string, headers?: Record<string, string>): Promise<T | nul
  * be remembered as a release without news.
  */
 export async function fetchWhatsNew(version: string): Promise<WhatsNew | null> {
+  if (UPSTREAM_UPDATES_DISABLED) return null;
   const tag = `v${version}`;
   let failed: unknown = null;
   const [highlights, notes] = await Promise.all([

@@ -15,9 +15,7 @@ import Constants from 'expo-constants';
 import { Directory, File, Paths } from 'expo-file-system';
 import { requireOptionalNativeModule } from 'expo-modules-core';
 
-import { withDeadline } from '@/api/deadline';
-
-import { parseReleaseNotes, type ReleaseNotes } from './releaseNotes';
+import { type ReleaseNotes } from './releaseNotes';
 import { getItem, setItem } from './storage';
 
 const native = requireOptionalNativeModule<{
@@ -26,8 +24,13 @@ const native = requireOptionalNativeModule<{
   install: (fileUri: string) => boolean;
 }>('ApkInstall');
 
-const RELEASES_API = 'https://api.github.com/repos/juananzzz/resonus/releases/latest';
-export const RELEASES_PAGE = 'https://github.com/juananzzz/resonus/releases/latest';
+/**
+ * Upstream self-update checks are permanently disabled for Resonus Extended so
+ * this fork never queries `juananzzz/resonus` releases.
+ */
+export const UPSTREAM_UPDATES_DISABLED = true;
+
+export const RELEASES_PAGE = 'https://github.com/toilabaothien19-web/Music-Player/releases';
 
 /**
  * Every six hours. It used to be a day, which sounds like plenty until you
@@ -121,42 +124,18 @@ function comparePre(a: string, b: string): -1 | 0 | 1 {
  * worse than no answer.
  */
 async function fetchLatest(): Promise<Release | null> {
-  // With a limit: one that never answers kept the button on "checking", and
-  // no other check could start until the app was closed.
-  const body = await withDeadline(GITHUB_MS, async (signal) => {
-    const res = await fetch(RELEASES_API, {
-      headers: { Accept: 'application/vnd.github+json' },
-      signal,
-    });
-    if (!res.ok) throw new Error(`GitHub answered ${res.status}`);
-    return (await res.json()) as {
-      tag_name?: string;
-      html_url?: string;
-      body?: string;
-      assets?: { name?: string; browser_download_url?: string; size?: number }[];
-    };
-  });
-  const tag = body.tag_name;
-  if (!tag) return null;
-  // Never a build for PCs (x86), should one ever sit next to the phones' one.
-  const apk = body.assets?.find((a) => a.name?.endsWith('.apk') && !/x86/i.test(a.name));
-  return {
-    version: tag.replace(/^v/, ''),
-    apkUrl: apk?.browser_download_url,
-    size: apk?.size,
-    pageUrl: body.html_url ?? RELEASES_PAGE,
-    notes: parseReleaseNotes(body.body),
-  };
+  if (UPSTREAM_UPDATES_DISABLED) return null;
+  return null;
 }
 
 /**
  * The release worth telling someone about, or null when this is already it.
  *
- * Throws if the asking failed, which the caller that has somebody waiting for
- * an answer needs to tell apart. `force` is the button in Settings; without it
- * the day's throttle applies and nobody is waiting.
+ * Always returns null when `UPSTREAM_UPDATES_DISABLED` is true so this fork
+ * never checks upstream releases.
  */
 export async function checkForUpdate(force = false): Promise<Release | null> {
+  if (UPSTREAM_UPDATES_DISABLED) return null;
   if (!force) {
     const last = Number((await getItem(LAST_CHECK_KEY).catch(() => null)) ?? 0);
     if (Date.now() - last < CHECK_EVERY_MS) return null;
@@ -188,6 +167,7 @@ export async function downloadApk(
   onProgress: (fraction: number) => void,
   signal: AbortSignal,
 ): Promise<string | null> {
+  if (UPSTREAM_UPDATES_DISABLED) return null;
   if (!release.apkUrl) return null;
   const dir = updatesDir();
   for (const entry of dir.list()) entry.delete();

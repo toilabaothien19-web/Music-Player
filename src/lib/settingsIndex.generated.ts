@@ -51,15 +51,7 @@ export const SETTINGS_INDEX: SettingEntry[] = [
     ]
   },
   {
-    "label": "Check for updates",
-    "screen": "about",
-    "root": "about",
-    "path": [
-      "About::app"
-    ]
-  },
-  {
-    "label": "Check for updates automatically",
+    "label": "Resonus Extended build",
     "screen": "about",
     "root": "about",
     "path": [
@@ -178,6 +170,22 @@ export const SETTINGS_INDEX: SettingEntry[] = [
   },
   {
     "label": "Volume button step",
+    "screen": "audio-engine",
+    "root": "audio-engine",
+    "path": [
+      "Audio Engine & USB DAC"
+    ]
+  },
+  {
+    "label": "USB DAC volume mode",
+    "screen": "audio-engine",
+    "root": "audio-engine",
+    "path": [
+      "Audio Engine & USB DAC"
+    ]
+  },
+  {
+    "label": "Ask volume mode on USB DAC connect",
     "screen": "audio-engine",
     "root": "audio-engine",
     "path": [

@@ -109,6 +109,8 @@ export default function UsbExclusiveScreen() {
   const setDelayedUsbLink = useAudiophile((s) => s.setDelayedUsbLink);
   const usbPromptWhenClosed = useAudiophile((s) => s.usbPromptWhenClosed);
   const setUsbPromptWhenClosed = useAudiophile((s) => s.setUsbPromptWhenClosed);
+  const askUsbVolumeOnConnect = useAudiophile((s) => s.askUsbVolumeOnConnect);
+  const setAskUsbVolumeOnConnect = useAudiophile((s) => s.setAskUsbVolumeOnConnect);
   const oneUiKeepAliveEnabled = useAudiophile((s) => s.oneUiKeepAliveEnabled);
   const setOneUiKeepAliveEnabled = useAudiophile((s) => s.setOneUiKeepAliveEnabled);
   const testToneEnabled = useAudiophile((s) => s.testToneEnabled);
@@ -605,11 +607,22 @@ export default function UsbExclusiveScreen() {
           </View>
           <View style={styles.toggleRow}>
             <Text style={[styles.rowLabel, styles.flex1]}>
-              {t('USB prompt when Reresonus is closed')}
+              {t('USB prompt when Resonus Extended is closed')}
             </Text>
             <Switch
               value={usbPromptWhenClosed}
               onValueChange={setUsbPromptWhenClosed}
+              trackColor={{ false: colors.control, true: colors.accent }}
+              thumbColor={colors.knob}
+            />
+          </View>
+          <View style={styles.toggleRow}>
+            <Text style={[styles.rowLabel, styles.flex1]}>
+              {t('Ask volume mode on USB DAC connect')}
+            </Text>
+            <Switch
+              value={askUsbVolumeOnConnect}
+              onValueChange={setAskUsbVolumeOnConnect}
               trackColor={{ false: colors.control, true: colors.accent }}
               thumbColor={colors.knob}
             />

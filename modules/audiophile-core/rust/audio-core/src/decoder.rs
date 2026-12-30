@@ -225,7 +225,7 @@ impl HttpMediaSource {
             req = req.set("Accept-Encoding", "identity");
         }
         if !has_header_ci(&self.headers, "User-Agent") {
-            req = req.set("User-Agent", "Reresonus-AudiophileCore/1.0");
+            req = req.set("User-Agent", "ResonusExtended-AudiophileCore/1.0");
         }
         if offset > 0 {
             req = req.set("Range", &format!("bytes={offset}-"));

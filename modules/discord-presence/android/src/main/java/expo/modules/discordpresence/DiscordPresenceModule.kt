@@ -208,7 +208,7 @@ class DiscordPresenceModule : Module() {
     val activity =
       a?.let {
         JSONObject().apply {
-          put("name", field(it["name"]) ?: "Resonus")
+          put("name", field(it["name"]) ?: "Resonus Extended")
           put("type", LISTENING)
           // What the member list says beside the name: "Listening to <title>",
           // "<artist>", or the app's own name. The title is `details` and the

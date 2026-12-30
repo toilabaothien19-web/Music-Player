@@ -499,6 +499,7 @@ interface StoredPrefs {
   channelCompat: boolean;
   delayedUsbLink: boolean;
   usbPromptWhenClosed: boolean;
+  askUsbVolumeOnConnect: boolean;
   oneUiKeepAliveEnabled: boolean;
 }
 
@@ -507,6 +508,7 @@ interface AudiophileState extends StoredPrefs {
   nativeAvailable: boolean;
   detectedDacs: UsbDacInfo[];
   connectedDac: UsbDacInfo | null;
+  usbVolumePromptDac: UsbDacInfo | null;
   activeDeviceKey: string;
   activeDeviceLabel: string;
   hardwareVolumeDb: number;
@@ -553,6 +555,12 @@ interface AudiophileState extends StoredPrefs {
   setChannelCompat: (on: boolean) => void;
   setDelayedUsbLink: (on: boolean) => void;
   setUsbPromptWhenClosed: (on: boolean) => void;
+  setAskUsbVolumeOnConnect: (on: boolean) => void;
+  dismissUsbVolumePrompt: () => void;
+  applyUsbVolumeChoice: (
+    choice: 'dac_hardware' | 'digital' | 'fixed_100',
+    dontAskAgain: boolean,
+  ) => void;
   setOneUiKeepAliveEnabled: (on: boolean) => void;
   resetSignalStats: () => void;
   getBatteryDiagnostics: () => BatteryDiagnosticsInfo;
@@ -632,6 +640,7 @@ function persistPrefs(s: StoredPrefs) {
     channelCompat: s.channelCompat,
     delayedUsbLink: s.delayedUsbLink,
     usbPromptWhenClosed: s.usbPromptWhenClosed,
+    askUsbVolumeOnConnect: s.askUsbVolumeOnConnect,
     oneUiKeepAliveEnabled: s.oneUiKeepAliveEnabled,
   };
   void setItem(STORAGE_KEY, JSON.stringify(data));
@@ -728,9 +737,11 @@ export const useAudiophile = create<AudiophileState>((set, get) => ({
   channelCompat: true,
   delayedUsbLink: false,
   usbPromptWhenClosed: false,
+  askUsbVolumeOnConnect: true,
   oneUiKeepAliveEnabled: true,
   detectedDacs: [],
   connectedDac: null,
+  usbVolumePromptDac: null,
   activeDeviceKey: 'speaker',
   activeDeviceLabel: 'Phone Speaker',
   hardwareVolumeDb: -20,
@@ -808,6 +819,7 @@ export const useAudiophile = create<AudiophileState>((set, get) => ({
       channelCompat: stored?.channelCompat ?? true,
       delayedUsbLink: stored?.delayedUsbLink ?? false,
       usbPromptWhenClosed: stored?.usbPromptWhenClosed ?? false,
+      askUsbVolumeOnConnect: stored?.askUsbVolumeOnConnect ?? true,
       oneUiKeepAliveEnabled: stored?.oneUiKeepAliveEnabled ?? true,
     };
 
@@ -856,16 +868,22 @@ export const useAudiophile = create<AudiophileState>((set, get) => ({
               typeof e.dac.initialVolumeDb === 'number'
                 ? e.dac.initialVolumeDb
                 : get().hardwareVolumeDb;
-            set({ connectedDac: e.dac, hardwareVolumeDb: vol, lastError: '' });
+            const curMode = get().outputMode;
+            const shouldPrompt = curMode === 'usb_exclusive' && get().askUsbVolumeOnConnect;
+            set({
+              connectedDac: e.dac,
+              hardwareVolumeDb: vol,
+              lastError: '',
+              ...(shouldPrompt ? { usbVolumePromptDac: e.dac } : {}),
+            });
             get().detectDacs();
             get().syncActiveOutputDevice(true);
             get().refreshTelemetry();
-            const curMode = get().outputMode;
             if (get().autoSwitchUsbDac && curMode === 'usb_exclusive') {
               playbackBridgeHandlers.onOutputRouteChanged?.('dac_connected');
             }
           } else if (e.reason === 'detached') {
-            set({ connectedDac: null });
+            set({ connectedDac: null, usbVolumePromptDac: null });
             get().detectDacs();
             get().syncActiveOutputDevice(true);
             get().refreshTelemetry();
@@ -1306,6 +1324,42 @@ export const useAudiophile = create<AudiophileState>((set, get) => ({
     persistPrefs(get());
   },
 
+  setAskUsbVolumeOnConnect: (on) => {
+    set({ askUsbVolumeOnConnect: on });
+    persistPrefs(get());
+  },
+
+  dismissUsbVolumePrompt: () => {
+    set({ usbVolumePromptDac: null });
+  },
+
+  applyUsbVolumeChoice: (choice, dontAskAgain) => {
+    if (choice === 'dac_hardware') {
+      get().setVolumeButtonControl(true);
+      get().setVolumeControlMode('dac_hardware');
+    } else if (choice === 'digital') {
+      get().setVolumeButtonControl(true);
+      get().setVolumeControlMode('digital');
+    } else {
+      get().setVolumeButtonControl(false);
+      get().setVolumeControlMode('fixed_100');
+      get().setBitPerfect(true);
+    }
+    if (dontAskAgain) {
+      get().setAskUsbVolumeOnConnect(false);
+      try {
+        useToast.getState().show(
+          tg(
+            'You can re-enable or change this anytime in Settings → Audio Engine & USB DAC → Ask volume mode on USB DAC connect.',
+          ),
+        );
+      } catch {
+        // ignore if toast store unavailable
+      }
+    }
+    set({ usbVolumePromptDac: null });
+  },
+
   setOneUiKeepAliveEnabled: (on) => {
     set({ oneUiKeepAliveEnabled: on });
     try {
@@ -1392,7 +1446,7 @@ export const useAudiophile = create<AudiophileState>((set, get) => ({
   disconnectDac: async () => {
     if (!audiophileNative) return;
     await audiophileNative.disconnectDac();
-    set({ connectedDac: null });
+    set({ connectedDac: null, usbVolumePromptDac: null });
     get().detectDacs();
     get().refreshTelemetry();
     playbackBridgeHandlers.onOutputRouteChanged?.('dac_disconnected');

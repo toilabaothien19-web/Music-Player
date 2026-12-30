@@ -287,7 +287,7 @@ function Tide({ year, minutes, genre, artists, songs, art }: Facts) {
       <List x={80} y={1456} w={460} names={artists} size={42} line={62} number={CORAL} />
       <Label x={572} y={1390} w={440}>{t('Top songs')}</Label>
       <List x={572} y={1456} w={440} names={songs} size={42} line={62} number={CORAL} />
-      <Label x={80} y={1810} size={28} color={GREY}>Resonus</Label>
+      <Label x={80} y={1810} size={28} color={GREY}>Resonus Extended</Label>
     </>
   );
 }
@@ -373,7 +373,7 @@ function Card({ year, minutes, genre, artists, songs, art }: Facts) {
         <List x={52} y={1232} w={390} names={artists} size={39} line={58} gap={44} number={GREY} />
         <Label x={470} y={1172} w={390}>{t('Songs')}</Label>
         <List x={470} y={1232} w={390} names={songs} size={39} line={58} gap={44} number={GREY} />
-        <Label x={52} y={1572} size={26} color={GREY}>Resonus</Label>
+        <Label x={52} y={1572} size={26} color={GREY}>Resonus Extended</Label>
       </View>
     </>
   );

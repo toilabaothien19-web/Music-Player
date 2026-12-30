@@ -168,7 +168,7 @@ class HardwareVolumeController(
         }
         AudiophilePlaybackService.setVolumeProvider(provider)
         if (fallbackSession == null) {
-          val s = MediaSessionCompat(context.applicationContext, "ReresonusVolumeSession")
+          val s = MediaSessionCompat(context.applicationContext, "ResonusExtendedVolumeSession")
           s.setPlaybackToRemote(provider)
           fallbackSession = s
         } else {

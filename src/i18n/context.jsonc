@@ -744,9 +744,7 @@
     "Unknown title": "Fallback when the file and the server have no title",
 
     // ── Updating the app itself ──────────────────────────────────────────────
-    "Update": "The button that installs a newer version of Resonus. A verb, not a noun: `Update it`, not `An update`",
-    "Check for updates": "Ask GitHub now whether a newer Resonus is out",
-    "You're on the latest version": "Answer when that check finds nothing newer",
+    "Update": "The button that installs a newer version of Resonus Extended. A verb, not a noun: `Update it`, not `An update`",
     "Installing updates needs permission": "Shown when the user came back from Android's «install unknown apps» screen without granting it",
 
     // ── Custom font ────────────────────────────────────────────────────────

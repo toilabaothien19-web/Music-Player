@@ -30,7 +30,7 @@ class AudiophileCoreModule : Module() {
   }
   private val latestPlaySeq = AtomicLong(0)
   private val onPlaybackThread = ThreadLocal<Boolean>()
-  private var lastTitle: String = "Reresonus"
+  private var lastTitle: String = "Resonus Extended"
   private var lastArtist: String = "Audiophile Engine"
   @Volatile
   private var currentOutputMode: String = "auto"

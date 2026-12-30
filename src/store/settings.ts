@@ -1653,8 +1653,8 @@ const DEFAULTS = {
   // Off: measuring is for somebody who is being asked to measure. Everyone
   // else was paying for a report they will never send.
   diagnostics: false,
-  // On: see the note on the field. Nothing is downloaded by it.
-  updateCheck: true,
+  // Off: upstream update checks are disabled in Resonus Extended.
+  updateCheck: false,
   crossfadeSec: 0,
   scrobblePercent: SCROBBLE_PERCENT_DEFAULT,
   scrobbleSeconds: SCROBBLE_SECONDS_DEFAULT,

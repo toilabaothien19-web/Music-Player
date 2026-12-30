@@ -19,15 +19,13 @@ import {
 import { useInstalledNews } from '@/hooks/useInstalledNews';
 import { useT } from '@/i18n';
 import { fullReport } from '@/lib/diagnosticsReport';
-import { SELF_UPDATES } from '@/lib/distribution';
 import { DISCORD_URL, KOFI_URL } from '@/lib/links';
 import { pickSettingsFile, shareSettingsFile } from '@/lib/settingsFile';
 import { useSettings } from '@/store/settings';
 import { useToast } from '@/store/toast';
-import { useUpdate } from '@/store/update';
 import { spacing, themed, useTheme } from '@/theme';
 
-const REPO_URL = 'https://github.com/juananzzz/resonus';
+const REPO_URL = 'https://github.com/toilabaothien19-web/Music-Player';
 /**
  * The bug form itself, not the page that asks which kind of issue this is:
  * whoever pressed a button called "Report a bug" has already answered that.
@@ -70,12 +68,6 @@ export default function AboutSettings() {
   const installedNews = useInstalledNews();
   const diagnostics = useSettings((s) => s.diagnostics);
   const setDiagnostics = useSettings((s) => s.setDiagnostics);
-  const updateCheck = useSettings((s) => s.updateCheck);
-  const setUpdateCheck = useSettings((s) => s.setUpdateCheck);
-  // The prompt itself is global (`UpdatePrompt`): this only starts the check
-  // and reports the one answer that has nowhere else to appear.
-  const check = useUpdate((s) => s.check);
-  const checking = useUpdate((s) => s.checking);
   // Restoring every setting used to be a row in the Settings index, in among
   // the categories and looking like one of them, a tap away from the button
   // that puts the app in offline mode. It reaches everything, it is done once
@@ -100,7 +92,7 @@ export default function AboutSettings() {
               router.push('/settings/diagnostics');
             }}
           >
-            <Field label={t('Version')} value={`Resonus v${version ?? '?'}`} />
+            <Field label={t('Version')} value={`Resonus Extended v${version ?? '?'}`} />
           </Pressable>
           <SettingRow
             icon="sparkles-outline"
@@ -123,7 +115,7 @@ export default function AboutSettings() {
           <SettingRow
             icon="logo-github"
             label="GitHub"
-            description="juananzzz/resonus"
+            description="toilabaothien19-web/Music-Player"
             onPress={() => Linking.openURL(REPO_URL)}
           />
           <SettingRow
@@ -143,34 +135,15 @@ export default function AboutSettings() {
           />
         </SettingsGroup>
 
-        {/* Asking now beside the switch that asks by itself: the switch reads
-            as the automatic version of the button above it. */}
-        {SELF_UPDATES ? (
-          <>
-            <Text style={settingsStyles.sectionTitle}>{t('Updates')}</Text>
-            <SettingsGroup>
-              <SettingRow
-                icon={checking ? 'hourglass-outline' : 'cloud-download-outline'}
-                label={t('Check for updates')}
-                onPress={() => {
-                  if (checking) return;
-                  void check(true).then(({ ok, release }) => {
-                    // An update opens the prompt and speaks for itself. The other two
-                    // answers have nowhere else to appear, and they are different
-                    // answers: "nothing newer" is not "could not look".
-                    if (!ok) toast(t("Couldn't check for updates"));
-                    else if (!release) toast(t("You're on the latest version"));
-                  });
-                }}
-              />
-              <SwitchList
-                options={[
-                  { label: t('Check for updates automatically'), value: updateCheck, onChange: setUpdateCheck },
-                ]}
-              />
-            </SettingsGroup>
-          </>
-        ) : null}
+        <Text style={settingsStyles.sectionTitle}>{t('Updates')}</Text>
+        <SettingsGroup>
+          <SettingRow
+            icon="information-circle-outline"
+            label={t('Resonus Extended build')}
+            description={t('Automatic updates from the upstream repository are disabled. Check GitHub Releases for new builds.')}
+            onPress={() => Linking.openURL(`${REPO_URL}/releases`)}
+          />
+        </SettingsGroup>
 
         {/* What somebody being helped with a problem is asked for, under its
             own heading rather than among the links. The report is what gets

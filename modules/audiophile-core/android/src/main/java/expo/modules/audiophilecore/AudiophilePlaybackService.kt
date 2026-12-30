@@ -43,7 +43,7 @@ class AudiophilePlaybackService : Service() {
   private var artBitmap: Bitmap? = null
   private var artUrl: String? = null
 
-  private var title: String = "Reresonus"
+  private var title: String = "Resonus Extended"
   private var artist: String = "Bit-Perfect USB Audio"
   private var album: String = ""
   private var playing: Boolean = true
@@ -61,7 +61,7 @@ class AudiophilePlaybackService : Service() {
     }
     val wifi = applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
     wifiLock = wifi?.createWifiLock(wifiLockMode(), WIFI_LOCK_TAG)?.apply { setReferenceCounted(false) }
-    val s = MediaSessionCompat(this, "ReresonusAudiophile")
+    val s = MediaSessionCompat(this, "ResonusExtendedAudiophile")
     s.setFlags(
       MediaSessionCompat.FLAG_HANDLES_MEDIA_BUTTONS or
         MediaSessionCompat.FLAG_HANDLES_TRANSPORT_CONTROLS,
@@ -312,7 +312,7 @@ class AudiophilePlaybackService : Service() {
       val mgr = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return
       val ch = NotificationChannel(
         CHANNEL_ID,
-        "Reresonus Audiophile Engine",
+        "Resonus Extended Audiophile Engine",
         NotificationManager.IMPORTANCE_LOW,
       ).apply {
         description = "Keeps USB DAC playback active in the background"
@@ -439,8 +439,8 @@ class AudiophilePlaybackService : Service() {
 
     private const val CHANNEL_ID = "audiophile_engine_playback"
     private const val NOTIFICATION_ID = 4401
-    private const val WAKE_LOCK_TAG = "Reresonus:AudiophileUsbPlayback"
-    private const val WIFI_LOCK_TAG = "Reresonus:AudiophileWifi"
+    private const val WAKE_LOCK_TAG = "ResonusExtended:AudiophileUsbPlayback"
+    private const val WIFI_LOCK_TAG = "ResonusExtended:AudiophileWifi"
 
     const val ACTION_START = "expo.modules.audiophilecore.ACTION_START"
     const val ACTION_UPDATE = "expo.modules.audiophilecore.ACTION_UPDATE"

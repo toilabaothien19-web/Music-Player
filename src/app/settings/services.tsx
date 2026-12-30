@@ -152,7 +152,7 @@ export default function ServicesSettings() {
                   options={[
                     { value: 'song', label: t('Song') },
                     { value: 'artist', label: t('Artist') },
-                    { value: 'app', label: 'Resonus' },
+                    { value: 'app', label: 'Resonus Extended' },
                   ]}
                   value={discordStatusDisplay}
                   onChange={setDiscordStatusDisplay}
@@ -161,7 +161,7 @@ export default function ServicesSettings() {
                   label={t('Card title')}
                   description={t('What comes after “Listening to” on top of your profile card.')}
                   options={[
-                    { value: 'app', label: 'Resonus' },
+                    { value: 'app', label: 'Resonus Extended' },
                     { value: 'artist', label: t('Artist') },
                     { value: 'song', label: t('Song') },
                   ]}

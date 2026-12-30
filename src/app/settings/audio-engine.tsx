@@ -140,6 +140,8 @@ export default function AudioEngineSettings() {
   const activeDeviceLabel = useAudiophile((s) => s.activeDeviceLabel);
   const volumeButtonControlEnabled = useAudiophile((s) => s.volumeButtonControlEnabled);
   const volumeStepDb = useAudiophile((s) => s.volumeStepDb);
+  const volumeControlMode = useAudiophile((s) => s.volumeControlMode);
+  const askUsbVolumeOnConnect = useAudiophile((s) => s.askUsbVolumeOnConnect);
   const crossfeedPreset = useAudiophile((s) => s.crossfeedPreset);
   const crossfeedCutoffHz = useAudiophile((s) => s.crossfeedCutoffHz);
   const crossfeedFeedDb = useAudiophile((s) => s.crossfeedFeedDb);
@@ -177,6 +179,8 @@ export default function AudioEngineSettings() {
   const saveCurrentPresetForDevice = useAudiophile((s) => s.saveCurrentPresetForDevice);
   const deleteDevicePreset = useAudiophile((s) => s.deleteDevicePreset);
   const setVolumeButtonControl = useAudiophile((s) => s.setVolumeButtonControl);
+  const setVolumeControlMode = useAudiophile((s) => s.setVolumeControlMode);
+  const setAskUsbVolumeOnConnect = useAudiophile((s) => s.setAskUsbVolumeOnConnect);
   const setCrossfeed = useAudiophile((s) => s.setCrossfeed);
   const setConvolver = useAudiophile((s) => s.setConvolver);
   const setSkipSilence = useAudiophile((s) => s.setSkipSilence);
@@ -443,6 +447,26 @@ export default function AudioEngineSettings() {
             value={volumeStepDb}
             disabled={!volumeButtonControlEnabled}
             onChange={(step) => setVolumeButtonControl(volumeButtonControlEnabled, step)}
+          />
+          <SelectList
+            label={t('USB DAC volume mode')}
+            options={[
+              { value: 'auto', label: t('Auto') },
+              { value: 'dac_hardware', label: t('Hardware volume') },
+              { value: 'digital', label: t('Software / Digital volume') },
+              { value: 'fixed_100', label: t('Fixed 0 dB / Bit-Perfect') },
+            ]}
+            value={volumeControlMode}
+            onChange={setVolumeControlMode}
+          />
+          <SwitchList
+            options={[
+              {
+                label: t('Ask volume mode on USB DAC connect'),
+                value: askUsbVolumeOnConnect,
+                onChange: setAskUsbVolumeOnConnect,
+              },
+            ]}
           />
         </SettingsGroup>
 

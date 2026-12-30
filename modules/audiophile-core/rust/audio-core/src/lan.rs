@@ -344,7 +344,7 @@ fn ftp_connect_and_login(
     }
     let user = if username.is_empty() { "anonymous" } else { username };
     let pass = if username.is_empty() && password.is_empty() {
-        "guest@reresonus"
+        "guest@resonus-extended"
     } else {
         password
     };
