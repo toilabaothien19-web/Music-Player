@@ -116,15 +116,42 @@ test('Android volume controllers route through safe channel guards', () => {
     'modules/audiophile-core/android/src/main/java/expo/modules/audiophilecore/HardwareVolumeController.kt',
   );
   assert.match(hwCtrl, /outputModeVal != "usb_exclusive" && outputModeVal != "auto"/);
+  assert.match(hwCtrl, /"dac_hardware", "auto" -> hasDac && hasHw/);
+  assert.match(hwCtrl, /private fun updateProviderVolume\(pct: Int\)/);
+  assert.match(hwCtrl, /Looper\.myLooper\(\) == Looper\.getMainLooper\(\)/);
   assert.doesNotMatch(hwCtrl, /volumeStore\.saveVolume/);
   assert.doesNotMatch(hwCtrl, /NativeAudioCore\.nativeSetHardwareVolumeDb/);
 
   const coreMod = readRepoFile(
     'modules/audiophile-core/android/src/main/java/expo/modules/audiophilecore/AudiophileCoreModule.kt',
   );
-  assert.match(coreMod, /private fun isHardwareVolumeChannelActive\(\): Boolean/);
+  assert.match(
+    coreMod,
+    /private fun isHardwareVolumeChannelActive\(\): Boolean =\s*\(currentVolumeControlMode == "dac_hardware" \|\| currentVolumeControlMode == "auto"\) &&\s*usbManager\?\.activeHasVolumeControl\(\) == true/,
+  );
+  assert.match(
+    coreMod,
+    /\(\(currentVolumeControlMode == "auto" \|\| currentVolumeControlMode == "dac_hardware"\) && !hasVolCtrl\)/,
+  );
+  assert.match(
+    coreMod,
+    /!currentBitPerfect \|\| \(!isHardwareVolumeChannelActive\(\) && currentVolumeControlMode != "fixed_100"\)/,
+  );
   assert.match(coreMod, /if \(isHardwareVolumeChannelActive\(\)\)\s*\{\s*volumeController\?\.syncCurrentDb\(clamped\)/);
-  assert.match(coreMod, /if \(!isHardwareVolumeChannelActive\(\) && currentVolumeControlMode != "fixed_100"\)/);
+  assert.match(
+    coreMod,
+    /if \(!isHardwareVolumeChannelActive\(\) && currentVolumeControlMode != "fixed_100"\)\s*\{\s*volumeController\?\.syncCurrentDb\(clamped\.toFloat\(\)\)\s*usbManager\?\.activeVidPid\(\)\?\.let \{ vidPid ->\s*volumeStore\?\.saveVolume\(vidPid, clamped\.toFloat\(\)\)/,
+  );
+  assert.match(
+    coreMod,
+    /usbManager\?\.activeVidPid\(\)\?\.let \{ vidPid ->\s*store\.saveVolume\(vidPid, clamped\.toFloat\(\)\)/,
+  );
+  assert.match(
+    coreMod,
+    /if \(volumeControlMode != "fixed_100"\)\s*\{\s*volumeController\?\.syncCurrentDb\(\s*if \(isHardwareVolumeChannelActive\(\)\) currentHardwareVolumeDb else currentDigitalVolumeDb\.toFloat\(\),/,
+  );
+  assert.match(coreMod, /val usbEstablished =/);
+  assert.match(coreMod, /if \(!usbEstablished && usbManager\?\.activeHasVolumeControl\(\) == true\)/);
 });
 
 test('AudiophilePlaybackService registers ACTION_AUDIO_BECOMING_NOISY safely for API 33+', () => {
@@ -133,13 +160,22 @@ test('AudiophilePlaybackService registers ACTION_AUDIO_BECOMING_NOISY safely for
   );
   assert.match(svc, /AudioManager\.ACTION_AUDIO_BECOMING_NOISY/);
   assert.match(svc, /Context\.RECEIVER_NOT_EXPORTED/);
+  assert.match(svc, /activeVolumeProvider = null\s*updateVolumeProvider\(null\)\s*if \(NativeAudioCore\.isLoaded\)/);
   assert.match(svc, /registerBecomingNoisyReceiver\(\)/);
   assert.match(svc, /unregisterBecomingNoisyReceiver\(\)/);
 });
 
-test('audiophile store orders attenuation before raising gain and guards fixed_100 exit', () => {
+test('audiophile store orders attenuation before raising gain, zeroes inactive stage, and guards fixed_100', () => {
   const store = readRepoFile('src/store/audiophile.ts');
   assert.match(store, /prevMode === 'fixed_100' && mode !== 'fixed_100' && vol >= -0\.05 && prev\.safeVolumeOnNewDac/);
+
+  // onHardwareVolumeChange zeroes the inactive volume field.
+  assert.match(
+    store,
+    /e\.isHardware\s*\?\s*\{\s*hardwareVolumeDb: snapped,\s*digitalVolumeDb: 0\s*\}\s*:\s*\{\s*digitalVolumeDb: snapped,\s*hardwareVolumeDb: 0\s*\}/,
+  );
+  // Connecting a DAC while in fixed_100 keeps store volume at 0 dB.
+  assert.match(store, /get\(\)\.volumeControlMode === 'fixed_100'\s*\?\s*0/);
 
   // Digital branch must attenuate digital before lifting hardware to 0 dB.
   assert.match(
@@ -151,6 +187,17 @@ test('audiophile store orders attenuation before raising gain and guards fixed_1
     store,
     /audiophileNative\?\.setHardwareVolume\(clamped\);\s*audiophileNative\?\.setDigitalVolume\(0\);/,
   );
+});
+
+test('settings screens align digitalVolBreaksBp with Rust Bit-Perfect blockers', () => {
+  for (const rel of ['src/app/settings/usb-exclusive.tsx', 'src/app/settings/audio-engine.tsx']) {
+    const src = readRepoFile(rel);
+    assert.match(
+      src,
+      /const digitalVolBreaksBp =\s*bitPerfect &&\s*hardwareVolumeDb < -0\.05 &&\s*\(volumeControlMode === 'digital' \|\|\s*\(!signalPath\.hasHardwareVolume &&\s*\(volumeControlMode === 'auto' \|\| volumeControlMode === 'dac_hardware'\)\)\);/,
+      `digitalVolBreaksBp mismatch in ${rel}`,
+    );
+  }
 });
 
 test('player store routes non-USB audiophile volume and skips autoplay=false native start', () => {

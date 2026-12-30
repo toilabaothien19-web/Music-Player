@@ -89,6 +89,18 @@ class HardwareVolumeController(
     val clamped = db.coerceIn(-96f, 0f)
     currentDb = clamped
     val pct = dbToVolumePercent(clamped)
+    updateProviderVolume(pct)
+  }
+
+  private fun updateProviderVolume(pct: Int) {
+    if (Looper.myLooper() == Looper.getMainLooper()) {
+      try {
+        activeProvider?.currentVolume = pct
+      } catch (_: Throwable) {
+        // ignore
+      }
+      return
+    }
     mainHandler.post {
       try {
         activeProvider?.currentVolume = pct
@@ -109,7 +121,7 @@ class HardwareVolumeController(
     val hasHw = mgr?.activeHasVolumeControl() == true
     return when (volumeControlModeVal) {
       "fixed_100", "digital" -> false
-      "dac_hardware" -> hasDac
+      "dac_hardware", "auto" -> hasDac && hasHw
       else -> hasDac && hasHw
     }
   }
@@ -135,13 +147,7 @@ class HardwareVolumeController(
     val clamped = if (raw > -0.01f) 0f else raw
     currentDb = clamped
     val pct = dbToVolumePercent(clamped)
-    mainHandler.post {
-      try {
-        activeProvider?.currentVolume = pct
-      } catch (_: Throwable) {
-        // ignore
-      }
-    }
+    updateProviderVolume(pct)
     val useHw = shouldUseHardware()
     onVolumeChanged(clamped, useHw)
   }

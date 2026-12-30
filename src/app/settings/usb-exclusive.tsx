@@ -143,8 +143,10 @@ export default function UsbExclusiveScreen() {
   const fixedVolume = volumeControlMode === 'fixed_100';
   const digitalVolBreaksBp =
     bitPerfect &&
+    hardwareVolumeDb < -0.05 &&
     (volumeControlMode === 'digital' ||
-      (!signalPath.hasHardwareVolume && volumeControlMode === 'auto' && hardwareVolumeDb < -0.05));
+      (!signalPath.hasHardwareVolume &&
+        (volumeControlMode === 'auto' || volumeControlMode === 'dac_hardware')));
   const usbRouted =
     connectedDac != null && signalPath.outputMode.toUpperCase().includes('USB EXCLUSIVE');
   const showWarning = signalPath.isPlaying && !usbRouted;

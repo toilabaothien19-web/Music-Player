@@ -70,6 +70,8 @@ class AudiophilePlaybackService : Service() {
       if (!playing) return
       resumeOnFocusGain = false
       clearDuckingIfNeeded()
+      activeVolumeProvider = null
+      updateVolumeProvider(null)
       if (NativeAudioCore.isLoaded) {
         try {
           NativeAudioCore.nativePause()

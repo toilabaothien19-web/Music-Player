@@ -84,7 +84,10 @@ test('audiophile.ts and SignalPathSheet.tsx keep digitalVolumeDb distinct from h
   assert.match(store, /digitalVolumeDb: 0,/);
   assert.match(store, /resolveEffectiveVolumeTarget\(/);
   assert.match(volHelper, /connectedDac\.hasVolumeControl/);
-  assert.match(store, /e\.isHardware\s*\?\s*\{\s*hardwareVolumeDb: snapped\s*\}\s*:\s*\{\s*digitalVolumeDb: snapped\s*\}/);
+  assert.match(
+    store,
+    /e\.isHardware\s*\?\s*\{\s*hardwareVolumeDb: snapped,\s*digitalVolumeDb: 0\s*\}\s*:\s*\{\s*digitalVolumeDb: snapped,\s*hardwareVolumeDb: 0\s*\}/,
+  );
 
   const sheet = readRel('src/components/SignalPathSheet.tsx');
   assert.match(sheet, /volMapMode === 'digital'\s*\?\s*\(signalPath\.digitalVolumeDb \?\? 0\)/);
@@ -100,8 +103,8 @@ test('audiophile.ts and SignalPathSheet.tsx keep digitalVolumeDb distinct from h
 test('engine.rs exports digital_volume_db and resolves effective volume mode for Bit-Perfect checks', () => {
   const rs = readRel('modules/audiophile-core/rust/audio-core/src/engine.rs');
   assert.match(rs, /pub digital_volume_db: f32,/);
-  assert.match(rs, /digital_volume_db: g\.dsp_config\.digital_volume_db as f32,/);
+  assert.match(rs, /digital_volume_db: effective_dsp_cfg\.digital_volume_db as f32,/);
   assert.match(rs, /g\.dsp_config\.digital_volume_db = if clamped > -0\.01 \{ 0\.0 \} else \{ clamped \};/);
-  assert.match(rs, /compute_bit_perfect_blockers\(\s*&g\.dsp_config,\s*&volume_mapping_mode,/);
+  assert.match(rs, /compute_bit_perfect_blockers\(\s*&effective_dsp_cfg,\s*&volume_mapping_mode,/);
   assert.match(rs, /let resolved_vol_mode = resolve_volume_mapping_mode\(/);
 });

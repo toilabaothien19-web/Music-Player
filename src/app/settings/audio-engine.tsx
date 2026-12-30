@@ -328,8 +328,10 @@ export default function AudioEngineSettings() {
   const fixedVolume = volumeControlMode === 'fixed_100';
   const digitalVolBreaksBp =
     bitPerfect &&
+    hardwareVolumeDb < -0.05 &&
     (volumeControlMode === 'digital' ||
-      (!signalPath.hasHardwareVolume && volumeControlMode === 'auto' && hardwareVolumeDb < -0.05));
+      (!signalPath.hasHardwareVolume &&
+        (volumeControlMode === 'auto' || volumeControlMode === 'dac_hardware')));
   const bitPerfectLockDesc = bitPerfect ? t('Locked while Bit-Perfect mode is on') : undefined;
   const usbModeLockDesc = !usbModeAllowed ? t('Only applies to USB Exclusive / Auto') : undefined;
   const fixedVolumeDesc = fixedVolume ? t('Locked at 0.0 dB (Fixed 100%)') : undefined;
