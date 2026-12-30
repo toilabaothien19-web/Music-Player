@@ -35,6 +35,7 @@ import {
   type TransientFocusLossMode,
   type VolumeControlMode,
 } from '@/lib/audiophileDefaults';
+import { resolveEffectiveVolumeTarget } from '@/lib/audiophileVolume';
 import { getItem, setItem } from '@/lib/storage';
 import { useToast } from '@/store/toast';
 
@@ -993,13 +994,21 @@ export const useAudiophile = create<AudiophileState>((set, get) => ({
   },
 
   setHardwareVolumeDb: (db) => {
-    const { volumeControlMode: mode, connectedDac } = get();
+    const { volumeControlMode: mode, outputMode, connectedDac, signalPath } = get();
     const rawClamped = Math.max(-96, Math.min(0, Math.round(db * 2) / 2));
     const clamped = rawClamped > -0.01 ? 0 : rawClamped;
-    const effectiveDigital =
-      mode === 'digital' ||
-      (mode === 'auto' && connectedDac != null && !connectedDac.hasVolumeControl);
-    if (mode === 'fixed_100') {
+    const target = resolveEffectiveVolumeTarget({
+      mode,
+      outputMode,
+      connectedDac: connectedDac
+        ? { hasVolumeControl: Boolean(connectedDac.hasVolumeControl) }
+        : null,
+      signalPathHasHwVol: signalPath.hasHardwareVolume,
+      signalPathActive:
+        signalPath.formatNegotiationStatus === 'established' &&
+        signalPath.outputMode.startsWith('USB EXCLUSIVE'),
+    });
+    if (target === 'fixed_100') {
       set((s) => ({
         hardwareVolumeDb: 0,
         signalPath: { ...s.signalPath, hardwareVolumeDb: 0, digitalVolumeDb: 0 },
@@ -1009,13 +1018,14 @@ export const useAudiophile = create<AudiophileState>((set, get) => ({
       get().refreshTelemetry();
       return;
     }
-    if (effectiveDigital) {
+    if (target === 'digital') {
       set((s) => ({
         hardwareVolumeDb: clamped,
-        signalPath: { ...s.signalPath, digitalVolumeDb: clamped },
+        signalPath: { ...s.signalPath, digitalVolumeDb: clamped, hardwareVolumeDb: 0 },
       }));
-      audiophileNative?.setHardwareVolume(0);
+      // Attenuate digital BEFORE lifting hardware volume to 0 dB to prevent loudness spikes.
       audiophileNative?.setDigitalVolume(clamped);
+      audiophileNative?.setHardwareVolume(0);
       get().refreshTelemetry();
       return;
     }
@@ -1023,8 +1033,9 @@ export const useAudiophile = create<AudiophileState>((set, get) => ({
       hardwareVolumeDb: clamped,
       signalPath: { ...s.signalPath, hardwareVolumeDb: clamped, digitalVolumeDb: 0 },
     }));
-    audiophileNative?.setDigitalVolume(0);
+    // Set hardware attenuation BEFORE lifting digital gain to 0 dB to prevent loudness spikes.
     audiophileNative?.setHardwareVolume(clamped);
+    audiophileNative?.setDigitalVolume(0);
     get().refreshTelemetry();
   },
 
@@ -1167,30 +1178,44 @@ export const useAudiophile = create<AudiophileState>((set, get) => ({
   },
 
   setVolumeControlMode: (mode) => {
+    const prev = get();
+    const prevMode = prev.volumeControlMode;
     set({ volumeControlMode: mode });
     syncUsbExclusiveToNative(get());
-    const { connectedDac, hardwareVolumeDb } = get();
-    const vol = hardwareVolumeDb > -0.01 ? 0 : hardwareVolumeDb;
-    const effectiveDigital =
-      mode === 'digital' ||
-      (mode === 'auto' && connectedDac != null && !connectedDac.hasVolumeControl);
-    if (mode === 'fixed_100') {
+    let vol = prev.hardwareVolumeDb > -0.01 ? 0 : prev.hardwareVolumeDb;
+    if (prevMode === 'fixed_100' && mode !== 'fixed_100' && vol >= -0.05 && prev.safeVolumeOnNewDac) {
+      vol = Math.min(0, prev.safeVolumeDb);
+    }
+    const target = resolveEffectiveVolumeTarget({
+      mode,
+      outputMode: prev.outputMode,
+      connectedDac: prev.connectedDac
+        ? { hasVolumeControl: Boolean(prev.connectedDac.hasVolumeControl) }
+        : null,
+      signalPathHasHwVol: prev.signalPath.hasHardwareVolume,
+      signalPathActive:
+        prev.signalPath.formatNegotiationStatus === 'established' &&
+        prev.signalPath.outputMode.startsWith('USB EXCLUSIVE'),
+    });
+    if (target === 'fixed_100') {
       audiophileNative?.setHardwareVolume(0);
       audiophileNative?.setDigitalVolume(0);
       set((s) => ({
         hardwareVolumeDb: 0,
         signalPath: { ...s.signalPath, hardwareVolumeDb: 0, digitalVolumeDb: 0 },
       }));
-    } else if (effectiveDigital) {
-      audiophileNative?.setHardwareVolume(0);
+    } else if (target === 'digital') {
+      // Attenuate digital BEFORE lifting hardware volume to 0 dB.
       audiophileNative?.setDigitalVolume(vol);
+      audiophileNative?.setHardwareVolume(0);
       set((s) => ({
         hardwareVolumeDb: vol,
-        signalPath: { ...s.signalPath, digitalVolumeDb: vol },
+        signalPath: { ...s.signalPath, digitalVolumeDb: vol, hardwareVolumeDb: 0 },
       }));
     } else {
-      audiophileNative?.setDigitalVolume(0);
+      // Set hardware attenuation BEFORE lifting digital gain to 0 dB.
       audiophileNative?.setHardwareVolume(vol);
+      audiophileNative?.setDigitalVolume(0);
       set((s) => ({
         hardwareVolumeDb: vol,
         signalPath: { ...s.signalPath, hardwareVolumeDb: vol, digitalVolumeDb: 0 },

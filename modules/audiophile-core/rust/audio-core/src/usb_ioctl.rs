@@ -42,6 +42,9 @@ pub const USB_REQ_TYPE_CLASS_EP_IN: u8 = 0xA2;
 
 pub const UAC1_SET_CUR: u8 = 0x01;
 pub const UAC1_GET_CUR: u8 = 0x81;
+pub const UAC1_GET_MIN: u8 = 0x82;
+pub const UAC1_GET_MAX: u8 = 0x83;
+pub const UAC1_GET_RES: u8 = 0x84;
 pub const UAC2_CS_CUR: u8 = 0x01;
 pub const UAC2_CS_RANGE: u8 = 0x02;
 

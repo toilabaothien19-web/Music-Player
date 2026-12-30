@@ -103,11 +103,29 @@ pub struct ClockSource {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InputTerminal {
+    pub id: u8,
+    pub terminal_type: u16,
+    pub assoc_terminal: u8,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OutputTerminal {
+    pub id: u8,
+    pub terminal_type: u16,
+    pub source_id: u8,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FeatureUnit {
     pub id: u8,
     pub source_id: u8,
     pub has_mute: bool,
     pub has_volume: bool,
+    pub master_has_volume: bool,
+    pub channel_volume_mask: u32,
+    pub master_has_mute: bool,
+    pub channel_mute_mask: u32,
     pub channels: u8,
 }
 
@@ -180,9 +198,22 @@ pub struct UsbAudioDescriptor {
     pub version: UacVersion,
     pub ac_interface: u8,
     pub clock_sources: Vec<ClockSource>,
+    pub input_terminals: Vec<InputTerminal>,
+    pub output_terminals: Vec<OutputTerminal>,
     pub feature_units: Vec<FeatureUnit>,
     pub alt_settings: Vec<AudioStreamingAltSetting>,
     pub hardware_supported_rates: Vec<u32>,
+}
+
+fn output_terminal_priority(terminal_type: u16) -> u8 {
+    match terminal_type {
+        0x0302 => 0,            // Headphones
+        0x0301 => 1,            // Speaker
+        0x0402 => 2,            // Headset
+        0x0300..=0x03FF => 3,   // Other output terminals
+        0x0600..=0x06FF => 4,   // External terminals (Line/SPDIF/etc.)
+        _ => 5,
+    }
 }
 
 impl UsbAudioDescriptor {
@@ -237,15 +268,99 @@ impl UsbAudioDescriptor {
         self.clock_sources.first().map(|c| c.id)
     }
 
+    fn playback_feature_unit(
+        &self,
+        active_terminal_link: Option<u8>,
+        require_volume: bool,
+        require_mute: bool,
+    ) -> Option<&FeatureUnit> {
+        let matches_req = |fu: &FeatureUnit| {
+            (!require_volume || fu.has_volume) && (!require_mute || fu.has_mute)
+        };
+
+        if !self.output_terminals.is_empty() || !self.input_terminals.is_empty() {
+            let mut best: Option<((u8, u8, u8), &FeatureUnit)> = None;
+            for ot in &self.output_terminals {
+                if ot.terminal_type == 0x0101 {
+                    // USB Streaming Output Terminal = capture/microphone path, never playback.
+                    continue;
+                }
+                let ot_rank = output_terminal_priority(ot.terminal_type);
+                let mut cur_id = ot.source_id;
+                let mut visited = Vec::with_capacity(8);
+                let mut chain_fu: Option<&FeatureUnit> = None;
+                let mut term_match_rank: Option<u8> = None;
+
+                while cur_id != 0 && !visited.contains(&cur_id) {
+                    visited.push(cur_id);
+                    if let Some(it) = self.input_terminals.iter().find(|it| it.id == cur_id) {
+                        // Reject any path sourced from a microphone / capture input terminal (0x02xx).
+                        if (it.terminal_type & 0xFF00) == 0x0200 {
+                            term_match_rank = None;
+                            break;
+                        }
+                        if active_terminal_link.is_some_and(|tl| tl == it.id) {
+                            term_match_rank = Some(0);
+                        } else if it.terminal_type == 0x0101 {
+                            term_match_rank = Some(1);
+                        } else {
+                            term_match_rank = Some(2);
+                        }
+                        break;
+                    }
+                    if let Some(fu) = self.feature_units.iter().find(|f| f.id == cur_id) {
+                        if chain_fu.is_none() && matches_req(fu) {
+                            chain_fu = Some(fu);
+                        }
+                        cur_id = fu.source_id;
+                        continue;
+                    }
+                    break;
+                }
+
+                if let (Some(fu), Some(t_rank)) = (chain_fu, term_match_rank) {
+                    let key = (t_rank, ot_rank, ot.id);
+                    if best.is_none_or(|(best_key, _)| key < best_key) {
+                        best = Some((key, fu));
+                    }
+                }
+            }
+            return best.map(|(_, fu)| fu);
+        }
+
+        // Minimal synthetic descriptors without terminal descriptors.
+        if let Some(tl) = active_terminal_link {
+            if let Some(fu) = self
+                .feature_units
+                .iter()
+                .find(|fu| fu.source_id == tl && matches_req(fu))
+            {
+                return Some(fu);
+            }
+        }
+        self.feature_units.iter().find(|fu| matches_req(fu))
+    }
+
+    pub fn playback_volume_feature_unit(
+        &self,
+        active_terminal_link: Option<u8>,
+    ) -> Option<&FeatureUnit> {
+        self.playback_feature_unit(active_terminal_link, true, false)
+    }
+
+    pub fn playback_mute_feature_unit(
+        &self,
+        active_terminal_link: Option<u8>,
+    ) -> Option<&FeatureUnit> {
+        self.playback_feature_unit(active_terminal_link, false, true)
+    }
+
     pub fn primary_volume_feature_unit(&self) -> Option<&FeatureUnit> {
-        self.feature_units
-            .iter()
-            .find(|fu| fu.has_volume)
-            .or_else(|| self.feature_units.first())
+        self.playback_volume_feature_unit(None)
     }
 
     pub fn has_volume_control(&self) -> bool {
-        self.feature_units.iter().any(|fu| fu.has_volume)
+        self.primary_volume_feature_unit().is_some()
     }
 
     /// Formats a human-readable UAC descriptor tree for the Diagnostics screen.
@@ -274,11 +389,31 @@ impl UsbAudioDescriptor {
             );
         }
 
+        for it in &self.input_terminals {
+            let _ = writeln!(
+                out,
+                "│  ├─ InputTerminal ID={} type=0x{:04X} assoc={}",
+                it.id, it.terminal_type, it.assoc_terminal
+            );
+        }
+        for ot in &self.output_terminals {
+            let _ = writeln!(
+                out,
+                "│  ├─ OutputTerminal ID={} type=0x{:04X} src={}",
+                ot.id, ot.terminal_type, ot.source_id
+            );
+        }
         for fu in &self.feature_units {
             let _ = writeln!(
                 out,
-                "│  ├─ FeatureUnit ID={} src={} ch={} mute={} vol={}",
-                fu.id, fu.source_id, fu.channels, fu.has_mute, fu.has_volume
+                "│  ├─ FeatureUnit ID={} src={} ch={} mute={} vol={} master_vol={} ch_vol_mask=0x{:X}",
+                fu.id,
+                fu.source_id,
+                fu.channels,
+                fu.has_mute,
+                fu.has_volume,
+                fu.master_has_volume,
+                fu.channel_volume_mask
             );
         }
 
@@ -355,6 +490,8 @@ pub fn parse_usb_descriptors(raw: &[u8]) -> Result<UsbAudioDescriptor, String> {
     let mut version = UacVersion::Uac1;
     let mut ac_interface: Option<u8> = None;
     let mut clock_sources = Vec::new();
+    let mut input_terminals = Vec::new();
+    let mut output_terminals = Vec::new();
     let mut feature_units = Vec::new();
     let mut alt_settings: Vec<AudioStreamingAltSetting> = Vec::new();
 
@@ -377,6 +514,8 @@ pub fn parse_usb_descriptors(raw: &[u8]) -> Result<UsbAudioDescriptor, String> {
             if config_seen > 1
                 && (!alt_settings.is_empty()
                     || !clock_sources.is_empty()
+                    || !input_terminals.is_empty()
+                    || !output_terminals.is_empty()
                     || !feature_units.is_empty())
             {
                 break;
@@ -442,6 +581,20 @@ pub fn parse_usb_descriptors(raw: &[u8]) -> Result<UsbAudioDescriptor, String> {
                                 version = UacVersion::Uac2;
                             }
                         }
+                        AC_INPUT_TERMINAL if d.len() >= 7 => {
+                            input_terminals.push(InputTerminal {
+                                id: d[3],
+                                terminal_type: u16::from_le_bytes([d[4], d[5]]),
+                                assoc_terminal: d[6],
+                            });
+                        }
+                        AC_OUTPUT_TERMINAL if d.len() >= 8 => {
+                            output_terminals.push(OutputTerminal {
+                                id: d[3],
+                                terminal_type: u16::from_le_bytes([d[4], d[5]]),
+                                source_id: d[7],
+                            });
+                        }
                         AC_CLOCK_SOURCE if d.len() >= 8 => {
                             clock_sources.push(ClockSource {
                                 id: d[3],
@@ -457,8 +610,10 @@ pub fn parse_usb_descriptors(raw: &[u8]) -> Result<UsbAudioDescriptor, String> {
                                 // UAC2: bmaControls are 4 bytes (u32) per entry starting at index 5
                                 let ctrl_bytes = &d[5..d.len().saturating_sub(1)];
                                 let num_entries = ctrl_bytes.len() / 4;
-                                let mut has_mute = false;
-                                let mut has_volume = false;
+                                let mut master_has_mute = false;
+                                let mut master_has_volume = false;
+                                let mut channel_mute_mask = 0u32;
+                                let mut channel_volume_mask = 0u32;
                                 for i in 0..num_entries {
                                     let off = i * 4;
                                     let c = u32::from_le_bytes([
@@ -467,19 +622,31 @@ pub fn parse_usb_descriptors(raw: &[u8]) -> Result<UsbAudioDescriptor, String> {
                                         ctrl_bytes[off + 2],
                                         ctrl_bytes[off + 3],
                                     ]);
-                                    if (c & 0x03) != 0 {
-                                        has_mute = true;
-                                    }
-                                    if ((c >> 2) & 0x03) != 0 {
-                                        has_volume = true;
+                                    let entry_mute = (c & 0x03) != 0;
+                                    let entry_vol = ((c >> 2) & 0x03) != 0;
+                                    if i == 0 {
+                                        master_has_mute = entry_mute;
+                                        master_has_volume = entry_vol;
+                                    } else if i <= 32 {
+                                        let bit = 1u32 << (i - 1);
+                                        if entry_mute {
+                                            channel_mute_mask |= bit;
+                                        }
+                                        if entry_vol {
+                                            channel_volume_mask |= bit;
+                                        }
                                     }
                                 }
                                 let channels = num_entries.saturating_sub(1) as u8;
                                 feature_units.push(FeatureUnit {
                                     id,
                                     source_id,
-                                    has_mute,
-                                    has_volume,
+                                    has_mute: master_has_mute || channel_mute_mask != 0,
+                                    has_volume: master_has_volume || channel_volume_mask != 0,
+                                    master_has_volume,
+                                    channel_volume_mask,
+                                    master_has_mute,
+                                    channel_mute_mask,
                                     channels,
                                 });
                             } else {
@@ -488,24 +655,38 @@ pub fn parse_usb_descriptors(raw: &[u8]) -> Result<UsbAudioDescriptor, String> {
                                 if ctrl_size > 0 && d.len() > 7 {
                                     let ctrl_bytes = &d[6..d.len().saturating_sub(1)];
                                     let num_entries = ctrl_bytes.len() / ctrl_size;
-                                    let mut has_mute = false;
-                                    let mut has_volume = false;
+                                    let mut master_has_mute = false;
+                                    let mut master_has_volume = false;
+                                    let mut channel_mute_mask = 0u32;
+                                    let mut channel_volume_mask = 0u32;
                                     for i in 0..num_entries {
                                         let off = i * ctrl_size;
                                         let b = ctrl_bytes[off];
-                                        if (b & 0x01) != 0 {
-                                            has_mute = true;
-                                        }
-                                        if (b & 0x02) != 0 {
-                                            has_volume = true;
+                                        let entry_mute = (b & 0x01) != 0;
+                                        let entry_vol = (b & 0x02) != 0;
+                                        if i == 0 {
+                                            master_has_mute = entry_mute;
+                                            master_has_volume = entry_vol;
+                                        } else if i <= 32 {
+                                            let bit = 1u32 << (i - 1);
+                                            if entry_mute {
+                                                channel_mute_mask |= bit;
+                                            }
+                                            if entry_vol {
+                                                channel_volume_mask |= bit;
+                                            }
                                         }
                                     }
                                     let channels = num_entries.saturating_sub(1) as u8;
                                     feature_units.push(FeatureUnit {
                                         id,
                                         source_id,
-                                        has_mute,
-                                        has_volume,
+                                        has_mute: master_has_mute || channel_mute_mask != 0,
+                                        has_volume: master_has_volume || channel_volume_mask != 0,
+                                        master_has_volume,
+                                        channel_volume_mask,
+                                        master_has_mute,
+                                        channel_mute_mask,
                                         channels,
                                     });
                                 }
@@ -647,6 +828,18 @@ pub fn parse_usb_descriptors(raw: &[u8]) -> Result<UsbAudioDescriptor, String> {
             dedup_clocks.push(cs);
         }
     }
+    let mut dedup_inputs: Vec<InputTerminal> = Vec::with_capacity(input_terminals.len());
+    for it in input_terminals {
+        if !dedup_inputs.iter().any(|existing| existing.id == it.id) {
+            dedup_inputs.push(it);
+        }
+    }
+    let mut dedup_outputs: Vec<OutputTerminal> = Vec::with_capacity(output_terminals.len());
+    for ot in output_terminals {
+        if !dedup_outputs.iter().any(|existing| existing.id == ot.id) {
+            dedup_outputs.push(ot);
+        }
+    }
     let mut dedup_fus: Vec<FeatureUnit> = Vec::with_capacity(feature_units.len());
     for fu in feature_units {
         if !dedup_fus.iter().any(|existing| existing.id == fu.id) {
@@ -713,6 +906,8 @@ pub fn parse_usb_descriptors(raw: &[u8]) -> Result<UsbAudioDescriptor, String> {
         version,
         ac_interface: ac_if,
         clock_sources: dedup_clocks,
+        input_terminals: dedup_inputs,
+        output_terminals: dedup_outputs,
         feature_units: dedup_fus,
         alt_settings: dedup_alts,
         hardware_supported_rates: Vec::new(),
@@ -1164,5 +1359,72 @@ mod tests {
         assert_eq!(fb.max_packet_size, 0x00C0);
         assert_eq!(out_alt.implicit_feedback_interface, Some((2, 1)));
         assert_eq!(out_alt.implicit_feedback_bpf, 8);
+    }
+
+    #[test]
+    fn uac1_two_fu_selects_playback_fu_and_parses_channel_masks() {
+        let raw = vec![
+            // Config descriptor
+            9, USB_DESC_CONFIG, 0x00, 0x00, 2, 1, 0, 0x80, 50,
+            // IF 0: AC UAC1
+            9, USB_DESC_INTERFACE, 0, 0, 0, USB_CLASS_AUDIO, USB_SUBCLASS_AUDIOCONTROL, 0x00, 0,
+            // AC Header UAC1 (bcdADC = 0x0100)
+            9, USB_DESC_CS_INTERFACE, AC_HEADER, 0x00, 0x01, 0x30, 0x00, 1, 1,
+            // Input Terminal ID=1: USB Streaming (0x0101) - Playback source
+            12, USB_DESC_CS_INTERFACE, AC_INPUT_TERMINAL, 1, 0x01, 0x01, 0, 2, 0x03, 0x00, 0, 0,
+            // Input Terminal ID=2: Microphone (0x0201) - Capture source
+            12, USB_DESC_CS_INTERFACE, AC_INPUT_TERMINAL, 2, 0x01, 0x02, 0, 1, 0x01, 0x00, 0, 0,
+            // Capture Feature Unit ID=5 (listed FIRST, sourced from Mic IT=2)
+            9, USB_DESC_CS_INTERFACE, AC_FEATURE_UNIT, 5, 2, 1, 0x03, 0x00, 0,
+            // Playback Feature Unit ID=6 (listed SECOND, sourced from USB IT=1, vol on ch1/ch2 ONLY, mute on master)
+            10, USB_DESC_CS_INTERFACE, AC_FEATURE_UNIT, 6, 1, 1, 0x01, 0x02, 0x02, 0,
+            // Output Terminal ID=3: USB Streaming (0x0101) <- Mic FU 5
+            9, USB_DESC_CS_INTERFACE, AC_OUTPUT_TERMINAL, 3, 0x01, 0x01, 0, 5, 0,
+            // Output Terminal ID=4: Headphones (0x0302) <- Playback FU 6
+            9, USB_DESC_CS_INTERFACE, AC_OUTPUT_TERMINAL, 4, 0x02, 0x03, 0, 6, 0,
+            // IF 1 Alt 1: AS Playback linked to IT=1
+            9, USB_DESC_INTERFACE, 1, 1, 1, USB_CLASS_AUDIO, USB_SUBCLASS_AUDIOSTREAMING, 0x00, 0,
+            7, USB_DESC_CS_INTERFACE, AS_GENERAL, 1, 0x01, 0x01, 0x00,
+            11, USB_DESC_CS_INTERFACE, AS_FORMAT_TYPE, 0x01, 2, 3, 24, 1, 0x80, 0xBB, 0x00,
+            7, USB_DESC_ENDPOINT, 0x01, EP_TYPE_ISOCH | EP_SYNC_ADAPTIVE, 0x20, 0x01, 1,
+        ];
+
+        let desc = parse_usb_descriptors(&raw).expect("uac1 2-fu parse");
+        assert!(desc.has_volume_control());
+        let fu = desc.playback_volume_feature_unit(Some(1)).expect("playback fu");
+        assert_eq!(fu.id, 6);
+        assert!(!fu.master_has_volume);
+        assert_eq!(fu.channel_volume_mask, 0b11);
+        assert!(fu.master_has_mute);
+        assert_eq!(fu.channel_mute_mask, 0);
+        let tree = desc.format_descriptor_tree();
+        assert!(tree.contains("InputTerminal ID=1"));
+        assert!(tree.contains("OutputTerminal ID=4"));
+        assert!(tree.contains("master_vol=false ch_vol_mask=0x3"));
+    }
+
+    #[test]
+    fn uac1_mic_only_fu_reports_no_playback_volume_control() {
+        let raw = vec![
+            9, USB_DESC_CONFIG, 0x00, 0x00, 2, 1, 0, 0x80, 50,
+            9, USB_DESC_INTERFACE, 0, 0, 0, USB_CLASS_AUDIO, USB_SUBCLASS_AUDIOCONTROL, 0x00, 0,
+            9, USB_DESC_CS_INTERFACE, AC_HEADER, 0x00, 0x01, 0x30, 0x00, 1, 1,
+            // Playback path WITHOUT any Feature Unit (direct IT 1 -> OT 4)
+            12, USB_DESC_CS_INTERFACE, AC_INPUT_TERMINAL, 1, 0x01, 0x01, 0, 2, 0x03, 0x00, 0, 0,
+            9, USB_DESC_CS_INTERFACE, AC_OUTPUT_TERMINAL, 4, 0x02, 0x03, 0, 1, 0,
+            // Capture path WITH Feature Unit ID=5 (IT 2 Mic -> FU 5 -> OT 3 USB Streaming)
+            12, USB_DESC_CS_INTERFACE, AC_INPUT_TERMINAL, 2, 0x01, 0x02, 0, 1, 0x01, 0x00, 0, 0,
+            9, USB_DESC_CS_INTERFACE, AC_FEATURE_UNIT, 5, 2, 1, 0x03, 0x00, 0,
+            9, USB_DESC_CS_INTERFACE, AC_OUTPUT_TERMINAL, 3, 0x01, 0x01, 0, 5, 0,
+            9, USB_DESC_INTERFACE, 1, 1, 1, USB_CLASS_AUDIO, USB_SUBCLASS_AUDIOSTREAMING, 0x00, 0,
+            7, USB_DESC_CS_INTERFACE, AS_GENERAL, 1, 0x01, 0x01, 0x00,
+            11, USB_DESC_CS_INTERFACE, AS_FORMAT_TYPE, 0x01, 2, 2, 16, 1, 0x80, 0xBB, 0x00,
+            7, USB_DESC_ENDPOINT, 0x01, EP_TYPE_ISOCH | EP_SYNC_ADAPTIVE, 0xC0, 0x00, 1,
+        ];
+
+        let desc = parse_usb_descriptors(&raw).expect("mic-only fu parse");
+        assert!(desc.playback_volume_feature_unit(Some(1)).is_none());
+        assert!(desc.playback_volume_feature_unit(None).is_none());
+        assert!(!desc.has_volume_control());
     }
 }

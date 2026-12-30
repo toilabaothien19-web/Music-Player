@@ -427,7 +427,7 @@ fn sim1_bit_perfect_bit_exact_pcm_and_dop() {
             device_name: Some("MockDAC".to_string()),
         };
         assert!(
-            can_use_pure_integer_pcm(&cfg, "auto", rate, false, &neg),
+            can_use_pure_integer_pcm(&cfg, "auto", rate, 2, false, &neg),
             "pure integer PCM bypass must stay active at {rate}Hz/{src_bits}bit"
         );
         let blockers =

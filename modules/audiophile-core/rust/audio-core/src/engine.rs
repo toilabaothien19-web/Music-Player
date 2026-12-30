@@ -18,6 +18,7 @@ use crate::decoder::{
     create_chunk_ring, pcm_i32_to_f64, sanitize_url_for_log, spawn_decoder_thread, DecodedChunk,
     OpenTrack, PlaybackError, SourceKind, TrackFormat,
 };
+use crate::dsd::DsdToPcmDecoder;
 use crate::dsp::{
     parse_autoeq_preset, sanitize_replay_gain_db, Bs2bPreset, DopPacker, DspConfig, DspPipeline,
     PeqFilterSpec, SignalStats, SineTestTone,
@@ -148,6 +149,7 @@ pub fn can_use_pure_integer_pcm(
     cfg: &DspConfig,
     vol_mode: &str,
     source_rate: u32,
+    source_channels: u16,
     is_dsd: bool,
     neg: &NegotiatedFormat,
 ) -> bool {
@@ -156,6 +158,139 @@ pub fn can_use_pure_integer_pcm(
         && !(vol_mode == "digital" && cfg.digital_volume_db < -0.05)
         && source_rate > 0
         && source_rate == neg.sample_rate
+        && source_channels > 0
+        && source_channels == neg.channels
+}
+
+/// Converts playback position in milliseconds into frame/bit count for seek synchronization.
+/// For Raw DSD, positions track 1-bit DSD clock frames (`dsd_rate`) instead of PCM rate.
+#[inline]
+pub fn frames_for_position_ms(
+    pos_ms: u64,
+    is_raw_dsd: bool,
+    dsd_rate: u32,
+    pcm_rate: u32,
+) -> u64 {
+    let rate = if is_raw_dsd {
+        dsd_rate.max(1)
+    } else {
+        pcm_rate.max(1)
+    };
+    ((pos_ms as u128) * (rate as u128) / 1000) as u64
+}
+
+/// Remaps interleaved `i32` PCM frames from `src_ch` to `dst_ch`:
+/// - `1 -> 2`: duplicates mono sample to L and R.
+/// - `> 2 -> 2`: normalized ITU-R BS.775 stereo downmix preventing clipping.
+pub fn remap_pcm_i32_channels(src: &[i32], src_ch: usize, dst_ch: usize) -> Vec<i32> {
+    if src_ch == 0 || dst_ch == 0 || src_ch == dst_ch {
+        return src.to_vec();
+    }
+    let frames = src.len() / src_ch;
+    let mut out = Vec::with_capacity(frames * dst_ch);
+    if src_ch == 1 && dst_ch == 2 {
+        for &m in &src[..frames] {
+            out.push(m);
+            out.push(m);
+        }
+        return out;
+    }
+    if src_ch > 2 && dst_ch == 2 {
+        const SQRT1_2: f64 = std::f64::consts::FRAC_1_SQRT_2;
+        // Skip LFE (index 3) in standard 5.1/7.1 layouts when present, or mix surround pairs.
+        let start_idx = if src_ch >= 6 { 4 } else { 3 };
+        // Normalize so full-scale correlated signals never clip: L + C*0.707 + extra_pairs*0.707
+        let extra_per_side = src_ch.saturating_sub(start_idx).div_ceil(2) as f64;
+        let norm = 1.0 / (1.0 + SQRT1_2 + extra_per_side * SQRT1_2);
+        for frame in src.chunks_exact(src_ch) {
+            let mut l = frame[0] as f64;
+            let mut r = frame[1] as f64;
+            if src_ch >= 3 {
+                let c = frame[2] as f64 * SQRT1_2;
+                l += c;
+                r += c;
+            }
+            let mut idx = start_idx;
+            while idx < src_ch {
+                if idx + 1 < src_ch {
+                    l += frame[idx] as f64 * SQRT1_2;
+                    r += frame[idx + 1] as f64 * SQRT1_2;
+                    idx += 2;
+                } else {
+                    let s = frame[idx] as f64 * SQRT1_2;
+                    l += s;
+                    r += s;
+                    idx += 1;
+                }
+            }
+            let li = (l * norm).clamp(i32::MIN as f64, i32::MAX as f64).round() as i32;
+            let ri = (r * norm).clamp(i32::MIN as f64, i32::MAX as f64).round() as i32;
+            out.push(li);
+            out.push(ri);
+        }
+        return out;
+    }
+    for frame in src.chunks_exact(src_ch) {
+        for c in 0..dst_ch {
+            out.push(if c < src_ch { frame[c] } else { frame[src_ch - 1] });
+        }
+    }
+    out
+}
+
+/// Remaps interleaved `f64` PCM frames from `src_ch` to `dst_ch`:
+/// - `1 -> 2`: duplicates mono sample to L and R.
+/// - `> 2 -> 2`: normalized ITU-R BS.775 stereo downmix preventing clipping.
+pub fn remap_pcm_f64_channels(src: &[f64], src_ch: usize, dst_ch: usize) -> Vec<f64> {
+    if src_ch == 0 || dst_ch == 0 || src_ch == dst_ch {
+        return src.to_vec();
+    }
+    let frames = src.len() / src_ch;
+    let mut out = Vec::with_capacity(frames * dst_ch);
+    if src_ch == 1 && dst_ch == 2 {
+        for &m in &src[..frames] {
+            out.push(m);
+            out.push(m);
+        }
+        return out;
+    }
+    if src_ch > 2 && dst_ch == 2 {
+        const SQRT1_2: f64 = std::f64::consts::FRAC_1_SQRT_2;
+        let start_idx = if src_ch >= 6 { 4 } else { 3 };
+        let extra_per_side = src_ch.saturating_sub(start_idx).div_ceil(2) as f64;
+        let norm = 1.0 / (1.0 + SQRT1_2 + extra_per_side * SQRT1_2);
+        for frame in src.chunks_exact(src_ch) {
+            let mut l = frame[0];
+            let mut r = frame[1];
+            if src_ch >= 3 {
+                let c = frame[2] * SQRT1_2;
+                l += c;
+                r += c;
+            }
+            let mut idx = start_idx;
+            while idx < src_ch {
+                if idx + 1 < src_ch {
+                    l += frame[idx] * SQRT1_2;
+                    r += frame[idx + 1] * SQRT1_2;
+                    idx += 2;
+                } else {
+                    let s = frame[idx] * SQRT1_2;
+                    l += s;
+                    r += s;
+                    idx += 1;
+                }
+            }
+            out.push((l * norm).clamp(-1.0, 1.0));
+            out.push((r * norm).clamp(-1.0, 1.0));
+        }
+        return out;
+    }
+    for frame in src.chunks_exact(src_ch) {
+        for c in 0..dst_ch {
+            out.push(if c < src_ch { frame[c] } else { frame[src_ch - 1] });
+        }
+    }
+    out
 }
 
 pub fn resolve_volume_mapping_mode(
@@ -954,15 +1089,31 @@ impl AudioEngine {
                     tid_reported = true;
                 }
 
-                let mut resampler = if current_fmt.kind != SourceKind::Dsd
-                    && negotiated.sample_rate != current_fmt.sample_rate
+                let mut dsd_to_pcm: Option<DsdToPcmDecoder> = if current_fmt.kind
+                    == SourceKind::Dsd
+                    && !negotiated.is_raw_dsd
+                    && !negotiated.is_dop
                 {
-                    HighQualityResampler::new(
-                        current_fmt.sample_rate,
-                        negotiated.sample_rate,
+                    Some(DsdToPcmDecoder::new(
+                        current_fmt.dsd_sample_rate,
                         current_fmt.channels as usize,
-                    )
-                    .ok()
+                        negotiated.sample_rate,
+                    ))
+                } else {
+                    None
+                };
+
+                let out_ch = negotiated.channels.max(1) as usize;
+                let dsp_in_rate = dsd_to_pcm
+                    .as_ref()
+                    .map(|d| d.output_sample_rate())
+                    .unwrap_or(current_fmt.sample_rate);
+                dsp.set_format(dsp_in_rate, out_ch);
+
+                let mut resampler = if dsp_in_rate != negotiated.sample_rate
+                    && (current_fmt.kind != SourceKind::Dsd || dsd_to_pcm.is_some())
+                {
+                    HighQualityResampler::new(dsp_in_rate, negotiated.sample_rate, out_ch).ok()
                 } else {
                     None
                 };
@@ -980,6 +1131,8 @@ impl AudioEngine {
 
                 let mut frames_played: u64 = 0;
                 let mut last_vol_db: f32 = -999.0;
+                let mut last_vol_mode = String::new();
+                let mut sink_paused = false;
                 let mut i32_buf: Vec<i32> = Vec::with_capacity(4096);
                 let mut last_notify_ms: u64 = 0;
                 let mut emitted_first_frame = false;
@@ -1001,14 +1154,21 @@ impl AudioEngine {
                         }
                         awaiting_seek_barrier = !hit_barrier;
                         sink.pause();
+                        sink_paused = true;
                         dsp.reset();
                         dop_packer.reset();
+                        if let Some(d2p) = dsd_to_pcm.as_mut() {
+                            d2p.reset();
+                        }
                         if let Some(rs) = resampler.as_mut() {
                             rs.reset();
                         }
-                        frames_played =
-                            ((target_ms as u128) * (negotiated.sample_rate.max(1) as u128) / 1000)
-                                as u64;
+                        frames_played = frames_for_position_ms(
+                            target_ms,
+                            negotiated.is_raw_dsd,
+                            current_fmt.dsd_sample_rate,
+                            negotiated.sample_rate,
+                        );
                         pb_pos.store(target_ms, Ordering::SeqCst);
                         last_notify_ms = target_ms;
                         empty_wait_since = None;
@@ -1028,34 +1188,37 @@ impl AudioEngine {
                             notify_playback_thread(0, false);
                             tid_reported = false;
                         }
-                        sink.pause();
+                        if !sink_paused {
+                            sink.pause();
+                            sink_paused = true;
+                        }
                         thread::sleep(Duration::from_millis(15));
                         continue;
                     }
+                    sink_paused = false;
                     if is_usb_exclusive && !tid_reported {
                         notify_playback_thread(tid, true);
                         tid_reported = true;
                     }
 
-                    // Hot-sync DSP and hardware volume updates without holding the engine mutex.
-                    let (cur_dsp_cfg, cur_hw_vol_db, cur_vol_mode) = {
+                    // Hot-sync DSP, volume mode, and hardware volume updates without holding the engine mutex.
+                    let (cur_dsp_cfg, cur_hw_vol_db, raw_vol_mode) = {
                         let g = lock_or_recover(&engine_ref);
                         let mut cfg = g.dsp_config.clone();
                         cfg.output_bit_depth = negotiated.bit_depth;
-                        let has_hw_vol = g
-                            .usb_conn
-                            .as_ref()
-                            .map(|u| u.has_volume_control)
-                            .unwrap_or(g.telemetry.has_hardware_volume);
-                        let eff_vol_mode = resolve_volume_mapping_mode(
-                            &g.usb_exclusive_cfg.volume_control_mode,
-                            has_hw_vol,
-                            is_usb_exclusive,
-                        );
-                        (cfg, g.hardware_volume_db, eff_vol_mode)
+                        (
+                            cfg,
+                            g.hardware_volume_db,
+                            g.usb_exclusive_cfg.volume_control_mode.clone(),
+                        )
                     };
                     dsp.update_config(cur_dsp_cfg.clone());
-                    if (cur_hw_vol_db - last_vol_db).abs() > 0.05 {
+                    if raw_vol_mode != last_vol_mode {
+                        last_vol_mode = raw_vol_mode.clone();
+                        sink.set_volume_control_mode(&raw_vol_mode);
+                        last_vol_db = cur_hw_vol_db;
+                        let _ = sink.set_hardware_volume_db(cur_hw_vol_db);
+                    } else if (cur_hw_vol_db - last_vol_db).abs() > 0.05 {
                         last_vol_db = cur_hw_vol_db;
                         let _ = sink.set_hardware_volume_db(last_vol_db);
                     }
@@ -1065,13 +1228,26 @@ impl AudioEngine {
                     let sink_tel = sink.telemetry();
                     let combined_waterline = sink_tel.buffer_waterline_ms as u64 + est_ring_ms.min(500);
                     waterline_arc.store(combined_waterline, Ordering::Relaxed);
+                    let has_hw_vol = if is_usb_exclusive {
+                        sink_tel.has_hardware_volume
+                    } else {
+                        false
+                    };
+                    let resolved_vol_mode = resolve_volume_mapping_mode(
+                        &raw_vol_mode,
+                        has_hw_vol,
+                        is_usb_exclusive,
+                    );
 
                     match consumer.pop() {
                         Ok(DecodedChunk::SeekBarrier { position_ms }) => {
                             awaiting_seek_barrier = false;
-                            frames_played = ((position_ms as u128)
-                                * (negotiated.sample_rate.max(1) as u128)
-                                / 1000) as u64;
+                            frames_played = frames_for_position_ms(
+                                position_ms,
+                                negotiated.is_raw_dsd,
+                                current_fmt.dsd_sample_rate,
+                                negotiated.sample_rate,
+                            );
                             pb_pos.store(position_ms, Ordering::SeqCst);
                             last_notify_ms = position_ms;
                             empty_wait_since = None;
@@ -1089,8 +1265,9 @@ impl AudioEngine {
                             empty_wait_since = None;
                             let pure_bypass = can_use_pure_integer_pcm(
                                 &cur_dsp_cfg,
-                                &cur_vol_mode,
+                                resolved_vol_mode,
                                 current_fmt.sample_rate,
+                                current_fmt.channels,
                                 false,
                                 &negotiated,
                             ) && resampler.is_none();
@@ -1112,19 +1289,36 @@ impl AudioEngine {
                                 .map(|f| (f, 1.0f64))
                             } else {
                                 integer_pcm_arc.store(false, Ordering::Relaxed);
-                                let mut samples = pcm_i32_to_f64(&raw_i32);
+                                let remapped_i32 = if current_fmt.channels != negotiated.channels {
+                                    remap_pcm_i32_channels(
+                                        &raw_i32,
+                                        current_fmt.channels as usize,
+                                        ch,
+                                    )
+                                } else {
+                                    raw_i32
+                                };
+                                let mut samples = pcm_i32_to_f64(&remapped_i32);
                                 let mut local_stats = SignalStats::default();
+                                let defer_dither = resampler.is_some();
                                 if cur_dsp_cfg.bit_perfect {
-                                    if cur_vol_mode == "digital"
+                                    if resolved_vol_mode == "digital"
                                         && cur_dsp_cfg.digital_volume_db < -0.05
                                     {
                                         dsp.apply_digital_volume_only(&mut samples);
                                     }
-                                    local_stats.observe(&samples);
+                                    if !defer_dither {
+                                        local_stats.observe(&samples);
+                                    }
                                 } else {
-                                    dsp.process_interleaved_f64_with_stats(
+                                    dsp.process_interleaved_f64_ex(
                                         &mut samples,
-                                        Some(&mut local_stats),
+                                        if defer_dither {
+                                            None
+                                        } else {
+                                            Some(&mut local_stats)
+                                        },
+                                        defer_dither,
                                     );
                                 }
                                 let active_speed = if cur_dsp_cfg.bit_perfect {
@@ -1137,8 +1331,11 @@ impl AudioEngine {
                                     continue;
                                 }
                                 let processed = if let Some(rs) = resampler.as_mut() {
-                                    let out = rs.process(&samples).unwrap_or(samples);
-                                    local_stats.observe(&out);
+                                    let mut out = rs.process(&samples).unwrap_or(samples);
+                                    dsp.apply_post_resampler_dither_and_limit(
+                                        &mut out,
+                                        Some(&mut local_stats),
+                                    );
                                     out
                                 } else {
                                     samples
@@ -1219,21 +1416,39 @@ impl AudioEngine {
                                 }
                             }
                         }
-                        Ok(DecodedChunk::PcmF64(mut samples)) => {
+                        Ok(DecodedChunk::PcmF64(raw_samples)) => {
                             empty_wait_since = None;
                             integer_pcm_arc.store(false, Ordering::Relaxed);
+                            let ch = negotiated.channels.max(1) as usize;
+                            let mut samples = if current_fmt.channels != negotiated.channels {
+                                remap_pcm_f64_channels(
+                                    &raw_samples,
+                                    current_fmt.channels as usize,
+                                    ch,
+                                )
+                            } else {
+                                raw_samples
+                            };
                             let mut local_stats = SignalStats::default();
+                            let defer_dither = resampler.is_some();
                             if cur_dsp_cfg.bit_perfect {
-                                if cur_vol_mode == "digital"
+                                if resolved_vol_mode == "digital"
                                     && cur_dsp_cfg.digital_volume_db < -0.05
                                 {
                                     dsp.apply_digital_volume_only(&mut samples);
                                 }
-                                local_stats.observe(&samples);
+                                if !defer_dither {
+                                    local_stats.observe(&samples);
+                                }
                             } else {
-                                dsp.process_interleaved_f64_with_stats(
+                                dsp.process_interleaved_f64_ex(
                                     &mut samples,
-                                    Some(&mut local_stats),
+                                    if defer_dither {
+                                        None
+                                    } else {
+                                        Some(&mut local_stats)
+                                    },
+                                    defer_dither,
                                 );
                             }
                             let active_speed = if cur_dsp_cfg.bit_perfect {
@@ -1247,8 +1462,11 @@ impl AudioEngine {
                             }
 
                             let processed = if let Some(rs) = resampler.as_mut() {
-                                let out = rs.process(&samples).unwrap_or(samples);
-                                local_stats.observe(&out);
+                                let mut out = rs.process(&samples).unwrap_or(samples);
+                                dsp.apply_post_resampler_dither_and_limit(
+                                    &mut out,
+                                    Some(&mut local_stats),
+                                );
                                 out
                             } else {
                                 samples
@@ -1271,7 +1489,6 @@ impl AudioEngine {
                                 i32_buf.push((clamped * 2_147_483_647.0).round() as i32);
                             }
 
-                            let ch = negotiated.channels.max(1) as usize;
                             match write_all_pcm(
                                 sink.as_mut(),
                                 &i32_buf,
@@ -1369,7 +1586,7 @@ impl AudioEngine {
                                         break;
                                     }
                                 }
-                            } else {
+                            } else if negotiated.is_dop {
                                 // Pack DSD into 24-bit DoP with alternating 0x05/0xFA markers
                                 let dop_frames = dop_packer.pack_frames(&raw_dsd, &mut i32_buf, true);
                                 let ch = negotiated.channels.max(1) as usize;
@@ -1421,11 +1638,146 @@ impl AudioEngine {
                                         event_seq,
                                     );
                                 }
+                            } else {
+                                // DSD-to-PCM fallback: NEVER pack DoP markers on non-DoP sinks
+                                // (UAC1 96 kHz, Bluetooth, built-in speaker).
+                                let ch = negotiated.channels.max(1) as usize;
+                                let d2p = dsd_to_pcm.get_or_insert_with(|| {
+                                    let d = DsdToPcmDecoder::new(
+                                        current_fmt.dsd_sample_rate,
+                                        current_fmt.channels as usize,
+                                        negotiated.sample_rate,
+                                    );
+                                    dsp.set_format(d.output_sample_rate(), ch);
+                                    if d.output_sample_rate() != negotiated.sample_rate {
+                                        resampler = HighQualityResampler::new(
+                                            d.output_sample_rate(),
+                                            negotiated.sample_rate,
+                                            ch,
+                                        )
+                                        .ok();
+                                    }
+                                    d
+                                });
+                                let pcm_raw = d2p.decode_interleaved(&raw_dsd);
+                                let mut samples = if current_fmt.channels != negotiated.channels {
+                                    remap_pcm_f64_channels(
+                                        &pcm_raw,
+                                        current_fmt.channels as usize,
+                                        ch,
+                                    )
+                                } else {
+                                    pcm_raw
+                                };
+                                if samples.is_empty() {
+                                    continue;
+                                }
+                                let mut local_stats = SignalStats::default();
+                                let defer_dither = resampler.is_some();
+                                if cur_dsp_cfg.bit_perfect {
+                                    if resolved_vol_mode == "digital"
+                                        && cur_dsp_cfg.digital_volume_db < -0.05
+                                    {
+                                        dsp.apply_digital_volume_only(&mut samples);
+                                    }
+                                    if !defer_dither {
+                                        local_stats.observe(&samples);
+                                    }
+                                } else {
+                                    dsp.process_interleaved_f64_ex(
+                                        &mut samples,
+                                        if defer_dither {
+                                            None
+                                        } else {
+                                            Some(&mut local_stats)
+                                        },
+                                        defer_dither,
+                                    );
+                                }
+                                let processed = if let Some(rs) = resampler.as_mut() {
+                                    let mut out = rs.process(&samples).unwrap_or(samples);
+                                    dsp.apply_post_resampler_dither_and_limit(
+                                        &mut out,
+                                        Some(&mut local_stats),
+                                    );
+                                    out
+                                } else {
+                                    samples
+                                };
+                                if let Ok(mut stats) = sig_stats_arc.lock() {
+                                    if local_stats.sample_peak_linear > stats.sample_peak_linear {
+                                        stats.sample_peak_linear = local_stats.sample_peak_linear;
+                                    }
+                                    stats.clipped_samples = stats
+                                        .clipped_samples
+                                        .saturating_add(local_stats.clipped_samples);
+                                    stats.invalid_samples = stats
+                                        .invalid_samples
+                                        .saturating_add(local_stats.invalid_samples);
+                                }
+                                i32_buf.clear();
+                                i32_buf.reserve(processed.len());
+                                for s in processed {
+                                    let clamped = if s.is_finite() { s.clamp(-1.0, 1.0) } else { 0.0 };
+                                    i32_buf.push((clamped * 2_147_483_647.0).round() as i32);
+                                }
+                                match write_all_pcm(
+                                    sink.as_mut(),
+                                    &i32_buf,
+                                    ch,
+                                    negotiated.bit_depth,
+                                    &pb_stop,
+                                    Some(&pb_paused),
+                                ) {
+                                    Ok(written_frames) => {
+                                        frames_played += written_frames as u64;
+                                        let pos = frames_played * 1000
+                                            / (negotiated.sample_rate.max(1) as u64);
+                                        pb_pos.store(pos, Ordering::Relaxed);
+                                        if !emitted_first_frame && written_frames > 0 {
+                                            emitted_first_frame = true;
+                                            if let Ok(mut g) = engine_ref.lock() {
+                                                push_log(
+                                                    &mut g,
+                                                    "Playback started (DSD-to-PCM fallback)",
+                                                );
+                                            }
+                                            #[cfg(target_os = "android")]
+                                            crate::jni_bridge::emit_playback_state(
+                                                true,
+                                                pos,
+                                                current_fmt.duration_ms,
+                                                false,
+                                                event_seq,
+                                            );
+                                        }
+                                    }
+                                    Err(e) => {
+                                        if let Ok(mut g) = engine_ref.lock() {
+                                            g.last_error_code = "SINK_ERROR".to_string();
+                                            g.last_error = e.clone();
+                                            push_log(&mut g, format!("[SINK_ERROR] {e}"));
+                                        }
+                                        #[cfg(target_os = "android")]
+                                        {
+                                            crate::jni_bridge::emit_playback_error("SINK_ERROR", &e, event_seq);
+                                            crate::jni_bridge::emit_playback_state(
+                                                false,
+                                                pb_pos.load(Ordering::Relaxed),
+                                                current_fmt.duration_ms,
+                                                false,
+                                                event_seq,
+                                            );
+                                        }
+                                        break;
+                                    }
+                                }
                             }
                         }
                         Ok(DecodedChunk::TrackBoundary {
                             new_format,
                             requires_clock_reconfig,
+                            initial_frames,
                         }) => {
                             empty_wait_since = None;
                             // Only reconfigure DAC hardware clock when sample rate/format changes!
@@ -1446,22 +1798,56 @@ impl AudioEngine {
                                 }
                             }
                             current_fmt = new_format.clone();
-                            frames_played = 0;
-                            pb_pos.store(0, Ordering::Relaxed);
-                            dsp.set_format(current_fmt.sample_rate, current_fmt.channels as usize);
+                            let out_ch = negotiated.channels.max(1) as usize;
+                            dsd_to_pcm = if current_fmt.kind == SourceKind::Dsd
+                                && !negotiated.is_raw_dsd
+                                && !negotiated.is_dop
+                            {
+                                Some(DsdToPcmDecoder::new(
+                                    current_fmt.dsd_sample_rate,
+                                    current_fmt.channels as usize,
+                                    negotiated.sample_rate,
+                                ))
+                            } else {
+                                None
+                            };
+                            let dsp_in_rate = dsd_to_pcm
+                                .as_ref()
+                                .map(|d| d.output_sample_rate())
+                                .unwrap_or(current_fmt.sample_rate);
+                            dsp.set_format(dsp_in_rate, out_ch);
                             dop_packer = DopPacker::new(current_fmt.channels as usize);
-                            resampler = if current_fmt.kind != SourceKind::Dsd
-                                && negotiated.sample_rate != current_fmt.sample_rate
+                            resampler = if dsp_in_rate != negotiated.sample_rate
+                                && (current_fmt.kind != SourceKind::Dsd || dsd_to_pcm.is_some())
                             {
                                 HighQualityResampler::new(
-                                    current_fmt.sample_rate,
+                                    dsp_in_rate,
                                     negotiated.sample_rate,
-                                    current_fmt.channels as usize,
+                                    out_ch,
                                 )
                                 .ok()
                             } else {
                                 None
                             };
+                            let scaled_initial = if negotiated.is_raw_dsd {
+                                initial_frames
+                            } else if current_fmt.sample_rate > 0
+                                && current_fmt.sample_rate != negotiated.sample_rate
+                            {
+                                ((initial_frames as u128) * (negotiated.sample_rate as u128)
+                                    / (current_fmt.sample_rate as u128))
+                                    as u64
+                            } else {
+                                initial_frames
+                            };
+                            frames_played = scaled_initial;
+                            let init_pos_ms = if negotiated.is_raw_dsd {
+                                frames_played * 1000 / (current_fmt.dsd_sample_rate.max(1) as u64)
+                            } else {
+                                frames_played * 1000 / (negotiated.sample_rate.max(1) as u64)
+                            };
+                            pb_pos.store(init_pos_ms, Ordering::Relaxed);
+                            last_notify_ms = init_pos_ms;
                             if let Ok(mut g) = engine_ref.lock() {
                                 g.active_track = Some(current_fmt.clone());
                                 g.negotiated = Some(negotiated.clone());
@@ -1490,6 +1876,48 @@ impl AudioEngine {
                             break;
                         }
                         Ok(DecodedChunk::EndOfStream) => {
+                            if let Some(rs) = resampler.as_mut() {
+                                if let Ok(mut tail) = rs.flush() {
+                                    if !tail.is_empty() {
+                                        let mut local_stats = SignalStats::default();
+                                        dsp.apply_post_resampler_dither_and_limit(
+                                            &mut tail,
+                                            Some(&mut local_stats),
+                                        );
+                                        if let Ok(mut stats) = sig_stats_arc.lock() {
+                                            if local_stats.sample_peak_linear
+                                                > stats.sample_peak_linear
+                                            {
+                                                stats.sample_peak_linear =
+                                                    local_stats.sample_peak_linear;
+                                            }
+                                            stats.clipped_samples = stats
+                                                .clipped_samples
+                                                .saturating_add(local_stats.clipped_samples);
+                                            stats.invalid_samples = stats
+                                                .invalid_samples
+                                                .saturating_add(local_stats.invalid_samples);
+                                        }
+                                        i32_buf.clear();
+                                        i32_buf.reserve(tail.len());
+                                        for s in tail {
+                                            let clamped =
+                                                if s.is_finite() { s.clamp(-1.0, 1.0) } else { 0.0 };
+                                            i32_buf.push((clamped * 2_147_483_647.0).round() as i32);
+                                        }
+                                        let ch = negotiated.channels.max(1) as usize;
+                                        let _ = write_all_pcm(
+                                            sink.as_mut(),
+                                            &i32_buf,
+                                            ch,
+                                            negotiated.bit_depth,
+                                            &pb_stop,
+                                            Some(&pb_paused),
+                                        );
+                                    }
+                                }
+                            }
+                            sink.flush();
                             let stop_requested = pb_stop.load(Ordering::SeqCst);
                             pb_playing.store(false, Ordering::SeqCst);
                             if should_emit_track_ended(stop_requested) {
@@ -1831,11 +2259,14 @@ impl AudioEngine {
             || g.telemetry
                 .system_mixer_bypassed
                 .unwrap_or_else(|| neg.map(|n| n.system_mixer_bypassed).unwrap_or(false));
-        let has_hw_vol = g
-            .usb_conn
-            .as_ref()
-            .map(|u| u.has_volume_control)
-            .unwrap_or(g.telemetry.has_hardware_volume);
+        let has_hw_vol = if is_usb_exclusive && g.negotiated.is_some() {
+            g.telemetry.has_hardware_volume
+        } else {
+            g.usb_conn
+                .as_ref()
+                .map(|u| u.has_volume_control)
+                .unwrap_or(g.telemetry.has_hardware_volume)
+        };
         let volume_mapping_mode = resolve_volume_mapping_mode(
             &g.usb_exclusive_cfg.volume_control_mode,
             has_hw_vol,
@@ -2135,7 +2566,8 @@ mod play_seq_tests {
     fn pure_integer_pcm_allows_24bit_padded_to_32bit_usb() {
         let cfg = DspConfig::default(); // bit_perfect = true
         let neg = usb_neg(96_000, 32, true);
-        assert!(can_use_pure_integer_pcm(&cfg, "auto", 96_000, false, &neg));
+        assert!(can_use_pure_integer_pcm(&cfg, "auto", 96_000, 2, false, &neg));
+        assert!(!can_use_pure_integer_pcm(&cfg, "auto", 96_000, 1, false, &neg));
         let blockers = compute_bit_perfect_blockers(&cfg, "auto", 96_000, 24, false, Some(&neg), true);
         assert!(blockers.is_empty(), "expected no blockers, got {blockers:?}");
     }
@@ -2161,7 +2593,7 @@ mod play_seq_tests {
         cfg.digital_volume_db = -3.0;
         let neg = usb_neg(48_000, 16, false);
 
-        assert!(!can_use_pure_integer_pcm(&cfg, "auto", 44_100, false, &neg));
+        assert!(!can_use_pure_integer_pcm(&cfg, "auto", 44_100, 2, false, &neg));
         let blockers = compute_bit_perfect_blockers(&cfg, "auto", 44_100, 24, false, Some(&neg), false);
         for expected in [
             "EQ/DSP",
@@ -2216,7 +2648,7 @@ mod play_seq_tests {
         let mut cfg = DspConfig::default();
         cfg.digital_volume_db = -6.0;
         let neg = usb_neg(96_000, 32, true);
-        assert!(!can_use_pure_integer_pcm(&cfg, "digital", 96_000, false, &neg));
+        assert!(!can_use_pure_integer_pcm(&cfg, "digital", 96_000, 2, false, &neg));
         let blockers = compute_bit_perfect_blockers(&cfg, "digital", 96_000, 24, false, Some(&neg), true);
         assert_eq!(blockers, vec!["Digital volume".to_string()]);
     }
@@ -2287,6 +2719,63 @@ mod play_seq_tests {
         let neg = usb_neg(96_000, 32, true);
         let eff_mode = resolve_volume_mapping_mode("auto", false, true);
         assert_eq!(eff_mode, "digital");
-        assert!(can_use_pure_integer_pcm(&cfg, eff_mode, 96_000, false, &neg));
+        assert!(can_use_pure_integer_pcm(&cfg, eff_mode, 96_000, 2, false, &neg));
+    }
+
+    #[test]
+    fn signal_path_respects_runtime_hw_volume_failure() {
+        let eng = AudioEngine::new();
+        eng.set_bit_perfect(true);
+        eng.set_digital_volume_db(-6.0);
+        {
+            let mut g = eng.inner.lock().unwrap();
+            g.output_mode = OutputMode::UsbExclusive;
+            g.usb_exclusive_cfg.volume_control_mode = "auto".to_string();
+            g.usb_conn = Some(UsbConnectionInfo {
+                fd: -1,
+                raw_descriptors: Vec::new(),
+                device_name: "BrokenFU DAC".to_string(),
+                descriptor_tree: String::new(),
+                uac_version: "UAC2".to_string(),
+                has_volume_control: true,
+            });
+            g.negotiated = Some(usb_neg(96_000, 32, true));
+            g.telemetry.has_hardware_volume = false;
+        }
+        let json: serde_json::Value =
+            serde_json::from_str(&eng.signal_path_json()).expect("valid json");
+        assert_eq!(json["volumeMappingMode"], "digital");
+        assert!(json["bitPerfectBlockers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|b| b == "Digital volume"));
+    }
+
+    #[test]
+    fn remaps_mono_and_surround_to_stereo_without_clipping() {
+        let mono_i32 = [100_000i32, -200_000, 300_000];
+        let st_i32 = remap_pcm_i32_channels(&mono_i32, 1, 2);
+        assert_eq!(st_i32, vec![100_000, 100_000, -200_000, -200_000, 300_000, 300_000]);
+
+        let mono_f64 = [0.5f64, -0.25];
+        assert_eq!(
+            remap_pcm_f64_channels(&mono_f64, 1, 2),
+            vec![0.5, 0.5, -0.25, -0.25]
+        );
+
+        // Full-scale 5.1 frame [L, R, C, LFE, SL, SR] must downmix strictly inside [-1.0, 1.0].
+        let surr_f64 = [1.0, 1.0, 1.0, 1.0, 1.0, 1.0];
+        let down = remap_pcm_f64_channels(&surr_f64, 6, 2);
+        assert_eq!(down.len(), 2);
+        assert!(down[0] > 0.9 && down[0] <= 1.0, "down[0]={}", down[0]);
+        assert!(down[1] > 0.9 && down[1] <= 1.0, "down[1]={}", down[1]);
+    }
+
+    #[test]
+    fn seek_frame_math_uses_dsd_rate_for_raw_dsd() {
+        // 1000 ms of DSD64 (2.8224 MHz) = 2_822_400 1-bit DSD frames, NOT 176_400 DoP frames.
+        assert_eq!(frames_for_position_ms(1_000, true, 2_822_400, 176_400), 2_822_400);
+        assert_eq!(frames_for_position_ms(1_000, false, 2_822_400, 176_400), 176_400);
     }
 }

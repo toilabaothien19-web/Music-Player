@@ -60,7 +60,7 @@ class HardwareVolumeController(
 
   fun setOutputMode(mode: String) {
     outputModeVal = mode
-    if (mode != "usb_exclusive") {
+    if (mode != "usb_exclusive" && mode != "auto") {
       usbPlaybackActive = false
       AudiophilePlaybackService.setVolumeProvider(null)
     }
@@ -116,7 +116,7 @@ class HardwareVolumeController(
 
   private fun shouldIntercept(): Boolean {
     if (!enabled || !isPlaying || volumeControlModeVal == "fixed_100") return false
-    if (outputModeVal != "usb_exclusive") return false
+    if (outputModeVal != "usb_exclusive" && outputModeVal != "auto") return false
     val mgr = usbManager()
     if (mgr?.isConnected() != true || mgr.activeVidPid() == null) return false
     return usbPlaybackActive
@@ -142,19 +142,7 @@ class HardwareVolumeController(
         // ignore
       }
     }
-
-    val mgr = usbManager()
-    val vidPid = mgr?.activeVidPid()
     val useHw = shouldUseHardware()
-
-    if (useHw && vidPid != null) {
-      volumeStore.saveVolume(vidPid, clamped)
-      if (NativeAudioCore.isLoaded) {
-        NativeAudioCore.nativeSetHardwareVolumeDb(clamped)
-      }
-    } else if (NativeAudioCore.isLoaded) {
-      NativeAudioCore.nativeSetDigitalVolumeDb(clamped.toDouble())
-    }
     onVolumeChanged(clamped, useHw)
   }
 

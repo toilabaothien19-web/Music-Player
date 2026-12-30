@@ -49,8 +49,8 @@ test('AudiophileCoreModule persists lastArtworkUrl, syncs volume callback state,
   assert.match(kt, /"digitalVolumeDb" to 0\.0/);
 
   // Physical volume button adjustments update native digital/hardware volume tracking.
-  assert.match(kt, /currentHardwareVolumeDb = snapped\.coerceIn\(-127f,\s*0f\)/);
-  assert.match(kt, /currentDigitalVolumeDb = snapped\.toDouble\(\)\.coerceIn\(-96\.0,\s*0\.0\)/);
+  assert.match(kt, /currentHardwareVolumeDb = clamped/);
+  assert.match(kt, /currentDigitalVolumeDb = clamped/);
 
   // Clear stale artwork on stop and task removal.
   const clearMatches = kt.match(/lastArtworkUrl = null/g) ?? [];
@@ -79,10 +79,11 @@ test('player.ts accepts local artwork URIs and clears stale artwork explicitly',
 
 test('audiophile.ts and SignalPathSheet.tsx keep digitalVolumeDb distinct from hardwareVolumeDb', () => {
   const store = readRel('src/store/audiophile.ts');
+  const volHelper = readRel('src/lib/audiophileVolume.ts');
   assert.match(store, /digitalVolumeDb\?: number;/);
   assert.match(store, /digitalVolumeDb: 0,/);
-  assert.match(store, /const effectiveDigital =/);
-  assert.match(store, /!connectedDac\.hasVolumeControl/);
+  assert.match(store, /resolveEffectiveVolumeTarget\(/);
+  assert.match(volHelper, /connectedDac\.hasVolumeControl/);
   assert.match(store, /e\.isHardware\s*\?\s*\{\s*hardwareVolumeDb: snapped\s*\}\s*:\s*\{\s*digitalVolumeDb: snapped\s*\}/);
 
   const sheet = readRel('src/components/SignalPathSheet.tsx');
@@ -102,5 +103,5 @@ test('engine.rs exports digital_volume_db and resolves effective volume mode for
   assert.match(rs, /digital_volume_db: g\.dsp_config\.digital_volume_db as f32,/);
   assert.match(rs, /g\.dsp_config\.digital_volume_db = if clamped > -0\.01 \{ 0\.0 \} else \{ clamped \};/);
   assert.match(rs, /compute_bit_perfect_blockers\(\s*&g\.dsp_config,\s*&volume_mapping_mode,/);
-  assert.match(rs, /let eff_vol_mode = resolve_volume_mapping_mode\(/);
+  assert.match(rs, /let resolved_vol_mode = resolve_volume_mapping_mode\(/);
 });
