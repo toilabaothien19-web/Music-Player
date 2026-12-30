@@ -422,28 +422,58 @@ class DirectAudioTrackBridge(private val context: Context) {
         diagLog("[USB-HAL] routingChanged -> ${describeDevice(r)}")
       }
       routingListener = listener
+      var routed: AudioDeviceInfo? = null
       try {
-        built.addOnRoutingChangedListener(listener, Handler(Looper.getMainLooper()))
-      } catch (t: Throwable) {
-        diagLog("[USB-HAL] addOnRoutingChangedListener threw ${t.javaClass.simpleName}: ${t.message}")
-      }
-
-      built.play()
-
-      var routed = built.routedDevice
-      if (
-        preferredDevice != null &&
-        isUsbAudioDeviceInfo(preferredDevice) &&
-        routed != null &&
-        !isUsbAudioDeviceInfo(routed)
-      ) {
         try {
-          val retryPref = built.setPreferredDevice(preferredDevice)
-          diagLog("[USB-HAL] setPreferredDevice(after play, ${describeDevice(preferredDevice)}) => $retryPref")
-          routed = built.routedDevice
+          built.addOnRoutingChangedListener(listener, Handler(Looper.getMainLooper()))
         } catch (t: Throwable) {
-          diagLog("[USB-HAL] setPreferredDevice(after play) threw ${t.javaClass.simpleName}: ${t.message}")
+          diagLog("[USB-HAL] addOnRoutingChangedListener threw ${t.javaClass.simpleName}: ${t.message}")
         }
+
+        built.play()
+
+        routed = built.routedDevice
+        if (
+          preferredDevice != null &&
+          isUsbAudioDeviceInfo(preferredDevice) &&
+          routed != null &&
+          !isUsbAudioDeviceInfo(routed)
+        ) {
+          try {
+            val retryPref = built.setPreferredDevice(preferredDevice)
+            diagLog("[USB-HAL] setPreferredDevice(after play, ${describeDevice(preferredDevice)}) => $retryPref")
+            routed = built.routedDevice
+          } catch (t: Throwable) {
+            diagLog("[USB-HAL] setPreferredDevice(after play) threw ${t.javaClass.simpleName}: ${t.message}")
+          }
+        }
+      } catch (t: Throwable) {
+        try {
+          built.removeOnRoutingChangedListener(listener)
+        } catch (_: Throwable) {
+          // ignore
+        }
+        routingListener = null
+        try {
+          built.release()
+        } catch (_: Throwable) {
+          // ignore
+        }
+        if (usedPreferredMixer && Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+          try {
+            val dev = activeDevice
+            val a = activeAttrs
+            if (audioManager != null && a != null && dev != null) {
+              audioManager.clearPreferredMixerAttributes(a, dev)
+            }
+          } catch (_: Throwable) {
+            // ignore
+          }
+          usedPreferredMixer = false
+          activeAttrs = null
+          activeDevice = null
+        }
+        throw t
       }
 
       diagLog(
@@ -453,6 +483,20 @@ class DirectAudioTrackBridge(private val context: Context) {
 
       if (mode == 2 && routed != null && !isUsbAudioDeviceInfo(routed)) {
         diagLog("[USB-HAL] Downgrading BIT_PERFECT to fallback because routedDevice is non-USB (${deviceTypeName(routed.type)})")
+        if (usedPreferredMixer && Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+          try {
+            val dev = activeDevice
+            val a = activeAttrs
+            if (audioManager != null && a != null && dev != null) {
+              audioManager.clearPreferredMixerAttributes(a, dev)
+            }
+          } catch (_: Throwable) {
+            // ignore
+          }
+          usedPreferredMixer = false
+          activeAttrs = null
+          activeDevice = null
+        }
         mode = 0
         actualSystemMixerBypassedVal = false
       } else {
@@ -501,7 +545,8 @@ class DirectAudioTrackBridge(private val context: Context) {
           bytes[off++] = ((s ushr 16) and 0xFF).toByte()
           bytes[off++] = ((s ushr 24) and 0xFF).toByte()
         }
-        t.write(bytes, 0, bytes.size) / 4
+        val written = t.write(bytes, 0, bytes.size)
+        if (written < 0) written else written / 4
       }
       Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
         fmt.encoding == AudioFormat.ENCODING_PCM_24BIT_PACKED -> {
@@ -512,7 +557,8 @@ class DirectAudioTrackBridge(private val context: Context) {
           bytes[off++] = ((s ushr 16) and 0xFF).toByte()
           bytes[off++] = ((s ushr 24) and 0xFF).toByte()
         }
-        t.write(bytes, 0, bytes.size) / 3
+        val written = t.write(bytes, 0, bytes.size)
+        if (written < 0) written else written / 3
       }
       else -> {
         val shorts = ShortArray(interleavedI32.size) { (interleavedI32[it] ushr 16).toShort() }

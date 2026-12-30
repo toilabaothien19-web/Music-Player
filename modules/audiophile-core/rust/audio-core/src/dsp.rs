@@ -207,13 +207,20 @@ pub struct BiquadFilter {
     z2: Vec<f64>,
 }
 
+#[inline]
+fn finite_or(v: f64, fallback: f64) -> f64 {
+    if v.is_finite() { v } else { fallback }
+}
+
 impl BiquadFilter {
     pub fn from_spec(spec: &PeqFilterSpec, sample_rate: f64, channels: usize) -> Self {
-        let nyquist = sample_rate * 0.495;
-        let fc = spec.freq_hz.clamp(1.0, nyquist.max(10.0));
-        let q = spec.q.clamp(0.05, 50.0);
-        let a = 10.0_f64.powf(spec.gain_db / 40.0);
-        let w0 = 2.0 * PI * fc / sample_rate.max(1.0);
+        let sr = finite_or(sample_rate, 48_000.0).max(1.0);
+        let nyquist = sr * 0.495;
+        let fc = finite_or(spec.freq_hz, 1_000.0).clamp(1.0, nyquist.max(10.0));
+        let q = finite_or(spec.q, 0.7071).clamp(0.05, 50.0);
+        let gain_db = finite_or(spec.gain_db, 0.0).clamp(-30.0, 30.0);
+        let a = 10.0_f64.powf(gain_db / 40.0);
+        let w0 = 2.0 * PI * fc / sr;
         let cos_w0 = w0.cos();
         let sin_w0 = w0.sin();
         let alpha = sin_w0 / (2.0 * q);
@@ -291,15 +298,39 @@ impl BiquadFilter {
             ),
         };
 
+        let ch_count = channels.max(1);
+        if !a0.is_finite() || a0.abs() < 1e-12 {
+            return Self {
+                b0: 1.0,
+                b1: 0.0,
+                b2: 0.0,
+                a1: 0.0,
+                a2: 0.0,
+                z1: vec![0.0; ch_count],
+                z2: vec![0.0; ch_count],
+            };
+        }
         let inv_a0 = 1.0 / a0;
+        let (nb0, nb1, nb2, na1, na2) = (b0 * inv_a0, b1 * inv_a0, b2 * inv_a0, a1 * inv_a0, a2 * inv_a0);
+        if !nb0.is_finite() || !nb1.is_finite() || !nb2.is_finite() || !na1.is_finite() || !na2.is_finite() {
+            return Self {
+                b0: 1.0,
+                b1: 0.0,
+                b2: 0.0,
+                a1: 0.0,
+                a2: 0.0,
+                z1: vec![0.0; ch_count],
+                z2: vec![0.0; ch_count],
+            };
+        }
         Self {
-            b0: b0 * inv_a0,
-            b1: b1 * inv_a0,
-            b2: b2 * inv_a0,
-            a1: a1 * inv_a0,
-            a2: a2 * inv_a0,
-            z1: vec![0.0; channels.max(1)],
-            z2: vec![0.0; channels.max(1)],
+            b0: nb0,
+            b1: nb1,
+            b2: nb2,
+            a1: na1,
+            a2: na2,
+            z1: vec![0.0; ch_count],
+            z2: vec![0.0; ch_count],
         }
     }
 
@@ -399,9 +430,9 @@ pub struct Bs2bCrossfeed {
 
 impl Bs2bCrossfeed {
     pub fn new(enabled: bool, cutoff_hz: f64, feed_db: f64, sample_rate: f64) -> Self {
-        let fc = cutoff_hz.clamp(300.0, 2000.0);
-        let fd = feed_db.clamp(1.0, 15.0);
-        let sr = sample_rate.max(1000.0);
+        let fc = finite_or(cutoff_hz, 700.0).clamp(300.0, 2000.0);
+        let fd = finite_or(feed_db, 4.5).clamp(1.0, 15.0);
+        let sr = finite_or(sample_rate, 48_000.0).max(1000.0);
         let alpha = (-2.0 * PI * fc / sr).exp();
         let feed_lin = db_to_linear(-fd);
         let feed_mix = feed_lin / (1.0 + feed_lin);
@@ -415,9 +446,9 @@ impl Bs2bCrossfeed {
     }
 
     pub fn configure(&mut self, enabled: bool, cutoff_hz: f64, feed_db: f64, sample_rate: f64) {
-        let fc = cutoff_hz.clamp(300.0, 2000.0);
-        let fd = feed_db.clamp(1.0, 15.0);
-        let sr = sample_rate.max(1000.0);
+        let fc = finite_or(cutoff_hz, 700.0).clamp(300.0, 2000.0);
+        let fd = finite_or(feed_db, 4.5).clamp(1.0, 15.0);
+        let sr = finite_or(sample_rate, 48_000.0).max(1000.0);
         self.enabled = enabled;
         self.alpha = (-2.0 * PI * fc / sr).exp();
         let feed_lin = db_to_linear(-fd);
@@ -793,7 +824,7 @@ impl SkipSilenceProcessor {
     pub fn new(enabled: bool, threshold_db: f64, min_ms: u32, sample_rate: u32, channels: usize) -> Self {
         let sr = sample_rate.max(1);
         let ch = channels.max(1);
-        let threshold_lin = db_to_linear(threshold_db.clamp(-70.0, -20.0));
+        let threshold_lin = db_to_linear(finite_or(threshold_db, -45.0).clamp(-70.0, -20.0));
         let min_frames = ((sr as u64) * (min_ms.clamp(100, 3000) as u64) / 1000) as usize;
         let window_frames = ((sr as usize) * 20 / 1000).max(16);
         let fade_len = ((sr as usize) * 5 / 1000).max(8);
@@ -816,7 +847,7 @@ impl SkipSilenceProcessor {
         let sr = sample_rate.max(1);
         let ch = channels.max(1);
         self.enabled = enabled;
-        self.threshold_lin = db_to_linear(threshold_db.clamp(-70.0, -20.0));
+        self.threshold_lin = db_to_linear(finite_or(threshold_db, -45.0).clamp(-70.0, -20.0));
         self.min_frames = ((sr as u64) * (min_ms.clamp(100, 3000) as u64) / 1000) as usize;
         if self.sample_rate != sr || self.channels != ch {
             self.sample_rate = sr;
@@ -919,7 +950,7 @@ impl PlaybackSpeedProcessor {
     pub fn new(speed: f64, channels: usize) -> Self {
         let ch = channels.max(1);
         Self {
-            speed: speed.clamp(0.5, 2.0),
+            speed: finite_or(speed, 1.0).clamp(0.5, 2.0),
             channels: ch,
             hist: vec![[0.0; 4]; ch],
             phase: 0.0,
@@ -927,7 +958,7 @@ impl PlaybackSpeedProcessor {
     }
 
     pub fn configure(&mut self, speed: f64, channels: usize) {
-        self.speed = speed.clamp(0.5, 2.0);
+        self.speed = finite_or(speed, 1.0).clamp(0.5, 2.0);
         let ch = channels.max(1);
         if self.channels != ch {
             self.channels = ch;
@@ -1218,7 +1249,11 @@ impl DspPipeline {
         if (self.sample_rate - sr).abs() > 0.5 || self.channels != ch {
             self.sample_rate = sr;
             self.channels = ch;
+            self.crossfeed.reset();
             self.rebuild(true);
+            if !self.config.bit_perfect {
+                self.arm_reset_fade();
+            }
         }
     }
 
@@ -1252,8 +1287,9 @@ impl DspPipeline {
                 }
             }
         }
+        let peq_preamp_db = finite_or(self.config.peq_preamp_db, 0.0).clamp(-30.0, 12.0);
         self.preamp_linear = if self.config.peq_enabled {
-            db_to_linear(self.config.peq_preamp_db)
+            db_to_linear(peq_preamp_db)
         } else {
             1.0
         };
@@ -1264,20 +1300,21 @@ impl DspPipeline {
             );
             db_to_linear(rg_db + rg_preamp)
         };
-        self.digital_vol_linear = if self.config.digital_volume_db <= -95.5 {
+        let dig_vol_db = finite_or(self.config.digital_volume_db, 0.0).clamp(-96.0, 0.0);
+        self.digital_vol_linear = if dig_vol_db <= -95.5 {
             0.0
-        } else if self.config.digital_volume_db < -0.01 {
-            db_to_linear(self.config.digital_volume_db)
+        } else if dig_vol_db < -0.01 {
+            db_to_linear(dig_vol_db)
         } else {
             1.0
         };
-        let headroom_db = self.config.digital_headroom_db.clamp(-12.0, 0.0);
+        let headroom_db = finite_or(self.config.digital_headroom_db, 0.0).clamp(-12.0, 0.0);
         self.headroom_linear = if headroom_db < -0.01 {
             db_to_linear(headroom_db)
         } else {
             1.0
         };
-        let bal = self.config.channel_balance.clamp(-1.0, 1.0);
+        let bal = finite_or(self.config.channel_balance, 0.0).clamp(-1.0, 1.0);
         self.gain_left = if bal > 0.0 { 1.0 - bal } else { 1.0 };
         self.gain_right = if bal < 0.0 { 1.0 + bal } else { 1.0 };
 
@@ -1336,6 +1373,17 @@ impl DspPipeline {
     /// Processes interleaved `f64` samples in place.
     /// When `bit_perfect == true`, returns immediately without touching a single bit.
     pub fn process_interleaved_f64(&mut self, samples: &mut [f64]) {
+        self.process_interleaved_f64_with_stats(samples, None);
+    }
+
+    /// Processes interleaved `f64` samples in place, optionally observing true
+    /// pre-limiter peak/clipping/invalid sample telemetry right before `soft_limit_f64`.
+    /// When `bit_perfect == true`, returns immediately without touching a single bit.
+    pub fn process_interleaved_f64_with_stats(
+        &mut self,
+        samples: &mut [f64],
+        mut stats: Option<&mut SignalStats>,
+    ) {
         if self.config.bit_perfect {
             return;
         }
@@ -1377,6 +1425,9 @@ impl DspPipeline {
                     out_l += self.dither.next_tpdf_lsb() * LSB_16;
                     out_r += self.dither.next_tpdf_lsb() * LSB_16;
                 }
+                if let Some(st) = stats.as_deref_mut() {
+                    st.observe(&[out_l, out_r]);
+                }
                 frame[0] = soft_limit_f64(out_l);
                 frame[1] = soft_limit_f64(out_r);
                 for s in frame.iter_mut().skip(2) {
@@ -1384,12 +1435,18 @@ impl DspPipeline {
                     if apply_tpdf_16 {
                         v += self.dither.next_tpdf_lsb() * LSB_16;
                     }
+                    if let Some(st) = stats.as_deref_mut() {
+                        st.observe(&[v]);
+                    }
                     *s = soft_limit_f64(v);
                 }
             } else {
                 let mut v = frame[0];
                 if apply_tpdf_16 {
                     v += self.dither.next_tpdf_lsb() * LSB_16;
+                }
+                if let Some(st) = stats.as_deref_mut() {
+                    st.observe(&[v]);
                 }
                 frame[0] = soft_limit_f64(v);
             }

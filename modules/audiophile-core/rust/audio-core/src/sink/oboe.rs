@@ -250,11 +250,16 @@ impl OboeSink {
             self.sample_rate = cfg.sample_rate;
             self.channels = cfg.channels;
             self.bit_depth = cfg.bit_depth.min(24);
-            let _ = crate::jni_bridge::compat_audio_track_open(
+            let open_rc = crate::jni_bridge::compat_audio_track_open(
                 cfg.sample_rate as i32,
                 cfg.channels as i32,
                 self.bit_depth as i32,
             );
+            if open_rc < 0 {
+                self.opensl_bridge_active = false;
+                self.active_backend = ActiveOboeBackend::None;
+                return Err(format!("OpenSL compat AudioTrack open failed: {open_rc}"));
+            }
             Ok(NegotiatedFormat {
                 sample_rate: self.sample_rate,
                 bit_depth: self.bit_depth,
@@ -346,7 +351,10 @@ impl AudioSink for OboeSink {
                 #[cfg(target_os = "android")]
                 {
                     let n = crate::jni_bridge::compat_audio_track_write(interleaved);
-                    Ok(if n >= 0 { (n as usize) / ch } else { 0 })
+                    if n < 0 {
+                        return Err(format!("OpenSL compat AudioTrack write error: {n}"));
+                    }
+                    Ok((n as usize) / ch)
                 }
                 #[cfg(not(target_os = "android"))]
                 {

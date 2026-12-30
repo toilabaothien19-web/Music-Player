@@ -869,7 +869,7 @@ pub fn spawn_decoder_thread(
     next_track: Arc<std::sync::Mutex<Option<OpenTrack>>>,
     crossfade_ms: Arc<std::sync::atomic::AtomicU64>,
     bit_perfect_flag: Arc<AtomicBool>,
-) -> thread::JoinHandle<()> {
+) -> Result<thread::JoinHandle<()>, String> {
     fn push_blocking(
         producer: &mut Producer<DecodedChunk>,
         stop_flag: &AtomicBool,
@@ -1186,7 +1186,7 @@ pub fn spawn_decoder_thread(
                 }
             }
         })
-        .expect("Failed to spawn decoder thread")
+        .map_err(|e| format!("Failed to spawn decoder thread: {e}"))
 }
 
 #[cfg(test)]

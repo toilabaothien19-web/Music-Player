@@ -12,6 +12,23 @@ class CompatAudioTrackBridge {
   private var track: AudioTrack? = null
   private var encoding: Int = AudioFormat.ENCODING_PCM_16BIT
 
+  private fun bytesPerSampleForEncoding(enc: Int): Int {
+    return if (enc == AudioFormat.ENCODING_PCM_32BIT) 4 else 2
+  }
+
+  private fun alignedBufferSize(
+    sampleRate: Int,
+    channelMask: Int,
+    channels: Int,
+    enc: Int,
+  ): Int {
+    val minBuf = AudioTrack.getMinBufferSize(sampleRate, channelMask, enc)
+    if (minBuf <= 0) return -1
+    val frameSize = channels.coerceAtLeast(1) * bytesPerSampleForEncoding(enc)
+    val raw = (minBuf * 4).coerceAtLeast(16_384)
+    return ((raw + frameSize - 1) / frameSize) * frameSize
+  }
+
   fun open(sampleRate: Int, channels: Int, bitDepth: Int): Int {
     close()
     return try {
@@ -20,32 +37,55 @@ class CompatAudioTrackBridge {
       } else {
         AudioFormat.CHANNEL_OUT_STEREO
       }
-      encoding = if (bitDepth >= 32) {
+      val preferredEncoding = if (bitDepth >= 32) {
         AudioFormat.ENCODING_PCM_32BIT
       } else {
         AudioFormat.ENCODING_PCM_16BIT
       }
-      val minBuf = AudioTrack.getMinBufferSize(sampleRate, channelMask, encoding).coerceAtLeast(16_384)
-      val built = AudioTrack.Builder()
-        .setAudioAttributes(
-          AudioAttributes.Builder()
-            .setUsage(AudioAttributes.USAGE_MEDIA)
-            .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
-            .build(),
-        )
-        .setAudioFormat(
-          AudioFormat.Builder()
-            .setSampleRate(sampleRate)
-            .setChannelMask(channelMask)
-            .setEncoding(encoding)
-            .build(),
-        )
-        .setBufferSizeInBytes(minBuf * 4)
-        .setTransferMode(AudioTrack.MODE_STREAM)
+      val candidates = if (preferredEncoding == AudioFormat.ENCODING_PCM_32BIT) {
+        listOf(AudioFormat.ENCODING_PCM_32BIT, AudioFormat.ENCODING_PCM_16BIT)
+      } else {
+        listOf(AudioFormat.ENCODING_PCM_16BIT)
+      }
+      val attrs = AudioAttributes.Builder()
+        .setUsage(AudioAttributes.USAGE_MEDIA)
+        .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
         .build()
-      built.play()
-      track = built
-      0
+
+      for (enc in candidates) {
+        val bufferSize = alignedBufferSize(sampleRate, channelMask, channels, enc)
+        if (bufferSize <= 0) continue
+        var built: AudioTrack? = null
+        try {
+          built = AudioTrack.Builder()
+            .setAudioAttributes(attrs)
+            .setAudioFormat(
+              AudioFormat.Builder()
+                .setSampleRate(sampleRate)
+                .setChannelMask(channelMask)
+                .setEncoding(enc)
+                .build(),
+            )
+            .setBufferSizeInBytes(bufferSize)
+            .setTransferMode(AudioTrack.MODE_STREAM)
+            .build()
+          if (built.state != AudioTrack.STATE_INITIALIZED) {
+            built.release()
+            continue
+          }
+          built.play()
+          encoding = enc
+          track = built
+          return 0
+        } catch (_: Throwable) {
+          try {
+            built?.release()
+          } catch (_: Throwable) {
+            // ignore
+          }
+        }
+      }
+      -1
     } catch (_: Throwable) {
       -1
     }
@@ -69,7 +109,8 @@ class CompatAudioTrackBridge {
         bytes[off++] = ((s ushr 16) and 0xFF).toByte()
         bytes[off++] = ((s ushr 24) and 0xFF).toByte()
       }
-      t.write(bytes, 0, bytes.size) / 4
+      val written = t.write(bytes, 0, bytes.size)
+      if (written < 0) written else written / 4
     } else {
       val shorts = ShortArray(interleavedI32.size) { (interleavedI32[it] ushr 16).toShort() }
       t.write(shorts, 0, shorts.size)

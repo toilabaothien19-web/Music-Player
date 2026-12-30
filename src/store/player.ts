@@ -399,8 +399,14 @@ function failoverTrackKey(song: Song): string {
 }
 
 function clearFailoverForOtherTrack(song: Song): void {
-  if (failoverOverride && failoverOverride.queueSongKey !== failoverTrackKey(song)) {
+  const nextKey = failoverTrackKey(song);
+  if (failoverOverride && failoverOverride.queueSongKey !== nextKey) {
     failoverOverride = null;
+  }
+  for (const key of failedServerKeysByTrack.keys()) {
+    if (key !== nextKey) {
+      failedServerKeysByTrack.delete(key);
+    }
   }
 }
 

@@ -52,9 +52,13 @@ fn superseded_error() -> PlaybackError {
     PlaybackError::new("SUPERSEDED", "stale play")
 }
 
+fn lock_or_recover<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 /// Computes canonical reasons why the active playback path is not 100% Bit-Perfect.
 /// Empty vector means true Bit-Perfect bypass is active (assuming a sink is open).
-pub(crate) fn compute_bit_perfect_blockers(
+pub fn compute_bit_perfect_blockers(
     cfg: &DspConfig,
     vol_mode: &str,
     source_rate: u32,
@@ -140,7 +144,7 @@ pub(crate) fn compute_bit_perfect_blockers(
 }
 
 /// True when decoded integer PCM can bypass the `f64` DSP pipeline entirely.
-pub(crate) fn can_use_pure_integer_pcm(
+pub fn can_use_pure_integer_pcm(
     cfg: &DspConfig,
     vol_mode: &str,
     source_rate: u32,
@@ -154,7 +158,7 @@ pub(crate) fn can_use_pure_integer_pcm(
         && source_rate == neg.sample_rate
 }
 
-pub(crate) fn resolve_volume_mapping_mode(
+pub fn resolve_volume_mapping_mode(
     vol_mode: &str,
     has_hw_vol: bool,
     is_usb_exclusive: bool,
@@ -328,7 +332,7 @@ fn notify_playback_thread(tid: i32, is_usb_exclusive: bool) {
 /// Submits every frame of `samples`. A sink may accept only part of a chunk
 /// (AAudio's timeout, or a USB ring that is not yet blocking). Returning early
 /// used to drop the rest and let the decoder run away from the DAC.
-fn write_all_pcm(
+pub fn write_all_pcm(
     sink: &mut dyn AudioSink,
     samples: &[i32],
     channels: usize,
@@ -663,7 +667,7 @@ impl AudioEngine {
 
     fn stop_threads(&self) {
         let (pb, dec) = {
-            let mut g = self.inner.lock().unwrap();
+            let mut g = lock_or_recover(&self.inner);
             g.stop_flag.store(true, Ordering::SeqCst);
             g.is_playing.store(false, Ordering::SeqCst);
             if let Ok(mut slot) = g.next_track.lock() {
@@ -812,7 +816,7 @@ impl AudioEngine {
         let next_slot = Arc::new(Mutex::new(None));
 
         let (cf_ms, bp_flag, sig_stats_arc, waterline_arc, integer_pcm_arc) = {
-            let g = self.inner.lock().unwrap();
+            let g = lock_or_recover(&self.inner);
             g.bit_perfect_flag
                 .store(g.dsp_config.bit_perfect, Ordering::Relaxed);
             g.using_integer_pcm.store(false, Ordering::Relaxed);
@@ -820,6 +824,7 @@ impl AudioEngine {
                 (g.dsp_config.crossfade_sec.clamp(0.0, 12.0) * 1000.0).round() as u64,
                 Ordering::Relaxed,
             );
+            lock_or_recover(&g.signal_stats).reset();
             (
                 g.crossfade_ms.clone(),
                 g.bit_perfect_flag.clone(),
@@ -829,7 +834,7 @@ impl AudioEngine {
             )
         };
 
-        let dec_handle = spawn_decoder_thread(
+        let dec_handle = match spawn_decoder_thread(
             track,
             producer,
             stop_flag.clone(),
@@ -837,7 +842,18 @@ impl AudioEngine {
             next_slot.clone(),
             cf_ms,
             bp_flag,
-        );
+        ) {
+            Ok(h) => h,
+            Err(msg) => {
+                let err = PlaybackError::new("THREAD_ERROR", msg);
+                let mut g = lock_or_recover(&self.inner);
+                g.last_error_code = err.code.clone();
+                g.last_error = err.message.clone();
+                g.is_playing.store(false, Ordering::SeqCst);
+                push_log(&mut g, format!("[{}] {}", err.code, err.message));
+                return Err(err);
+            }
+        };
 
         let engine_ref = self.inner.clone();
         let pb_stop = stop_flag.clone();
@@ -848,12 +864,12 @@ impl AudioEngine {
         let pb_seek_target_ms = seek_target_ms.clone();
 
         let mut sink = {
-            let mut g = self.inner.lock().unwrap();
+            let mut g = lock_or_recover(&self.inner);
             g.test_tone_enabled.store(false, Ordering::SeqCst);
             g.active_track = Some(info.clone());
-            g.stop_flag = stop_flag;
-            g.is_playing = is_playing;
-            g.is_paused = is_paused;
+            g.stop_flag = stop_flag.clone();
+            g.is_playing = is_playing.clone();
+            g.is_paused = is_paused.clone();
             g.position_ms = position_ms;
             g.seek_request_ms = seek_req;
             g.seek_gen = seek_gen;
@@ -867,7 +883,7 @@ impl AudioEngine {
         let event_seq = play_seq;
         #[cfg(not(target_os = "android"))]
         let _keep_seq = event_seq;
-        let pb_handle = thread::Builder::new()
+        let pb_spawn = thread::Builder::new()
             .name("audiophile-output".to_string())
             .spawn(move || {
                 elevate_thread_priority(-19);
@@ -876,7 +892,7 @@ impl AudioEngine {
                 let mut tid_reported = false;
                 let mut current_fmt = info;
                 let mut dsp = {
-                    let g = engine_ref.lock().unwrap();
+                    let g = lock_or_recover(&engine_ref);
                     DspPipeline::new(
                         g.dsp_config.clone(),
                         current_fmt.sample_rate,
@@ -886,7 +902,7 @@ impl AudioEngine {
                 let mut dop_packer = DopPacker::new(current_fmt.channels as usize);
 
                 let target_rate = {
-                    let g = engine_ref.lock().unwrap();
+                    let g = lock_or_recover(&engine_ref);
                     if !g.dsp_config.bit_perfect && g.target_sample_rate > 0 {
                         g.target_sample_rate
                     } else {
@@ -985,6 +1001,9 @@ impl AudioEngine {
                         sink.pause();
                         dsp.reset();
                         dop_packer.reset();
+                        if let Some(rs) = resampler.as_mut() {
+                            rs.reset();
+                        }
                         frames_played =
                             ((target_ms as u128) * (negotiated.sample_rate.max(1) as u128) / 1000)
                                 as u64;
@@ -1016,18 +1035,22 @@ impl AudioEngine {
                         tid_reported = true;
                     }
 
-                    // Hot-sync DSP and hardware volume updates
-                    let (cur_dsp_cfg, cur_vol_mode) = {
-                        let g = engine_ref.lock().unwrap();
+                    // Hot-sync DSP and hardware volume updates without holding the engine mutex.
+                    let (cur_dsp_cfg, cur_hw_vol_db, cur_vol_mode) = {
+                        let g = lock_or_recover(&engine_ref);
                         let mut cfg = g.dsp_config.clone();
                         cfg.output_bit_depth = negotiated.bit_depth;
-                        dsp.update_config(cfg.clone());
-                        if (g.hardware_volume_db - last_vol_db).abs() > 0.05 {
-                            last_vol_db = g.hardware_volume_db;
-                            let _ = sink.set_hardware_volume_db(last_vol_db);
-                        }
-                        (cfg, g.usb_exclusive_cfg.volume_control_mode.clone())
+                        (
+                            cfg,
+                            g.hardware_volume_db,
+                            g.usb_exclusive_cfg.volume_control_mode.clone(),
+                        )
                     };
+                    dsp.update_config(cur_dsp_cfg.clone());
+                    if (cur_hw_vol_db - last_vol_db).abs() > 0.05 {
+                        last_vol_db = cur_hw_vol_db;
+                        let _ = sink.set_hardware_volume_db(last_vol_db);
+                    }
 
                     let ring_slots = consumer.slots() as u64;
                     let est_ring_ms = (ring_slots * 1024 * 1000) / (negotiated.sample_rate.max(1) as u64);
@@ -1082,14 +1105,19 @@ impl AudioEngine {
                             } else {
                                 integer_pcm_arc.store(false, Ordering::Relaxed);
                                 let mut samples = pcm_i32_to_f64(&raw_i32);
+                                let mut local_stats = SignalStats::default();
                                 if cur_dsp_cfg.bit_perfect {
                                     if cur_vol_mode == "digital"
                                         && cur_dsp_cfg.digital_volume_db < -0.05
                                     {
                                         dsp.apply_digital_volume_only(&mut samples);
                                     }
+                                    local_stats.observe(&samples);
                                 } else {
-                                    dsp.process_interleaved_f64(&mut samples);
+                                    dsp.process_interleaved_f64_with_stats(
+                                        &mut samples,
+                                        Some(&mut local_stats),
+                                    );
                                 }
                                 let active_speed = if cur_dsp_cfg.bit_perfect {
                                     1.0
@@ -1101,17 +1129,25 @@ impl AudioEngine {
                                     continue;
                                 }
                                 let processed = if let Some(rs) = resampler.as_mut() {
-                                    rs.process(&samples).unwrap_or(samples)
+                                    let out = rs.process(&samples).unwrap_or(samples);
+                                    local_stats.observe(&out);
+                                    out
                                 } else {
                                     samples
                                 };
                                 if let Ok(mut stats) = sig_stats_arc.lock() {
-                                    stats.observe(&processed);
+                                    if local_stats.sample_peak_linear > stats.sample_peak_linear {
+                                        stats.sample_peak_linear = local_stats.sample_peak_linear;
+                                    }
+                                    stats.clipped_samples =
+                                        stats.clipped_samples.saturating_add(local_stats.clipped_samples);
+                                    stats.invalid_samples =
+                                        stats.invalid_samples.saturating_add(local_stats.invalid_samples);
                                 }
                                 i32_buf.clear();
                                 i32_buf.reserve(processed.len());
                                 for s in processed {
-                                    let clamped = s.clamp(-1.0, 1.0);
+                                    let clamped = if s.is_finite() { s.clamp(-1.0, 1.0) } else { 0.0 };
                                     i32_buf.push((clamped * 2_147_483_647.0).round() as i32);
                                 }
                                 write_all_pcm(
@@ -1178,14 +1214,19 @@ impl AudioEngine {
                         Ok(DecodedChunk::PcmF64(mut samples)) => {
                             empty_wait_since = None;
                             integer_pcm_arc.store(false, Ordering::Relaxed);
+                            let mut local_stats = SignalStats::default();
                             if cur_dsp_cfg.bit_perfect {
                                 if cur_vol_mode == "digital"
                                     && cur_dsp_cfg.digital_volume_db < -0.05
                                 {
                                     dsp.apply_digital_volume_only(&mut samples);
                                 }
+                                local_stats.observe(&samples);
                             } else {
-                                dsp.process_interleaved_f64(&mut samples);
+                                dsp.process_interleaved_f64_with_stats(
+                                    &mut samples,
+                                    Some(&mut local_stats),
+                                );
                             }
                             let active_speed = if cur_dsp_cfg.bit_perfect {
                                 1.0
@@ -1198,19 +1239,27 @@ impl AudioEngine {
                             }
 
                             let processed = if let Some(rs) = resampler.as_mut() {
-                                rs.process(&samples).unwrap_or(samples)
+                                let out = rs.process(&samples).unwrap_or(samples);
+                                local_stats.observe(&out);
+                                out
                             } else {
                                 samples
                             };
 
                             if let Ok(mut stats) = sig_stats_arc.lock() {
-                                stats.observe(&processed);
+                                if local_stats.sample_peak_linear > stats.sample_peak_linear {
+                                    stats.sample_peak_linear = local_stats.sample_peak_linear;
+                                }
+                                stats.clipped_samples =
+                                    stats.clipped_samples.saturating_add(local_stats.clipped_samples);
+                                stats.invalid_samples =
+                                    stats.invalid_samples.saturating_add(local_stats.invalid_samples);
                             }
 
                             i32_buf.clear();
                             i32_buf.reserve(processed.len());
                             for s in processed {
-                                let clamped = s.clamp(-1.0, 1.0);
+                                let clamped = if s.is_finite() { s.clamp(-1.0, 1.0) } else { 0.0 };
                                 i32_buf.push((clamped * 2_147_483_647.0).round() as i32);
                             }
 
@@ -1496,8 +1545,25 @@ impl AudioEngine {
                     notify_playback_thread(0, false);
                 }
                 pb_playing.store(false, Ordering::SeqCst);
-            })
-            .expect("Failed to spawn playback thread");
+            });
+
+        let pb_handle = match pb_spawn {
+            Ok(h) => h,
+            Err(e) => {
+                stop_flag.store(true, Ordering::SeqCst);
+                is_playing.store(false, Ordering::SeqCst);
+                let _ = dec_handle.join();
+                let err = PlaybackError::new(
+                    "THREAD_ERROR",
+                    format!("Failed to spawn playback thread: {e}"),
+                );
+                let mut g = lock_or_recover(&self.inner);
+                g.last_error_code = err.code.clone();
+                g.last_error = err.message.clone();
+                push_log(&mut g, format!("[{}] {}", err.code, err.message));
+                return Err(err);
+            }
+        };
 
         if let Ok(mut g) = self.inner.lock() {
             g.decoder_thread = Some(dec_handle);
@@ -1524,7 +1590,7 @@ impl AudioEngine {
             return Err(superseded_error());
         }
         let track = OpenTrack::open(uri, &headers)?;
-        let slot = self.inner.lock().unwrap().next_track.clone();
+        let slot = lock_or_recover(&self.inner).next_track.clone();
         if let Ok(mut g) = slot.lock() {
             // Re-check under the slot lock so a skip cannot land between the
             // check and the install.
@@ -1600,7 +1666,7 @@ impl AudioEngine {
         let test_flag = Arc::new(AtomicBool::new(true));
 
         let mut sink = {
-            let mut g = self.inner.lock().unwrap();
+            let mut g = lock_or_recover(&self.inner);
             g.stop_flag = stop_flag.clone();
             g.is_playing = is_playing.clone();
             g.test_tone_enabled = test_flag.clone();
@@ -1651,7 +1717,12 @@ impl AudioEngine {
                 is_playing.store(false, Ordering::SeqCst);
                 test_flag.store(false, Ordering::SeqCst);
             })
-            .expect("Failed to spawn test tone thread");
+            .map_err(|e| {
+                let g = lock_or_recover(&self.inner);
+                g.is_playing.store(false, Ordering::SeqCst);
+                g.test_tone_enabled.store(false, Ordering::SeqCst);
+                format!("Failed to spawn test tone thread: {e}")
+            })?;
 
         if let Ok(mut g) = self.inner.lock() {
             g.playback_thread = Some(handle);
@@ -1660,7 +1731,7 @@ impl AudioEngine {
     }
 
     pub fn signal_path_json(&self) -> String {
-        let g = self.inner.lock().unwrap();
+        let g = lock_or_recover(&self.inner);
         let track = g.active_track.as_ref();
         let neg = g.negotiated.as_ref();
         let bp = g.dsp_config.bit_perfect;
@@ -1952,7 +2023,7 @@ impl AudioEngine {
     }
 
     pub fn diagnostics_json(&self) -> String {
-        let g = self.inner.lock().unwrap();
+        let g = lock_or_recover(&self.inner);
         let snap = DiagnosticsSnapshot {
             usb_connected: g.usb_conn.is_some(),
             usb_device_name: g
