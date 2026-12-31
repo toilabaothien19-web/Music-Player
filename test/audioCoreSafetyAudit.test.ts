@@ -648,7 +648,7 @@ test('PR 3 native, HUD, 6-stage SignalPathSheet, player pill, and usb-exclusive 
   assert.match(coreMod, /volumeExecutor/);
   assert.match(coreMod, /volumeEpoch/);
   assert.match(coreMod, /NativeAudioCore\.hardwareVolumeReadbackListener =/);
-  assert.match(coreMod, /if \(audioFocusDucked\) return@hardwareVolumeReadbackListener/);
+  assert.match(coreMod, /if \(!audioFocusDucked\) \{/);
   assert.match(coreMod, /volumeExecutor\.shutdownNow\(\)/);
 
   const keepAlive = readRepoFile(

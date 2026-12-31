@@ -517,21 +517,22 @@ class AudiophileCoreModule : Module() {
           )
         }
         NativeAudioCore.hardwareVolumeReadbackListener = { actualDb, locked ->
-          if (audioFocusDucked) return@hardwareVolumeReadbackListener
-          val raw = actualDb.coerceIn(-127f, 0f)
-          val snapped = if (raw > -0.01f) 0f else raw
-          currentHardwareVolumeDb = snapped
-          volumeController?.syncCurrentDb(snapped)
-          safeSendEvent(
-            "onHardwareVolumeChange",
-            mapOf(
-              "volumeDb" to snapped.toDouble(),
-              "isHardware" to true,
-              "source" to "readback",
-              "hwVolumeLocked" to locked,
-              "readbackDb" to snapped.toDouble(),
-            ),
-          )
+          if (!audioFocusDucked) {
+            val raw = actualDb.coerceIn(-127f, 0f)
+            val snapped = if (raw > -0.01f) 0f else raw
+            currentHardwareVolumeDb = snapped
+            volumeController?.syncCurrentDb(snapped)
+            safeSendEvent(
+              "onHardwareVolumeChange",
+              mapOf(
+                "volumeDb" to snapped.toDouble(),
+                "isHardware" to true,
+                "source" to "readback",
+                "hwVolumeLocked" to locked,
+                "readbackDb" to snapped.toDouble(),
+              ),
+            )
+          }
         }
       } catch (_: Throwable) {
         // Never crash app startup or hang the splash screen if native setup fails.
