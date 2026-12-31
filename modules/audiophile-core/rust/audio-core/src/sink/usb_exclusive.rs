@@ -1181,13 +1181,13 @@ impl UsbExclusiveSink {
         }
     }
 
-    fn set_mute(&self, muted: bool) -> Result<(), String> {
+    fn try_set_mute(&self, muted: bool) -> bool {
         let active_tl = self.active_alt.as_ref().map(|a| a.terminal_link);
         let Some(fu) = self.descriptor.playback_mute_feature_unit(active_tl) else {
-            return Ok(());
+            return false;
         };
         if !fu.has_mute {
-            return Ok(());
+            return false;
         }
         let mut payload = [if muted { 1u8 } else { 0u8 }];
         let req = match self.descriptor.version {
@@ -1198,42 +1198,63 @@ impl UsbExclusiveSink {
         self.ensure_interface_claimed(self.descriptor.ac_interface);
 
         let mut sent_targeted = false;
+        let mut any_ok = false;
         if fu.channel_mute_mask != 0 {
             for ch in 1..=fu.channels.max(1) {
                 if ch <= 32 && (fu.channel_mute_mask & (1u32 << (ch - 1))) != 0 {
                     let w_value = ((UAC_FU_MUTE_CONTROL as u16) << 8) | (ch as u16);
-                    let _ = self.control_transfer(
-                        USB_REQ_TYPE_CLASS_IF_OUT,
-                        req,
-                        w_value,
-                        w_index,
-                        &mut payload,
-                    );
+                    if self
+                        .control_transfer(
+                            USB_REQ_TYPE_CLASS_IF_OUT,
+                            req,
+                            w_value,
+                            w_index,
+                            &mut payload,
+                        )
+                        .is_ok()
+                    {
+                        any_ok = true;
+                    }
                     sent_targeted = true;
                 }
             }
         }
         if fu.master_has_mute {
             let w_value = (UAC_FU_MUTE_CONTROL as u16) << 8;
-            let _ = self.control_transfer(
-                USB_REQ_TYPE_CLASS_IF_OUT,
-                req,
-                w_value,
-                w_index,
-                &mut payload,
-            );
+            if self
+                .control_transfer(
+                    USB_REQ_TYPE_CLASS_IF_OUT,
+                    req,
+                    w_value,
+                    w_index,
+                    &mut payload,
+                )
+                .is_ok()
+            {
+                any_ok = true;
+            }
             sent_targeted = true;
         }
         if !sent_targeted {
             let w_value = (UAC_FU_MUTE_CONTROL as u16) << 8;
-            let _ = self.control_transfer(
-                USB_REQ_TYPE_CLASS_IF_OUT,
-                req,
-                w_value,
-                w_index,
-                &mut payload,
-            );
+            if self
+                .control_transfer(
+                    USB_REQ_TYPE_CLASS_IF_OUT,
+                    req,
+                    w_value,
+                    w_index,
+                    &mut payload,
+                )
+                .is_ok()
+            {
+                any_ok = true;
+            }
         }
+        any_ok
+    }
+
+    fn set_mute(&self, muted: bool) -> Result<(), String> {
+        let _ = self.try_set_mute(muted);
         Ok(())
     }
 
@@ -1563,6 +1584,7 @@ impl UsbExclusiveSink {
 
         // One-shot soft recovery if the xHCI ISO endpoint stayed EBUSY across retries.
         if let Some(alt) = self.active_alt.clone() {
+            let muted_for_recovery = self.config.smooth_volume_handoff && self.try_set_mute(true);
             self.drain_urbs();
             if self.detached || self.usb_dead {
                 self.urb_errors += 1;
@@ -1570,11 +1592,20 @@ impl UsbExclusiveSink {
             }
             let _ = self.set_interface(alt.interface_num, 0);
             if let Err(e) = self.set_interface(alt.interface_num, alt.alt_setting) {
+                if muted_for_recovery {
+                    let _ = self.try_set_mute(false);
+                }
                 self.urb_errors += 1;
                 return Err(format!("USB soft-recovery set_interface failed: {e}"));
             }
             if let Some((in_if, in_alt)) = alt.implicit_feedback_interface {
                 self.implicit_fb_ready = self.set_interface(in_if, in_alt).is_ok();
+            }
+            if self.config.volume_control_mode != "fixed_100" && !self.hw_volume_failed {
+                let _ = self.set_hardware_volume_db(self.volume_db);
+            }
+            if muted_for_recovery {
+                let _ = self.try_set_mute(false);
             }
             self.submit_feedback_urbs(&alt);
             let urb_ptr = {
@@ -1955,7 +1986,9 @@ impl AudioSink for UsbExclusiveSink {
         self.next_urb_idx = 0;
 
         self.query_playback_volume_range();
-        let _ = self.set_hardware_volume_db(self.volume_db);
+        if self.config.volume_control_mode != "fixed_100" && !self.hw_volume_failed {
+            let _ = self.set_hardware_volume_db(self.volume_db);
+        }
         if self.config.smooth_volume_handoff {
             let _ = self.set_mute(false);
         }
@@ -2226,6 +2259,88 @@ impl AudioSink for UsbExclusiveSink {
         self.config.volume_control_mode = mode.to_string();
     }
 
+    fn mark_hardware_volume_unavailable(&mut self) {
+        self.hw_volume_failed = true;
+    }
+
+    fn transition_volume_mode(
+        &mut self,
+        prev_mode: &str,
+        next_mode: &str,
+        target_db: f32,
+    ) -> Result<bool, String> {
+        let active_tl = self.active_alt.as_ref().map(|a| a.terminal_link);
+        let has_fu = self
+            .descriptor
+            .playback_volume_feature_unit(active_tl)
+            .is_some();
+
+        match next_mode {
+            "fixed_100" => {
+                // Never issue SET_CUR = 0 dB in fixed_100; preserve the DAC's physical level.
+                self.config.volume_control_mode = "fixed_100".to_string();
+                Ok(false)
+            }
+            "digital" => {
+                let prev_was_hw = prev_mode != "digital"
+                    && prev_mode != "fixed_100"
+                    && !self.hw_volume_failed
+                    && has_fu
+                    && self.volume_db < -0.05;
+                if prev_was_hw && self.active_alt.is_some() && !self.detached {
+                    // Caller has already engaged digital attenuation + snapped gain.
+                    // Mute (best-effort) and drain in-flight 0 dBFS URBs before lifting HW to 0 dB.
+                    let muted = self.try_set_mute(true);
+                    self.clear_pending_buffers();
+                    self.drain_urbs();
+                    self.stream_started = false;
+                    self.config.volume_control_mode = "digital".to_string();
+                    let _ = self.set_hardware_volume_db(0.0);
+                    if muted {
+                        let _ = self.try_set_mute(false);
+                    }
+                } else {
+                    // Coming from fixed_100 or already digital: do not force SET_CUR = 0 dB.
+                    self.config.volume_control_mode = "digital".to_string();
+                }
+                Ok(false)
+            }
+            _ => {
+                // "dac_hardware" | "auto"
+                self.config.volume_control_mode = next_mode.to_string();
+                if self.hw_volume_failed || !has_fu {
+                    return Ok(false);
+                }
+                if self.active_alt.is_some() && !self.detached {
+                    if prev_mode == "digital" {
+                        let muted = self.try_set_mute(true);
+                        if let Err(e) = self.set_hardware_volume_db(target_db) {
+                            if muted {
+                                let _ = self.try_set_mute(false);
+                            }
+                            return Err(e);
+                        }
+                        self.clear_pending_buffers();
+                        self.drain_urbs();
+                        self.stream_started = false;
+                        if muted {
+                            let _ = self.try_set_mute(false);
+                        }
+                        Ok(true)
+                    } else {
+                        self.set_hardware_volume_db(target_db)?;
+                        Ok(true)
+                    }
+                } else {
+                    let max_db = self.hw_vol_max_db.min(0.0);
+                    let min_db = self.hw_vol_min_db.min(max_db);
+                    self.volume_db = target_db.clamp(min_db, max_db);
+                    Ok(true)
+                }
+            }
+        }
+    }
+
     fn flush(&mut self) {
         if self.detached || self.usb_dead || self.out_urbs.is_empty() {
             self.clear_pending_buffers();
@@ -2414,10 +2529,13 @@ impl AudioSink for UsbExclusiveSink {
     }
 
     fn set_hardware_volume_db(&mut self, db: f32) -> Result<(), String> {
+        if self.config.volume_control_mode == "fixed_100" {
+            return Ok(());
+        }
         let max_db = self.hw_vol_max_db.min(0.0);
         let min_db = self.hw_vol_min_db.min(max_db);
         self.volume_db = match self.config.volume_control_mode.as_str() {
-            "fixed_100" | "digital" => 0.0_f32.clamp(min_db, max_db),
+            "digital" => 0.0_f32.clamp(min_db, max_db),
             _ => db.clamp(min_db, max_db),
         };
         if self.detached || self.active_alt.is_none() {
@@ -2444,7 +2562,12 @@ impl AudioSink for UsbExclusiveSink {
         let w_index = ((fu.id as u16) << 8) | (self.descriptor.ac_interface as u16);
         self.ensure_interface_claimed(self.descriptor.ac_interface);
 
-        let mut any_ok = false;
+        let mut ch_attempted = 0usize;
+        let mut ch_ok = 0usize;
+        let mut master_ok = false;
+        let mut fallback_master_ok = false;
+        let mut fallback_ch_attempted = 0usize;
+        let mut fallback_ch_ok = 0usize;
         let mut tried_explicit = false;
         let mut last_err = String::new();
 
@@ -2452,6 +2575,7 @@ impl AudioSink for UsbExclusiveSink {
             for ch in 1..=fu.channels.max(1) {
                 if ch <= 32 && (fu.channel_volume_mask & (1u32 << (ch - 1))) != 0 {
                     tried_explicit = true;
+                    ch_attempted += 1;
                     let ch_val = ((UAC_FU_VOLUME_CONTROL as u16) << 8) | (ch as u16);
                     match self.control_transfer(
                         USB_REQ_TYPE_CLASS_IF_OUT,
@@ -2460,7 +2584,7 @@ impl AudioSink for UsbExclusiveSink {
                         w_index,
                         &mut payload,
                     ) {
-                        Ok(_) => any_ok = true,
+                        Ok(_) => ch_ok += 1,
                         Err(e) => last_err = e,
                     }
                 }
@@ -2476,7 +2600,7 @@ impl AudioSink for UsbExclusiveSink {
                 w_index,
                 &mut payload,
             ) {
-                Ok(_) => any_ok = true,
+                Ok(_) => master_ok = true,
                 Err(e) => last_err = e,
             }
         }
@@ -2489,10 +2613,11 @@ impl AudioSink for UsbExclusiveSink {
                 w_index,
                 &mut payload,
             ) {
-                Ok(_) => any_ok = true,
+                Ok(_) => fallback_master_ok = true,
                 Err(e) => {
                     last_err = e;
                     for ch in 1..=fu.channels.max(2) {
+                        fallback_ch_attempted += 1;
                         let ch_val = ((UAC_FU_VOLUME_CONTROL as u16) << 8) | (ch as u16);
                         match self.control_transfer(
                             USB_REQ_TYPE_CLASS_IF_OUT,
@@ -2501,7 +2626,7 @@ impl AudioSink for UsbExclusiveSink {
                             w_index,
                             &mut payload,
                         ) {
-                            Ok(_) => any_ok = true,
+                            Ok(_) => fallback_ch_ok += 1,
                             Err(ce) => last_err = ce,
                         }
                     }
@@ -2509,13 +2634,26 @@ impl AudioSink for UsbExclusiveSink {
             }
         }
 
-        if any_ok {
+        let partial_channel_failure = ch_attempted > 0 && ch_ok > 0 && ch_ok < ch_attempted;
+        let succeeded = if tried_explicit {
+            !partial_channel_failure
+                && ((ch_attempted > 0 && ch_ok == ch_attempted) || master_ok)
+        } else {
+            fallback_master_ok
+                || (fallback_ch_attempted > 0 && fallback_ch_ok == fallback_ch_attempted)
+        };
+
+        if succeeded {
             self.hw_volume_failed = false;
             Ok(())
         } else {
             self.hw_volume_failed = true;
             Err(if last_err.is_empty() {
-                "Hardware volume SET_CUR failed".to_string()
+                if partial_channel_failure {
+                    "Partial per-channel hardware volume SET_CUR failure".to_string()
+                } else {
+                    "Hardware volume SET_CUR failed".to_string()
+                }
             } else {
                 last_err
             })
@@ -3595,5 +3733,342 @@ mod tests {
         let sent = &st.submitted_out_bytes[0];
         assert!(sent.contains(&0xA5), "flushed DSD URB must contain residual data");
         assert!(sent.contains(&0x69), "flushed DSD URB must pad tail with DSD silence 0x69");
+    }
+
+    #[derive(Default)]
+    struct SafetyAuditState {
+        events: Vec<String>,
+        stall_mute: bool,
+        stall_vol_ch: Option<u8>,
+        stall_all_vol: bool,
+        ebusy_submit_remaining: usize,
+        in_flight_urbs: std::collections::VecDeque<usize>,
+    }
+
+    struct SafetyAuditTransport {
+        state: std::sync::Arc<std::sync::Mutex<SafetyAuditState>>,
+    }
+
+    impl UsbIoctlTransport for SafetyAuditTransport {
+        fn ioctl(&mut self, req: u64, arg: *mut c_void) -> Result<i32, (Option<i32>, String)> {
+            let mut st = self.state.lock().unwrap();
+            match req {
+                USBDEVFS_IOCTL | USBDEVFS_CLAIMINTERFACE => Ok(0),
+                USBDEVFS_SETINTERFACE => {
+                    let si = unsafe { &*(arg as *const UsbDevFsSetInterface) };
+                    st.events.push(format!("set_iface:{}:{}", si.interface, si.altsetting));
+                    Ok(0)
+                }
+                USBDEVFS_CONTROL => {
+                    let xfer = unsafe { &*(arg as *const UsbDevFsCtrlTransfer) };
+                    let cs = (xfer.w_value >> 8) as u8;
+                    let ch = (xfer.w_value & 0xFF) as u8;
+                    if cs == UAC_FU_MUTE_CONTROL && xfer.b_request == UAC1_SET_CUR && !xfer.data.is_null() {
+                        let v = unsafe { *(xfer.data as *const u8) };
+                        if st.stall_mute {
+                            st.events.push(format!("mute_stall:{v}"));
+                            return Err((Some(libc::EPIPE), "STALL".to_string()));
+                        }
+                        st.events.push(format!("mute:{v}"));
+                        return Ok(1);
+                    }
+                    if cs == UAC_FU_VOLUME_CONTROL && !xfer.data.is_null() && xfer.w_length >= 2 {
+                        match xfer.b_request {
+                            UAC1_GET_MIN => {
+                                let raw = (-60i16 * 256).to_le_bytes();
+                                unsafe { std::ptr::copy_nonoverlapping(raw.as_ptr(), xfer.data as *mut u8, 2); }
+                            }
+                            UAC1_GET_MAX => {
+                                let raw = (0i16).to_le_bytes();
+                                unsafe { std::ptr::copy_nonoverlapping(raw.as_ptr(), xfer.data as *mut u8, 2); }
+                            }
+                            UAC1_GET_CUR => {
+                                let raw = (-24i16 * 256).to_le_bytes();
+                                unsafe { std::ptr::copy_nonoverlapping(raw.as_ptr(), xfer.data as *mut u8, 2); }
+                            }
+                            UAC1_SET_CUR => {
+                                if st.stall_all_vol || st.stall_vol_ch == Some(ch) {
+                                    st.events.push(format!("vol_stall:ch{ch}"));
+                                    return Err((Some(libc::EPIPE), "STALL".to_string()));
+                                }
+                                let mut b = [0u8; 2];
+                                unsafe { std::ptr::copy_nonoverlapping(xfer.data as *const u8, b.as_mut_ptr(), 2); }
+                                let db = uac_volume_i16_to_db(i16::from_le_bytes(b));
+                                st.events.push(format!("vol:ch{ch}:{db:.1}"));
+                            }
+                            _ => {}
+                        }
+                    }
+                    Ok(xfer.w_length as i32)
+                }
+                USBDEVFS_SUBMITURB => {
+                    if st.ebusy_submit_remaining > 0 {
+                        st.ebusy_submit_remaining -= 1;
+                        return Err((Some(libc::EBUSY), "Device or resource busy".to_string()));
+                    }
+                    st.in_flight_urbs.push_back(arg as usize);
+                    st.events.push("submit_urb".to_string());
+                    Ok(0)
+                }
+                USBDEVFS_DISCARDURB => {
+                    st.events.push("discard_urb".to_string());
+                    Ok(0)
+                }
+                USBDEVFS_REAPURBNDELAY => {
+                    if let Some(ptr) = st.in_flight_urbs.pop_front() {
+                        let out_ptr = arg as *mut *mut c_void;
+                        unsafe {
+                            *out_ptr = ptr as *mut c_void;
+                        }
+                        Ok(0)
+                    } else {
+                        Err((Some(libc::EAGAIN), "EAGAIN".to_string()))
+                    }
+                }
+                _ => Ok(0),
+            }
+        }
+
+        fn poll_out(&mut self, _timeout_ms: i32) -> Result<(), (Option<i32>, String)> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn fixed_100_never_sends_set_cur_on_open_or_transition() {
+        let raw = build_uac1_per_ch_vol_descriptor();
+        let state = std::sync::Arc::new(std::sync::Mutex::new(SafetyAuditState::default()));
+        let mut sink = UsbExclusiveSink::with_mock_transport(
+            &raw,
+            "FIIO QX13 Mock".to_string(),
+            UsbExclusiveConfig {
+                volume_control_mode: "fixed_100".to_string(),
+                smooth_volume_handoff: false,
+                ..UsbExclusiveConfig::default()
+            },
+            Box::new(SafetyAuditTransport { state: state.clone() }),
+        )
+        .expect("sink init");
+
+        sink.open(&StreamConfig {
+            sample_rate: 48_000,
+            bit_depth: 24,
+            channels: 2,
+            is_dsd: false,
+            bit_perfect: true,
+        })
+        .expect("open fixed_100");
+        assert!(sink.set_hardware_volume_db(0.0).is_ok());
+        assert!(sink.set_hardware_volume_db(-20.0).is_ok());
+
+        // Switching digital -> fixed_100 and fixed_100 -> digital must also never send SET_CUR volume.
+        assert_eq!(sink.transition_volume_mode("digital", "fixed_100", 0.0).unwrap(), false);
+        assert_eq!(sink.transition_volume_mode("fixed_100", "digital", -20.0).unwrap(), false);
+
+        let vol_events: Vec<_> = state
+            .lock()
+            .unwrap()
+            .events
+            .iter()
+            .filter(|e| e.starts_with("vol:"))
+            .cloned()
+            .collect();
+        assert!(vol_events.is_empty(), "fixed_100 must never send SET_CUR volume, got {vol_events:?}");
+    }
+
+    #[test]
+    fn atomic_transition_hw_to_digital_drains_urbs_and_mutes_before_lifting_hw() {
+        let raw = build_uac1_per_ch_vol_descriptor();
+        for stall_mute in [false, true] {
+            let state = std::sync::Arc::new(std::sync::Mutex::new(SafetyAuditState {
+                stall_mute,
+                ..Default::default()
+            }));
+            let mut sink = UsbExclusiveSink::with_mock_transport(
+                &raw,
+                "Mock DAC".to_string(),
+                UsbExclusiveConfig {
+                    volume_control_mode: "dac_hardware".to_string(),
+                    smooth_volume_handoff: false,
+                    ..UsbExclusiveConfig::default()
+                },
+                Box::new(SafetyAuditTransport { state: state.clone() }),
+            )
+            .expect("sink init");
+
+            sink.open(&StreamConfig {
+                sample_rate: 48_000,
+                bit_depth: 24,
+                channels: 2,
+                is_dsd: false,
+                bit_perfect: true,
+            })
+            .expect("open");
+            sink.set_hardware_volume_db(-20.0).expect("set -20");
+            // Simulate an in-flight URB carrying un-attenuated 0 dBFS PCM.
+            let urb_ptr = sink.out_urbs[0].urb_arg() as usize;
+            sink.out_urbs[0].in_flight = true;
+            state.lock().unwrap().in_flight_urbs.push_back(urb_ptr);
+            state.lock().unwrap().events.clear();
+
+            let use_hw = sink
+                .transition_volume_mode("dac_hardware", "digital", -20.0)
+                .expect("transition hw->digital");
+            assert!(!use_hw);
+
+            let events = state.lock().unwrap().events.clone();
+            let discard_idx = events.iter().position(|e| e == "discard_urb").expect("must drain URBs");
+            let first_vol_idx = events.iter().position(|e| e.starts_with("vol:")).expect("must lift HW to 0 dB");
+            assert!(
+                discard_idx < first_vol_idx,
+                "must drain in-flight URBs before lifting HW to 0 dB (stall_mute={stall_mute}): {events:?}"
+            );
+            if !stall_mute {
+                let mute_idx = events.iter().position(|e| e == "mute:1").expect("must mute first");
+                let unmute_idx = events.iter().rposition(|e| e == "mute:0").expect("must unmute after");
+                assert!(mute_idx < discard_idx && first_vol_idx < unmute_idx, "bad order: {events:?}");
+            }
+            assert!(events.iter().any(|e| e == "vol:ch1:0.0"));
+            assert!(events.iter().any(|e| e == "vol:ch2:0.0"));
+        }
+    }
+
+    #[test]
+    fn atomic_transition_digital_to_hw_fails_safely_on_stall() {
+        let raw = build_uac1_per_ch_vol_descriptor();
+        let state = std::sync::Arc::new(std::sync::Mutex::new(SafetyAuditState::default()));
+        let mut sink = UsbExclusiveSink::with_mock_transport(
+            &raw,
+            "BrokenFU DAC".to_string(),
+            UsbExclusiveConfig {
+                volume_control_mode: "digital".to_string(),
+                smooth_volume_handoff: false,
+                ..UsbExclusiveConfig::default()
+            },
+            Box::new(SafetyAuditTransport { state: state.clone() }),
+        )
+        .expect("sink init");
+
+        sink.open(&StreamConfig {
+            sample_rate: 48_000,
+            bit_depth: 24,
+            channels: 2,
+            is_dsd: false,
+            bit_perfect: true,
+        })
+        .expect("open");
+
+        state.lock().unwrap().stall_all_vol = true;
+        assert!(sink.transition_volume_mode("digital", "dac_hardware", -20.0).is_err());
+        assert!(!sink.telemetry().has_hardware_volume);
+    }
+
+    #[test]
+    fn partial_channel_stall_marks_hw_volume_failed() {
+        let raw = build_uac1_per_ch_vol_descriptor();
+        let state = std::sync::Arc::new(std::sync::Mutex::new(SafetyAuditState {
+            stall_vol_ch: Some(2),
+            ..Default::default()
+        }));
+        let mut sink = UsbExclusiveSink::with_mock_transport(
+            &raw,
+            "HalfStall DAC".to_string(),
+            UsbExclusiveConfig {
+                volume_control_mode: "dac_hardware".to_string(),
+                smooth_volume_handoff: false,
+                ..UsbExclusiveConfig::default()
+            },
+            Box::new(SafetyAuditTransport { state }),
+        )
+        .expect("sink init");
+
+        sink.open(&StreamConfig {
+            sample_rate: 48_000,
+            bit_depth: 24,
+            channels: 2,
+            is_dsd: false,
+            bit_perfect: true,
+        })
+        .expect("open");
+
+        assert!(sink.set_hardware_volume_db(-18.0).is_err());
+        assert!(!sink.telemetry().has_hardware_volume);
+    }
+
+    #[test]
+    fn soft_recovery_restores_hardware_volume_and_skips_in_fixed_100() {
+        let raw = build_uac1_per_ch_vol_descriptor();
+
+        // Hardware volume mode: soft-recovery must re-apply saved volume (-22 dB).
+        let state_hw = std::sync::Arc::new(std::sync::Mutex::new(SafetyAuditState::default()));
+        let mut sink_hw = UsbExclusiveSink::with_mock_transport(
+            &raw,
+            "Mock DAC".to_string(),
+            UsbExclusiveConfig {
+                volume_control_mode: "dac_hardware".to_string(),
+                smooth_volume_handoff: true,
+                ..UsbExclusiveConfig::default()
+            },
+            Box::new(SafetyAuditTransport { state: state_hw.clone() }),
+        )
+        .expect("sink init");
+        sink_hw
+            .open(&StreamConfig {
+                sample_rate: 48_000,
+                bit_depth: 24,
+                channels: 2,
+                is_dsd: false,
+                bit_perfect: true,
+            })
+            .expect("open");
+        sink_hw.set_hardware_volume_db(-22.0).expect("set -22");
+        {
+            let mut st = state_hw.lock().unwrap();
+            st.events.clear();
+            st.ebusy_submit_remaining = 7; // Force 1 initial + 6 retries -> soft recovery
+        }
+        sink_hw.submit_out_urb(0).expect("soft recovery succeeds");
+        let events_hw = state_hw.lock().unwrap().events.clone();
+        assert!(events_hw.iter().any(|e| e == "set_iface:1:0"));
+        assert!(events_hw.iter().any(|e| e == "set_iface:1:1"));
+        assert!(
+            events_hw.iter().any(|e| e == "vol:ch1:-22.0"),
+            "soft recovery must restore -22 dB hardware volume: {events_hw:?}"
+        );
+        assert!(events_hw.iter().any(|e| e == "vol:ch2:-22.0"));
+
+        // fixed_100 mode: soft-recovery must NOT send SET_CUR volume.
+        let state_fx = std::sync::Arc::new(std::sync::Mutex::new(SafetyAuditState::default()));
+        let mut sink_fx = UsbExclusiveSink::with_mock_transport(
+            &raw,
+            "QX13 Fixed".to_string(),
+            UsbExclusiveConfig {
+                volume_control_mode: "fixed_100".to_string(),
+                smooth_volume_handoff: true,
+                ..UsbExclusiveConfig::default()
+            },
+            Box::new(SafetyAuditTransport { state: state_fx.clone() }),
+        )
+        .expect("sink init");
+        sink_fx
+            .open(&StreamConfig {
+                sample_rate: 48_000,
+                bit_depth: 24,
+                channels: 2,
+                is_dsd: false,
+                bit_perfect: true,
+            })
+            .expect("open");
+        {
+            let mut st = state_fx.lock().unwrap();
+            st.events.clear();
+            st.ebusy_submit_remaining = 7;
+        }
+        sink_fx.submit_out_urb(0).expect("soft recovery succeeds");
+        let events_fx = state_fx.lock().unwrap().events.clone();
+        assert!(
+            !events_fx.iter().any(|e| e.starts_with("vol:")),
+            "fixed_100 soft recovery must never send SET_CUR volume: {events_fx:?}"
+        );
     }
 }

@@ -1313,6 +1313,12 @@ impl DspPipeline {
         }
     }
 
+    /// Snaps the smoothed digital gain immediately to the configured target level
+    /// so atomic volume-mode handoffs and runtime fallbacks never spike during a ramp.
+    pub fn snap_digital_gain(&mut self) {
+        self.smoothed_digital_gain = self.digital_vol_linear;
+    }
+
     pub fn set_format(&mut self, sample_rate: u32, channels: usize) {
         let sr = sample_rate.max(1) as f64;
         let ch = channels.max(1);

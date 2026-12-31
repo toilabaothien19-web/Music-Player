@@ -789,6 +789,17 @@ mod android {
     }
 
     #[no_mangle]
+    pub extern "system" fn Java_expo_modules_audiophilecore_NativeAudioCore_nativeSwitchVolumeControlMode(
+        mut env: JNIEnv,
+        _class: JClass,
+        mode: JString,
+        target_db: jdouble,
+    ) {
+        let m = get_string(&mut env, mode);
+        engine().switch_volume_control_mode(&m, target_db);
+    }
+
+    #[no_mangle]
     pub extern "system" fn Java_expo_modules_audiophilecore_NativeAudioCore_nativeResetSignalStats(
         _env: JNIEnv,
         _class: JClass,

@@ -349,11 +349,15 @@ export function SignalPathSheet({
   const mixerBypassed = isAudiophile && !!signalPath.systemMixerBypassed;
   const systemVolumeText = !isAudiophile
     ? t('Managed by Android mixer')
-    : volMapMode === 'fixed_100'
-      ? `${t('Fixed 100% (bypassed)')} · 100 / 100 · 0.0 dB`
-      : volMapMode === 'hardware_dac'
-        ? `${t('Mapped to DAC hardware volume')} · ${volPct} / 100 · ${volDb.toFixed(1)} dB`
-        : `${t('Digital volume')} · ${volPct} / 100 · ${volDb.toFixed(1)} dB`;
+    : !isUsbExclusiveActive
+      ? (signalPath.digitalVolumeDb ?? 0) < -0.05
+        ? `${t('System volume')} · ${volDb.toFixed(1)} dB`
+        : t('System volume')
+      : volMapMode === 'fixed_100'
+        ? `${t('Fixed 100% (bypassed)')} · 100 / 100 · 0.0 dB`
+        : volMapMode === 'hardware_dac'
+          ? `${t('Mapped to DAC hardware volume')} · ${volPct} / 100 · ${volDb.toFixed(1)} dB`
+          : `${t('Digital volume')} · ${volPct} / 100 · ${volDb.toFixed(1)} dB`;
 
   return (
     <SheetModal

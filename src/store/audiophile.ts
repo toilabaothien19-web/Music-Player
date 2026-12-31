@@ -35,7 +35,12 @@ import {
   type TransientFocusLossMode,
   type VolumeControlMode,
 } from '@/lib/audiophileDefaults';
-import { resolveEffectiveVolumeTarget } from '@/lib/audiophileVolume';
+import {
+  mergeConnectedDacInfo,
+  resolveConnectedDacVolumeMode,
+  resolveEffectiveVolumeTarget,
+  resolveReturnVolumeDbFromFixed100,
+} from '@/lib/audiophileVolume';
 import { getItem, setItem } from '@/lib/storage';
 import { useToast } from '@/store/toast';
 
@@ -69,6 +74,8 @@ export interface UsbDacInfo {
   hasVolumeControl?: boolean;
   initialVolumeDb?: number;
   isFirstConnection?: boolean;
+  effectiveVolumeControlMode?: VolumeControlMode;
+  hasSavedVolumeMode?: boolean;
 }
 
 export interface SignalPathInfo {
@@ -232,6 +239,11 @@ export interface NativeAudiophileCore {
     smoothVolumeHandoff: boolean,
     volumeControlMode: string,
   ) => void;
+  switchVolumeControlMode?: (
+    mode: VolumeControlMode,
+    targetDb: number,
+  ) => { mode: VolumeControlMode; appliedDb: number; isHardware: boolean };
+  getSavedDacVolume?: (vidPid?: string | null) => number | null;
   setOneUiKeepAliveEnabled?: (enabled: boolean) => void;
   setAudioFocusOptions?: (enabled: boolean, mode: TransientFocusLossMode) => void;
   setNotificationOptions?: (showCloseButton: boolean, terminateOnTaskRemoved: boolean) => void;
@@ -724,7 +736,12 @@ export const useAudiophile = create<AudiophileState>((set, get) => ({
       terminateOnTaskRemoved: stored?.terminateOnTaskRemoved ?? true,
     };
 
-    set({ ...next, hydrated: true, nativeAvailable: nativeOk });
+    set({
+      ...next,
+      hardwareVolumeDb: next.volumeControlMode === 'fixed_100' ? 0 : -20,
+      hydrated: true,
+      nativeAvailable: nativeOk,
+    });
     if (nativeOk) {
       try {
         syncAllToNative(next);
@@ -782,15 +799,25 @@ export const useAudiophile = create<AudiophileState>((set, get) => ({
         audiophileNative.addListener<DacStateEvent>('onDacStateChange', (e) => {
           if (e.connected && e.dac) {
             const curMode = get().outputMode;
+            const prevMode = get().volumeControlMode;
+            const effectiveMode = resolveConnectedDacVolumeMode({
+              effectiveVolumeControlMode: e.dac.effectiveVolumeControlMode,
+              hasSavedVolumeMode: e.dac.hasSavedVolumeMode,
+              currentGlobalMode: prevMode,
+            });
             const vol =
-              get().volumeControlMode === 'fixed_100'
+              effectiveMode === 'fixed_100'
                 ? 0
                 : typeof e.dac.initialVolumeDb === 'number'
                   ? e.dac.initialVolumeDb
                   : get().hardwareVolumeDb;
-            const shouldPrompt = curMode === 'usb_exclusive' && get().askUsbVolumeOnConnect;
+            const shouldPrompt =
+              curMode === 'usb_exclusive' &&
+              (get().askUsbVolumeOnConnect ||
+                (!e.dac.hasSavedVolumeMode && prevMode === 'fixed_100'));
             set({
               connectedDac: e.dac,
+              volumeControlMode: effectiveMode,
               hardwareVolumeDb: vol,
               lastError: '',
               ...(shouldPrompt ? { usbVolumePromptDac: e.dac } : {}),
@@ -802,7 +829,11 @@ export const useAudiophile = create<AudiophileState>((set, get) => ({
               playbackBridgeHandlers.onOutputRouteChanged?.('dac_connected');
             }
           } else if (e.reason === 'detached') {
-            set({ connectedDac: null, usbVolumePromptDac: null });
+            set((s) => ({
+              connectedDac: null,
+              usbVolumePromptDac: null,
+              signalPath: { ...s.signalPath, digitalVolumeDb: 0 },
+            }));
             get().detectDacs();
             get().syncActiveOutputDevice(true);
             get().refreshTelemetry();
@@ -835,7 +866,10 @@ export const useAudiophile = create<AudiophileState>((set, get) => ({
             get().syncActiveOutputDevice(false);
             get().refreshTelemetry();
           } else {
-            set({ connectedDac: null });
+            set((s) => ({
+              connectedDac: null,
+              signalPath: { ...s.signalPath, digitalVolumeDb: 0 },
+            }));
             get().detectDacs();
             get().syncActiveOutputDevice(false);
             get().refreshTelemetry();
@@ -875,7 +909,12 @@ export const useAudiophile = create<AudiophileState>((set, get) => ({
     const leavingUsbExclusive =
       (get().connectedDac != null || prev === 'usb_exclusive') && mode !== 'usb_exclusive';
     if (mode !== 'usb_exclusive') {
-      set({ outputMode: mode, connectedDac: null, usbVolumePromptDac: null });
+      set((s) => ({
+        outputMode: mode,
+        connectedDac: null,
+        usbVolumePromptDac: null,
+        signalPath: { ...s.signalPath, digitalVolumeDb: 0 },
+      }));
     } else {
       set({ outputMode: mode });
     }
@@ -1021,7 +1060,7 @@ export const useAudiophile = create<AudiophileState>((set, get) => ({
         hardwareVolumeDb: 0,
         signalPath: { ...s.signalPath, hardwareVolumeDb: 0, digitalVolumeDb: 0 },
       }));
-      audiophileNative?.setHardwareVolume(0);
+      // Never send SET_CUR = 0 dB in fixed_100; leave physical DAC volume untouched.
       audiophileNative?.setDigitalVolume(0);
       get().refreshTelemetry();
       return;
@@ -1188,12 +1227,41 @@ export const useAudiophile = create<AudiophileState>((set, get) => ({
   setVolumeControlMode: (mode) => {
     const prev = get();
     const prevMode = prev.volumeControlMode;
-    set({ volumeControlMode: mode });
-    syncUsbExclusiveToNative(get());
-    let vol = prev.hardwareVolumeDb > -0.01 ? 0 : prev.hardwareVolumeDb;
-    if (prevMode === 'fixed_100' && mode !== 'fixed_100' && vol >= -0.05 && prev.safeVolumeOnNewDac) {
-      vol = Math.min(0, prev.safeVolumeDb);
+    let vol = mode === 'fixed_100'
+      ? 0
+      : prev.hardwareVolumeDb > -0.01
+        ? 0
+        : prev.hardwareVolumeDb;
+    if (prevMode === 'fixed_100' && mode !== 'fixed_100') {
+      const savedDacDb = audiophileNative?.getSavedDacVolume?.(prev.connectedDac?.vidPid ?? null) ?? null;
+      vol = resolveReturnVolumeDbFromFixed100({
+        savedDacDb,
+        safeVolumeDb: prev.safeVolumeDb,
+      });
     }
+    set({ volumeControlMode: mode });
+
+    if (audiophileNative?.switchVolumeControlMode) {
+      const res = audiophileNative.switchVolumeControlMode(mode, vol);
+      const appliedDb = mode === 'fixed_100' ? 0 : (res?.appliedDb ?? vol);
+      const isHw = mode !== 'fixed_100' && Boolean(res?.isHardware);
+      set((s) => ({
+        hardwareVolumeDb: appliedDb,
+        signalPath: {
+          ...s.signalPath,
+          ...(mode === 'fixed_100'
+            ? { hardwareVolumeDb: 0, digitalVolumeDb: 0 }
+            : isHw
+              ? { hardwareVolumeDb: appliedDb, digitalVolumeDb: 0 }
+              : { digitalVolumeDb: appliedDb, hardwareVolumeDb: 0 }),
+        },
+      }));
+      persistPrefs(get());
+      get().refreshTelemetry();
+      return;
+    }
+
+    syncUsbExclusiveToNative(get());
     const target = resolveEffectiveVolumeTarget({
       mode,
       outputMode: prev.outputMode,
@@ -1206,7 +1274,7 @@ export const useAudiophile = create<AudiophileState>((set, get) => ({
         prev.signalPath.outputMode.startsWith('USB EXCLUSIVE'),
     });
     if (target === 'fixed_100') {
-      audiophileNative?.setHardwareVolume(0);
+      // Never send SET_CUR = 0 dB in fixed_100; leave physical DAC volume untouched.
       audiophileNative?.setDigitalVolume(0);
       set((s) => ({
         hardwareVolumeDb: 0,
@@ -1296,6 +1364,10 @@ export const useAudiophile = create<AudiophileState>((set, get) => ({
   },
 
   dismissUsbVolumePrompt: () => {
+    const { volumeControlMode, usbVolumePromptDac } = get();
+    if (volumeControlMode === 'fixed_100' && usbVolumePromptDac && !usbVolumePromptDac.hasSavedVolumeMode) {
+      get().setVolumeControlMode('auto');
+    }
     set({ usbVolumePromptDac: null });
   },
 
@@ -1435,8 +1507,12 @@ export const useAudiophile = create<AudiophileState>((set, get) => ({
     if (!audiophileNative) return [];
     try {
       const list = audiophileNative.detectDac();
-      const connected = list.find((d) => d.connected) ?? get().connectedDac;
-      set({ detectedDacs: list, connectedDac: connected && list.some((d) => d.vidPid === connected.vidPid) ? connected : null });
+      const prev = get().connectedDac;
+      const connectedRaw = list.find((d) => d.connected) ?? null;
+      const candidate =
+        connectedRaw ?? (prev && list.some((d) => d.vidPid === prev.vidPid) ? prev : null);
+      const merged = mergeConnectedDacInfo(candidate, prev);
+      set({ detectedDacs: list, connectedDac: merged });
       return list;
     } catch {
       return [];
@@ -1453,10 +1529,16 @@ export const useAudiophile = create<AudiophileState>((set, get) => ({
       }
       const info = await audiophileNative.connectDac(vidPid ?? null);
       if (info) {
+        const effectiveMode = resolveConnectedDacVolumeMode({
+          effectiveVolumeControlMode: info.effectiveVolumeControlMode,
+          hasSavedVolumeMode: info.hasSavedVolumeMode,
+          currentGlobalMode: get().volumeControlMode,
+        });
         set({
           connectedDac: info,
+          volumeControlMode: effectiveMode,
           hardwareVolumeDb:
-            get().volumeControlMode === 'fixed_100'
+            effectiveMode === 'fixed_100'
               ? 0
               : typeof info.initialVolumeDb === 'number'
                 ? info.initialVolumeDb
@@ -1476,7 +1558,11 @@ export const useAudiophile = create<AudiophileState>((set, get) => ({
   disconnectDac: async () => {
     if (!audiophileNative) return;
     await audiophileNative.disconnectDac();
-    set({ connectedDac: null, usbVolumePromptDac: null });
+    set((s) => ({
+      connectedDac: null,
+      usbVolumePromptDac: null,
+      signalPath: { ...s.signalPath, digitalVolumeDb: 0 },
+    }));
     get().detectDacs();
     get().refreshTelemetry();
     playbackBridgeHandlers.onOutputRouteChanged?.('dac_disconnected');
