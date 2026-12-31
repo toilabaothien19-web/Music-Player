@@ -2,6 +2,8 @@ package expo.modules.audiophilecore
 
 import android.content.Context
 import android.content.SharedPreferences
+import android.os.Handler
+import android.os.Looper
 
 /**
  * Remembers safe Hardware Volume per USB DAC (`VID:PID`).
@@ -13,6 +15,11 @@ import android.content.SharedPreferences
 class DacVolumeStore(context: Context) {
   private val prefs: SharedPreferences =
     context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+  private val saveHandler = Handler(Looper.getMainLooper())
+  private val pendingLock = Any()
+  private var pendingVidPid: String? = null
+  private var pendingDb: Float = DEFAULT_SAFE_DB
+  private val flushRunnable = Runnable { flushPendingSave() }
 
   @Volatile
   var safeVolumeEnabled: Boolean = prefs.getBoolean(KEY_SAFE_ENABLED, true)
@@ -33,6 +40,7 @@ class DacVolumeStore(context: Context) {
 
   /** Returns Pair(initialVolumeDb, isFirstConnection). */
   fun resolveInitialVolume(vidPid: String, probedHardwareDb: Float? = null): Pair<Float, Boolean> {
+    flushPendingSave()
     val key = volumeKey(vidPid)
     return if (prefs.contains(key)) {
       prefs.getFloat(key, DEFAULT_SAFE_DB).coerceIn(-127f, 0f) to false
@@ -48,6 +56,7 @@ class DacVolumeStore(context: Context) {
   }
 
   fun getSavedVolume(vidPid: String): Float? {
+    flushPendingSave()
     val key = volumeKey(vidPid)
     return if (prefs.contains(key)) {
       prefs.getFloat(key, DEFAULT_SAFE_DB).coerceIn(-127f, 0f)
@@ -58,6 +67,34 @@ class DacVolumeStore(context: Context) {
 
   fun saveVolume(vidPid: String, db: Float) {
     prefs.edit().putFloat(volumeKey(vidPid), db.coerceIn(-127f, 0f)).apply()
+  }
+
+  /**
+   * Coalesces rapid continuous slider/volume-key writes to SharedPreferences so
+   * dragging never stalls the main or binder thread.
+   */
+  fun saveVolumeDebounced(vidPid: String, db: Float, delayMs: Long = SAVE_DEBOUNCE_MS) {
+    val clamped = db.coerceIn(-127f, 0f)
+    synchronized(pendingLock) {
+      pendingVidPid = vidPid
+      pendingDb = clamped
+    }
+    saveHandler.removeCallbacks(flushRunnable)
+    saveHandler.postDelayed(flushRunnable, delayMs.coerceAtLeast(0L))
+  }
+
+  fun flushPendingSave() {
+    saveHandler.removeCallbacks(flushRunnable)
+    val vidPid: String?
+    val db: Float
+    synchronized(pendingLock) {
+      vidPid = pendingVidPid
+      db = pendingDb
+      pendingVidPid = null
+    }
+    if (vidPid != null) {
+      saveVolume(vidPid, db)
+    }
   }
 
   fun getVolumeControlMode(vidPid: String): String? {
@@ -107,6 +144,7 @@ class DacVolumeStore(context: Context) {
     private const val KEY_SAFE_ENABLED = "safe_volume_enabled"
     private const val KEY_SAFE_DB = "safe_volume_db"
     const val DEFAULT_SAFE_DB = -20.0f
+    const val SAVE_DEBOUNCE_MS = 280L
     private val VALID_MODES = setOf("auto", "dac_hardware", "digital", "fixed_100")
   }
 }

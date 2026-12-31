@@ -32,6 +32,44 @@ use crate::sink::{AudioSink, NegotiatedFormat, OutputMode, SinkTelemetry, Stream
 
 const MAX_RECENT_LOGS: usize = 80;
 const STALL_TIMEOUT: Duration = Duration::from_secs(15);
+const HW_VOL_MIN_INTERVAL: Duration = Duration::from_millis(28);
+
+/// Coalesces rapid `USBDEVFS_CONTROL` hardware volume updates while ensuring
+/// the final resting value is always sent once `min_interval` elapses.
+struct HardwareVolumeRateLimiter {
+    min_interval: Duration,
+    last_sent_db: f32,
+    last_sent_at: Option<Instant>,
+}
+
+impl HardwareVolumeRateLimiter {
+    fn new(initial_db: f32, min_interval: Duration) -> Self {
+        Self {
+            min_interval,
+            last_sent_db: initial_db,
+            last_sent_at: None,
+        }
+    }
+
+    fn note_applied(&mut self, db: f32, now: Instant) {
+        self.last_sent_db = db;
+        self.last_sent_at = Some(now);
+    }
+
+    fn poll(&mut self, target_db: f32, now: Instant) -> Option<f32> {
+        if (target_db - self.last_sent_db).abs() <= 0.05 {
+            return None;
+        }
+        if let Some(prev) = self.last_sent_at {
+            if now.duration_since(prev) < self.min_interval {
+                return None;
+            }
+        }
+        self.last_sent_db = target_db;
+        self.last_sent_at = Some(now);
+        Some(target_db)
+    }
+}
 
 fn note_latest_play_seq(cell: &AtomicU64, seq: u64) {
     if seq > 0 {
@@ -966,7 +1004,10 @@ impl AudioEngine {
                 ) {
                     if !usb.has_volume_control {
                         sink.mark_hardware_volume_unavailable();
-                    } else if inner.usb_exclusive_cfg.volume_control_mode != "fixed_100" {
+                    } else if inner.usb_exclusive_cfg.volume_control_mode != "fixed_100"
+                        && !(inner.usb_exclusive_cfg.volume_control_mode == "digital"
+                            && inner.hardware_volume_db >= -0.05)
+                    {
                         let _ = sink.set_hardware_volume_db(inner.hardware_volume_db);
                     }
                     return Box::new(sink);
@@ -1284,6 +1325,8 @@ impl AudioEngine {
 
                 let mut frames_played: u64 = 0;
                 let mut last_vol_db: f32 = -999.0;
+                let mut hw_vol_limiter =
+                    HardwareVolumeRateLimiter::new(last_vol_db, HW_VOL_MIN_INTERVAL);
                 let mut last_vol_mode = String::new();
                 let mut seen_vol_transition_gen: u64 = initial_vol_transition_gen;
                 let mut hw_vol_failure_reported = false;
@@ -1443,6 +1486,7 @@ impl AudioEngine {
                         }
                         last_vol_mode = req.mode;
                         last_vol_db = req.target_db as f32;
+                        hw_vol_limiter.note_applied(last_vol_db, Instant::now());
                     }
 
                     if !handled_transition {
@@ -1453,10 +1497,15 @@ impl AudioEngine {
                             }
                         } else if raw_vol_mode != last_vol_mode {
                             let prev_mode = std::mem::replace(&mut last_vol_mode, raw_vol_mode.clone());
+                            let prev_db = last_vol_db;
                             last_vol_db = cur_hw_vol_db;
                             if raw_vol_mode == "digital" {
-                                // Only trigger transition_volume_mode if coming from HW; avoids redundant SET_CUR.
-                                if prev_mode != "digital" && prev_mode != "fixed_100" && !prev_mode.is_empty() {
+                                // Only trigger transition_volume_mode if coming from attenuated HW; avoids redundant SET_CUR when HW is already 0 dB.
+                                if prev_mode != "digital"
+                                    && prev_mode != "fixed_100"
+                                    && !prev_mode.is_empty()
+                                    && prev_db < -0.05
+                                {
                                     let _ = sink.transition_volume_mode(&prev_mode, "digital", cur_hw_vol_db);
                                 } else {
                                     sink.set_volume_control_mode("digital");
@@ -1469,10 +1518,13 @@ impl AudioEngine {
                             } else if sink.transition_volume_mode(&prev_mode, &raw_vol_mode, cur_hw_vol_db).is_err() {
                                 vol_sync_failed = true;
                             }
-                        } else if raw_vol_mode != "digital" && (cur_hw_vol_db - last_vol_db).abs() > 0.05 {
-                            last_vol_db = cur_hw_vol_db;
-                            if usb_has_hw_pre && sink.set_hardware_volume_db(last_vol_db).is_err() {
-                                vol_sync_failed = true;
+                            hw_vol_limiter.note_applied(last_vol_db, Instant::now());
+                        } else if raw_vol_mode != "digital" {
+                            if let Some(target_db) = hw_vol_limiter.poll(cur_hw_vol_db, Instant::now()) {
+                                last_vol_db = target_db;
+                                if usb_has_hw_pre && sink.set_hardware_volume_db(last_vol_db).is_err() {
+                                    vol_sync_failed = true;
+                                }
                             }
                         }
                     }
@@ -2448,6 +2500,8 @@ impl AudioEngine {
             if let Ok(g) = self.inner.lock() {
                 g.test_tone_enabled.store(false, Ordering::SeqCst);
             }
+            #[cfg(target_os = "android")]
+            crate::jni_bridge::emit_playback_state(false, 0, 0, false, 0);
             return Ok(());
         }
 
@@ -2470,6 +2524,7 @@ impl AudioEngine {
                 elevate_thread_priority(-19);
                 let is_usb_exclusive = sink.name().starts_with("USB Exclusive");
                 let mut tid_reported = false;
+                let mut emitted_playing = false;
                 let cfg = StreamConfig {
                     sample_rate: 48_000,
                     bit_depth: 24,
@@ -2482,17 +2537,53 @@ impl AudioEngine {
                         notify_playback_thread(current_thread_tid(), true);
                         tid_reported = true;
                     }
+                    let mut hw_vol_limiter =
+                        HardwareVolumeRateLimiter::new(-999.0, HW_VOL_MIN_INTERVAL);
                     if let Ok(mut g) = engine_ref.lock() {
+                        hw_vol_limiter.note_applied(g.hardware_volume_db, Instant::now());
                         g.negotiated = Some(n);
                         g.telemetry = sink.telemetry();
                     }
+                    #[cfg(target_os = "android")]
+                    crate::jni_bridge::emit_playback_state(true, 0, 0, false, 0);
+                    emitted_playing = true;
                     let mut tone = SineTestTone::new(440.0, 48_000, -12.0);
                     let mut f64_buf = vec![0.0f64; 1024 * 2];
                     let mut i32_buf = vec![0i32; 1024 * 2];
                     while !stop_flag.load(Ordering::Relaxed) {
+                        let (dig_db, hw_db, vol_mode, has_hw_vol) = {
+                            let g = lock_or_recover(&engine_ref);
+                            let has_hw = g
+                                .usb_conn
+                                .as_ref()
+                                .map(|u| u.has_volume_control)
+                                .unwrap_or(false);
+                            (
+                                g.dsp_config.digital_volume_db,
+                                g.hardware_volume_db,
+                                g.usb_exclusive_cfg.volume_control_mode.clone(),
+                                has_hw,
+                            )
+                        };
+                        let resolved_mode =
+                            resolve_volume_mapping_mode(&vol_mode, has_hw_vol, is_usb_exclusive);
+                        if resolved_mode == "hardware_dac" {
+                            if let Some(target_db) = hw_vol_limiter.poll(hw_db, Instant::now()) {
+                                let _ = sink.set_hardware_volume_db(target_db);
+                            }
+                        }
                         tone.fill_interleaved_f64(&mut f64_buf, 2);
+                        let dig_gain = if resolved_mode == "digital" && dig_db < -0.05 {
+                            if dig_db <= -95.0 {
+                                0.0
+                            } else {
+                                10f64.powf(dig_db / 20.0)
+                            }
+                        } else {
+                            1.0
+                        };
                         for (dst, &src) in i32_buf.iter_mut().zip(f64_buf.iter()) {
-                            *dst = (src * 2_147_483_647.0) as i32;
+                            *dst = ((src * dig_gain).clamp(-1.0, 1.0) * 2_147_483_647.0) as i32;
                         }
                         if write_all_pcm(sink.as_mut(), &i32_buf, 2, 24, &stop_flag, None).is_err() {
                             break;
@@ -2505,6 +2596,10 @@ impl AudioEngine {
                 sink.close();
                 if tid_reported {
                     notify_playback_thread(0, false);
+                }
+                if emitted_playing {
+                    #[cfg(target_os = "android")]
+                    crate::jni_bridge::emit_playback_state(false, 0, 0, false, 0);
                 }
                 is_playing.store(false, Ordering::SeqCst);
                 test_flag.store(false, Ordering::SeqCst);
@@ -3452,5 +3547,36 @@ mod play_seq_tests {
         let sp2: serde_json::Value = serde_json::from_str(&eng.signal_path_json()).unwrap();
         assert_eq!(sp2["digitalVolumeDb"], 0.0);
         assert_eq!(sp2["bitPerfectActive"], true);
+    }
+
+    #[test]
+    fn hw_volume_rate_limiter_coalesces_rapid_drags_and_flushes_final_value() {
+        let mut limiter = HardwareVolumeRateLimiter::new(-20.0, Duration::from_millis(28));
+        let t0 = Instant::now();
+        // Tiny change <= 0.05 dB is ignored.
+        assert_eq!(limiter.poll(-20.03, t0), None);
+        // First meaningful update goes through immediately.
+        assert_eq!(limiter.poll(-22.0, t0), Some(-22.0));
+        // Rapid drags within 28 ms coalesce (suppressed).
+        assert_eq!(limiter.poll(-24.0, t0 + Duration::from_millis(10)), None);
+        assert_eq!(limiter.poll(-26.0, t0 + Duration::from_millis(20)), None);
+        // Once min_interval elapses, the latest resting value is emitted.
+        assert_eq!(limiter.poll(-26.0, t0 + Duration::from_millis(28)), Some(-26.0));
+        // Repeated identical resting value does not re-emit.
+        assert_eq!(limiter.poll(-26.0, t0 + Duration::from_millis(60)), None);
+    }
+
+    #[test]
+    fn play_test_tone_toggle_off_clears_state() {
+        let eng = AudioEngine::new();
+        {
+            let g = eng.inner.lock().unwrap();
+            g.test_tone_enabled.store(true, Ordering::SeqCst);
+            g.is_playing.store(true, Ordering::SeqCst);
+        }
+        eng.play_test_tone(false).expect("toggle off succeeds");
+        let g = eng.inner.lock().unwrap();
+        assert!(!g.test_tone_enabled.load(Ordering::SeqCst));
+        assert!(!g.is_playing.load(Ordering::SeqCst));
     }
 }

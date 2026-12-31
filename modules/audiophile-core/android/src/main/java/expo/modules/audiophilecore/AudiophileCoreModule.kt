@@ -183,7 +183,7 @@ class AudiophileCoreModule : Module() {
               currentHardwareVolumeDb = clamped
               usbManager?.activeVidPid()?.let { vidPid ->
                 if (isHardwareVolumeChannelActive()) {
-                  store.saveVolume(vidPid, clamped)
+                  store.saveVolumeDebounced(vidPid, clamped)
                 }
               }
               if (NativeAudioCore.isLoaded) {
@@ -199,7 +199,7 @@ class AudiophileCoreModule : Module() {
               currentDigitalVolumeDb = clamped
               if (!isHardwareVolumeChannelActive() && currentVolumeControlMode != "fixed_100") {
                 usbManager?.activeVidPid()?.let { vidPid ->
-                  store.saveVolume(vidPid, clamped.toFloat())
+                  store.saveVolumeDebounced(vidPid, clamped.toFloat())
                 }
               }
               if (NativeAudioCore.isLoaded) {
@@ -274,6 +274,7 @@ class AudiophileCoreModule : Module() {
                 if (effectiveMode == "fixed_100") null else initDb,
               )
             } else {
+              volumeStore?.flushPendingSave()
               clearAudioFocusDucking()
               if (reason == "detached" || reason == "disconnected") {
                 resetDigitalVolumeForNonUsbRoute()
@@ -302,10 +303,17 @@ class AudiophileCoreModule : Module() {
             mapOf("action" to action, "value" to (value?.toDouble() ?: 0.0)),
           )
         }
+        AudiophilePlaybackService.onServiceStarted = {
+          volumeController?.onServiceStarted()
+        }
+        AudiophilePlaybackService.onPlaybackPaused = {
+          volumeController?.onPlaybackChanged(false, immediate = true)
+        }
         AudiophilePlaybackService.onServiceStopped = {
+          volumeStore?.flushPendingSave()
           clearAudioFocusDucking()
           volumeController?.onPlaybackThread(0, false)
-          volumeController?.onPlaybackChanged(false)
+          volumeController?.onPlaybackChanged(false, immediate = true)
           keepAliveManager?.release()
         }
         AudiophilePlaybackService.onDuckStateChanged = { ducked ->
@@ -512,7 +520,10 @@ class AudiophileCoreModule : Module() {
       NativeAudioCore.playbackThreadListener = null
       NativeAudioCore.hardwareVolumeAvailabilityListener = null
       AudiophilePlaybackService.onTransport = null
+      AudiophilePlaybackService.onServiceStarted = null
+      AudiophilePlaybackService.onPlaybackPaused = null
       AudiophilePlaybackService.onServiceStopped = null
+      volumeStore?.flushPendingSave()
       try {
         ioExecutor.shutdownNow()
       } catch (_: Throwable) {
@@ -558,6 +569,7 @@ class AudiophileCoreModule : Module() {
     }
 
     AsyncFunction("disconnectDac") { promise: Promise ->
+      volumeStore?.flushPendingSave()
       clearAudioFocusDucking()
       resetDigitalVolumeForNonUsbRoute()
       AudiophilePlaybackService.setVolumeProvider(null)
@@ -776,7 +788,7 @@ class AudiophileCoreModule : Module() {
       if (isHardwareVolumeChannelActive()) {
         volumeController?.syncCurrentDb(clamped)
         usbManager?.activeVidPid()?.let { vidPid ->
-          volumeStore?.saveVolume(vidPid, clamped)
+          volumeStore?.saveVolumeDebounced(vidPid, clamped)
         }
       }
       if (NativeAudioCore.isLoaded) {
@@ -796,7 +808,7 @@ class AudiophileCoreModule : Module() {
       if (!isHardwareVolumeChannelActive() && currentVolumeControlMode != "fixed_100") {
         volumeController?.syncCurrentDb(clamped.toFloat())
         usbManager?.activeVidPid()?.let { vidPid ->
-          volumeStore?.saveVolume(vidPid, clamped.toFloat())
+          volumeStore?.saveVolumeDebounced(vidPid, clamped.toFloat())
         }
       }
       if (NativeAudioCore.isLoaded) {

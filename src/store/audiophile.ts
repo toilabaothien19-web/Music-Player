@@ -36,13 +36,20 @@ import {
   type VolumeControlMode,
 } from '@/lib/audiophileDefaults';
 import {
+  createTrailingDebounce,
+  dbToVolumePercent,
   mergeConnectedDacInfo,
   resolveConnectedDacVolumeMode,
   resolveEffectiveVolumeTarget,
   resolveReturnVolumeDbFromFixed100,
+  volumePercentToDb,
 } from '@/lib/audiophileVolume';
 import { getItem, setItem } from '@/lib/storage';
 import { useToast } from '@/store/toast';
+
+export { dbToVolumePercent, volumePercentToDb };
+
+const volumeTelemetryDebouncer = createTrailingDebounce(250);
 
 export {
   buildDefaultAudiophilePrefs,
@@ -347,12 +354,6 @@ function loadAudiophileNative(): NativeAudiophileCore | null {
 }
 
 export const audiophileNative = loadAudiophileNative();
-
-/** Maps DAC attenuation in dB (`-60..0`) to a `0..100` integer percentage (matches Kotlin). */
-export function dbToVolumePercent(db: number): number {
-  const clamped = Math.max(-60, Math.min(0, db));
-  return Math.round(((clamped + 60) / 60) * 100);
-}
 
 const EMPTY_SIGNAL_PATH: SignalPathInfo = {
   sourceFormat: 'Idle',
@@ -792,7 +793,7 @@ export const useAudiophile = create<AudiophileState>((set, get) => ({
                     : { digitalVolumeDb: snapped, hardwareVolumeDb: 0 }),
                 },
               }));
-              get().refreshTelemetry();
+              volumeTelemetryDebouncer.schedule(() => get().refreshTelemetry());
             }
           },
         );
@@ -1073,7 +1074,7 @@ export const useAudiophile = create<AudiophileState>((set, get) => ({
       // Attenuate digital BEFORE lifting hardware volume to 0 dB to prevent loudness spikes.
       audiophileNative?.setDigitalVolume(clamped);
       audiophileNative?.setHardwareVolume(0);
-      get().refreshTelemetry();
+      volumeTelemetryDebouncer.schedule(() => get().refreshTelemetry());
       return;
     }
     set((s) => ({
@@ -1083,7 +1084,7 @@ export const useAudiophile = create<AudiophileState>((set, get) => ({
     // Set hardware attenuation BEFORE lifting digital gain to 0 dB to prevent loudness spikes.
     audiophileNative?.setHardwareVolume(clamped);
     audiophileNative?.setDigitalVolume(0);
-    get().refreshTelemetry();
+    volumeTelemetryDebouncer.schedule(() => get().refreshTelemetry());
   },
 
   setAutoDeviceEqEnabled: (on) => {

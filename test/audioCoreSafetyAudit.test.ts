@@ -4,10 +4,15 @@ import path from 'node:path';
 import test from 'node:test';
 
 import {
+  createTrailingDebounce,
+  dbToVolumePercent,
+  isDigitalVolumeBlockingBitPerfect,
   mergeConnectedDacInfo,
   resolveConnectedDacVolumeMode,
   resolveEffectiveVolumeTarget,
   resolveReturnVolumeDbFromFixed100,
+  VOLUME_MUTE_DB,
+  volumePercentToDb,
 } from '@/lib/audiophileVolume';
 
 const ROOT = path.resolve(import.meta.dirname, '..');
@@ -251,11 +256,11 @@ test('Android volume controllers route through safe channel guards and per-DAC p
   assert.match(coreMod, /if \(isHardwareVolumeChannelActive\(\)\)\s*\{\s*volumeController\?\.syncCurrentDb\(clamped\)/);
   assert.match(
     coreMod,
-    /if \(!isHardwareVolumeChannelActive\(\) && currentVolumeControlMode != "fixed_100"\)\s*\{\s*volumeController\?\.syncCurrentDb\(clamped\.toFloat\(\)\)\s*usbManager\?\.activeVidPid\(\)\?\.let \{ vidPid ->\s*volumeStore\?\.saveVolume\(vidPid, clamped\.toFloat\(\)\)/,
+    /if \(!isHardwareVolumeChannelActive\(\) && currentVolumeControlMode != "fixed_100"\)\s*\{\s*volumeController\?\.syncCurrentDb\(clamped\.toFloat\(\)\)\s*usbManager\?\.activeVidPid\(\)\?\.let \{ vidPid ->\s*volumeStore\?\.saveVolumeDebounced\(vidPid, clamped\.toFloat\(\)\)/,
   );
   assert.match(
     coreMod,
-    /usbManager\?\.activeVidPid\(\)\?\.let \{ vidPid ->\s*store\.saveVolume\(vidPid, clamped\.toFloat\(\)\)/,
+    /usbManager\?\.activeVidPid\(\)\?\.let \{ vidPid ->\s*store\.saveVolumeDebounced\(vidPid, clamped\.toFloat\(\)\)/,
   );
   assert.match(
     coreMod,
@@ -263,6 +268,9 @@ test('Android volume controllers route through safe channel guards and per-DAC p
   );
   assert.match(coreMod, /val usbEstablished =/);
   assert.match(coreMod, /if \(!usbEstablished && usbManager\?\.activeHasVolumeControl\(\) == true\)/);
+  assert.match(coreMod, /AudiophilePlaybackService\.onServiceStarted =/);
+  assert.match(coreMod, /AudiophilePlaybackService\.onPlaybackPaused =/);
+  assert.match(coreMod, /volumeStore\?\.flushPendingSave\(\)/);
 });
 
 test('AudiophilePlaybackService registers ACTION_AUDIO_BECOMING_NOISY safely for API 33+', () => {
@@ -285,6 +293,7 @@ test('audiophile store orders attenuation before raising gain, preserves fixed_1
   assert.match(store, /audiophileNative\?\.switchVolumeControlMode/);
   assert.match(store, /effectiveMode === 'fixed_100'\s*\?\s*0/);
   assert.match(store, /!usbVolumePromptDac\.hasSavedVolumeMode/);
+  assert.match(store, /volumeTelemetryDebouncer\.schedule\(\(\) => get\(\)\.refreshTelemetry\(\)\)/);
 
   // onHardwareVolumeChange zeroes the inactive volume field.
   assert.match(
@@ -315,15 +324,22 @@ test('UsbVolumePromptModal warns in red on fixed_100 and SignalPathSheet shows S
   assert.match(sheet, /t\('System volume'\)/);
 });
 
-test('settings screens align digitalVolBreaksBp with Rust Bit-Perfect blockers', () => {
+test('settings screens align digitalVolBreaksBp with connected DAC and separate smoothVolumeHandoff', () => {
   for (const rel of ['src/app/settings/usb-exclusive.tsx', 'src/app/settings/audio-engine.tsx']) {
     const src = readRepoFile(rel);
     assert.match(
       src,
-      /const digitalVolBreaksBp =\s*bitPerfect &&\s*hardwareVolumeDb < -0\.05 &&\s*\(volumeControlMode === 'digital' \|\|\s*\(!signalPath\.hasHardwareVolume &&\s*\(volumeControlMode === 'auto' \|\| volumeControlMode === 'dac_hardware'\)\)\);/,
-      `digitalVolBreaksBp mismatch in ${rel}`,
+      /const digitalVolBreaksBp = isDigitalVolumeBlockingBitPerfect\(\{/,
+      `digitalVolBreaksBp helper missing in ${rel}`,
     );
   }
+  const usbScreen = readRepoFile('src/app/settings/usb-exclusive.tsx');
+  assert.doesNotMatch(
+    usbScreen,
+    /setSafeVolumeOnNewDac\(on\);\s*setSmoothVolumeHandoff\(on\);/,
+  );
+  assert.match(usbScreen, /t\('Smooth volume handoff'\)/);
+  assert.match(usbScreen, /onValueChange=\{setSmoothVolumeHandoff\}/);
 });
 
 test('player store routes non-USB audiophile volume and skips autoplay=false native start', () => {
@@ -331,4 +347,146 @@ test('player store routes non-USB audiophile volume and skips autoplay=false nat
   assert.doesNotMatch(player, /else if \(audiophileActive && useAudiophile\.getState\(\)\.connectedDac\)/);
   assert.match(player, /else if \(audiophileActive\)\s*\{\s*const db =/);
   assert.match(player, /if \(!autoplay\)\s*\{\s*silenceDefaultPlayer\(\);\s*stopAudiophileNow\(\);/);
+});
+
+test('volumePercentToDb and dbToVolumePercent round-trip bijectively across 0..100', () => {
+  assert.equal(volumePercentToDb(0), VOLUME_MUTE_DB);
+  assert.equal(VOLUME_MUTE_DB, -96);
+  assert.equal(volumePercentToDb(1), -60);
+  assert.equal(volumePercentToDb(100), 0);
+  assert.equal(dbToVolumePercent(-60.5), 0);
+  assert.equal(dbToVolumePercent(-96), 0);
+  assert.equal(dbToVolumePercent(-60), 1);
+  assert.equal(dbToVolumePercent(0), 100);
+  for (let pct = 0; pct <= 100; pct += 1) {
+    const db = volumePercentToDb(pct);
+    assert.equal(dbToVolumePercent(db), pct, `round-trip mismatch at pct=${pct}, db=${db}`);
+  }
+});
+
+test('createTrailingDebounce coalesces rapid calls into one trailing invocation', async () => {
+  const calls: string[] = [];
+  const debouncer = createTrailingDebounce(25);
+  debouncer.schedule(() => calls.push('first'));
+  debouncer.schedule(() => calls.push('second'));
+  debouncer.schedule(() => calls.push('final'));
+  assert.deepEqual(calls, []);
+  await new Promise((resolve) => setTimeout(resolve, 60));
+  assert.deepEqual(calls, ['final']);
+});
+
+test('isDigitalVolumeBlockingBitPerfect gates warnings on connected DAC and active volume path', () => {
+  const dac = { vidPid: '2972:0128' };
+  // No DAC connected -> never warn.
+  assert.equal(
+    isDigitalVolumeBlockingBitPerfect({
+      bitPerfect: true,
+      connectedDac: null,
+      volumeControlMode: 'digital',
+      hasHardwareVolume: false,
+      hardwareVolumeDb: -20,
+      digitalVolumeDb: -20,
+      isPlaying: true,
+      bitPerfectBlockers: ['Digital volume'],
+    }),
+    false,
+  );
+  // DAC connected, bitPerfect off -> false.
+  assert.equal(
+    isDigitalVolumeBlockingBitPerfect({
+      bitPerfect: false,
+      connectedDac: dac,
+      volumeControlMode: 'digital',
+      hasHardwareVolume: false,
+      hardwareVolumeDb: -20,
+      digitalVolumeDb: -20,
+    }),
+    false,
+  );
+  // DAC connected, playing, Rust reports Digital volume blocker -> true.
+  assert.equal(
+    isDigitalVolumeBlockingBitPerfect({
+      bitPerfect: true,
+      connectedDac: dac,
+      volumeControlMode: 'auto',
+      hasHardwareVolume: true,
+      hardwareVolumeDb: 0,
+      digitalVolumeDb: -12,
+      isPlaying: true,
+      bitPerfectBlockers: ['Digital volume'],
+    }),
+    true,
+  );
+  // DAC connected, playing, digital volume at 0 dB -> false even if hardwareVolumeDb is -20.
+  assert.equal(
+    isDigitalVolumeBlockingBitPerfect({
+      bitPerfect: true,
+      connectedDac: dac,
+      volumeControlMode: 'digital',
+      hasHardwareVolume: false,
+      hardwareVolumeDb: -20,
+      digitalVolumeDb: 0,
+      isPlaying: true,
+    }),
+    false,
+  );
+  // DAC connected, idle in digital mode at -20 dB -> true.
+  assert.equal(
+    isDigitalVolumeBlockingBitPerfect({
+      bitPerfect: true,
+      connectedDac: dac,
+      volumeControlMode: 'digital',
+      hasHardwareVolume: false,
+      hardwareVolumeDb: -20,
+      isPlaying: false,
+    }),
+    true,
+  );
+  // DAC connected, fixed_100 -> false.
+  assert.equal(
+    isDigitalVolumeBlockingBitPerfect({
+      bitPerfect: true,
+      connectedDac: dac,
+      volumeControlMode: 'fixed_100',
+      hasHardwareVolume: true,
+      hardwareVolumeDb: -20,
+      isPlaying: false,
+    }),
+    false,
+  );
+});
+
+test('Samsung One UI volume bar anti-spam guards and Rust rate-limiter/test-tone contracts', () => {
+  const hwCtrl = readRepoFile(
+    'modules/audiophile-core/android/src/main/java/expo/modules/audiophilecore/HardwareVolumeController.kt',
+  );
+  assert.match(hwCtrl, /if \(isPlaying == playing && !immediate\) return/);
+  assert.match(hwCtrl, /private enum class AttachedTarget \{ NONE, SERVICE, FALLBACK \}/);
+  assert.match(hwCtrl, /fun onServiceStarted\(\)/);
+  assert.match(hwCtrl, /TRACK_TRANSITION_GRACE_MS = 500L/);
+  assert.match(hwCtrl, /const val MUTE_DB = -96\.0f/);
+  assert.match(hwCtrl, /if \(currentVolume != targetPct\)/);
+  assert.doesNotMatch(hwCtrl, /existing\.currentVolume\s*=/);
+
+  const svc = readRepoFile(
+    'modules/audiophile-core/android/src/main/java/expo/modules/audiophilecore/AudiophilePlaybackService.kt',
+  );
+  assert.match(svc, /private var appliedVolumeProvider: VolumeProviderCompat\? = null/);
+  assert.match(svc, /private var isRemotePlayback: Boolean = false/);
+  assert.match(svc, /POSITION_DRIFT_RESYNC_MS = 2500L/);
+  assert.match(svc, /notifyServiceStarted\(\)/);
+  const pauseNotifies = svc.match(/notifyPlaybackPaused\(\)/g) ?? [];
+  assert.ok(pauseNotifies.length >= 3, `expected >= 3 notifyPlaybackPaused calls, got ${pauseNotifies.length}`);
+
+  const storeKt = readRepoFile(
+    'modules/audiophile-core/android/src/main/java/expo/modules/audiophilecore/DacVolumeStore.kt',
+  );
+  assert.match(storeKt, /fun saveVolumeDebounced\(/);
+  assert.match(storeKt, /fun flushPendingSave\(\)/);
+  assert.match(storeKt, /SAVE_DEBOUNCE_MS = 280L/);
+
+  const engineRs = readRepoFile('modules/audiophile-core/rust/audio-core/src/engine.rs');
+  assert.match(engineRs, /struct HardwareVolumeRateLimiter/);
+  assert.match(engineRs, /const HW_VOL_MIN_INTERVAL: Duration = Duration::from_millis\(28\)/);
+  assert.match(engineRs, /crate::jni_bridge::emit_playback_state\(true, 0, 0, false, 0\)/);
 });

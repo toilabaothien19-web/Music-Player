@@ -1601,7 +1601,10 @@ impl UsbExclusiveSink {
             if let Some((in_if, in_alt)) = alt.implicit_feedback_interface {
                 self.implicit_fb_ready = self.set_interface(in_if, in_alt).is_ok();
             }
-            if self.config.volume_control_mode != "fixed_100" && !self.hw_volume_failed {
+            if self.config.volume_control_mode != "fixed_100"
+                && !self.hw_volume_failed
+                && !(self.config.volume_control_mode == "digital" && self.volume_db >= -0.05)
+            {
                 let _ = self.set_hardware_volume_db(self.volume_db);
             }
             if muted_for_recovery {
@@ -1986,7 +1989,10 @@ impl AudioSink for UsbExclusiveSink {
         self.next_urb_idx = 0;
 
         self.query_playback_volume_range();
-        if self.config.volume_control_mode != "fixed_100" && !self.hw_volume_failed {
+        if self.config.volume_control_mode != "fixed_100"
+            && !self.hw_volume_failed
+            && !(self.config.volume_control_mode == "digital" && self.volume_db >= -0.05)
+        {
             let _ = self.set_hardware_volume_db(self.volume_db);
         }
         if self.config.smooth_volume_handoff {
@@ -4069,6 +4075,50 @@ mod tests {
         assert!(
             !events_fx.iter().any(|e| e.starts_with("vol:")),
             "fixed_100 soft recovery must never send SET_CUR volume: {events_fx:?}"
+        );
+    }
+
+    #[test]
+    fn digital_mode_at_zero_db_skips_redundant_set_cur_on_open_and_recovery() {
+        let raw = build_uac1_per_ch_vol_descriptor();
+        let state = std::sync::Arc::new(std::sync::Mutex::new(SafetyAuditState::default()));
+        let mut sink = UsbExclusiveSink::with_mock_transport(
+            &raw,
+            "DigitalZero".to_string(),
+            UsbExclusiveConfig {
+                volume_control_mode: "digital".to_string(),
+                smooth_volume_handoff: true,
+                ..UsbExclusiveConfig::default()
+            },
+            Box::new(SafetyAuditTransport { state: state.clone() }),
+        )
+        .expect("sink init");
+
+        sink.volume_db = 0.0;
+        sink.open(&StreamConfig {
+            sample_rate: 48_000,
+            bit_depth: 24,
+            channels: 2,
+            is_dsd: false,
+            bit_perfect: true,
+        })
+        .expect("open");
+        let events_open = state.lock().unwrap().events.clone();
+        assert!(
+            !events_open.iter().any(|e| e.starts_with("vol:")),
+            "digital mode at 0 dB must skip SET_CUR on open: {events_open:?}"
+        );
+
+        {
+            let mut st = state.lock().unwrap();
+            st.events.clear();
+            st.ebusy_submit_remaining = 7;
+        }
+        sink.submit_out_urb(0).expect("soft recovery succeeds");
+        let events_rec = state.lock().unwrap().events.clone();
+        assert!(
+            !events_rec.iter().any(|e| e.starts_with("vol:")),
+            "digital mode at 0 dB must skip SET_CUR on soft recovery: {events_rec:?}"
         );
     }
 }

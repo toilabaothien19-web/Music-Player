@@ -131,3 +131,101 @@ export function resolveReturnVolumeDbFromFixed100(params: {
   const fallback = params.safeVolumeDb < -0.05 ? params.safeVolumeDb : (params.defaultSafeDb ?? -20);
   return Math.max(-96, Math.min(-0.5, fallback));
 }
+
+export const VOLUME_MUTE_DB = -96;
+export const VOLUME_MUTE_THRESHOLD_DB = -60.25;
+
+/**
+ * Maps DAC attenuation in dB (`-96` mute, `-60..0` linear) to a `0..100` integer percentage.
+ * Mirrors `HardwareVolumeController.dbToVolumePercent` in Kotlin 1:1.
+ */
+export function dbToVolumePercent(db: number): number {
+  if (!Number.isFinite(db) || db <= VOLUME_MUTE_THRESHOLD_DB) return 0;
+  const clamped = Math.max(-60, Math.min(0, db));
+  return Math.max(1, Math.min(100, 1 + Math.round(((clamped + 60) / 60) * 99)));
+}
+
+/**
+ * Maps a `0..100` integer percentage back to dB (`0%` = `-96 dB` mute, `1..100%` = linear `-60..0 dB`).
+ * Mirrors `HardwareVolumeController.volumePercentToDb` in Kotlin 1:1.
+ */
+export function volumePercentToDb(pct: number): number {
+  const clamped = Math.max(0, Math.min(100, Math.round(pct)));
+  if (clamped === 0) return VOLUME_MUTE_DB;
+  const ratio = (clamped - 1) / 99;
+  return Math.max(-60, Math.min(0, -60 + ratio * 60));
+}
+
+export interface TrailingDebouncer {
+  schedule: (fn: () => void) => void;
+  cancel: () => void;
+  flush: () => void;
+}
+
+/**
+ * Trailing-edge debounce helper used to avoid spamming full diagnostics/telemetry
+ * serialization while dragging a volume slider.
+ */
+export function createTrailingDebounce(delayMs: number): TrailingDebouncer {
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  let pending: (() => void) | null = null;
+
+  const cancel = () => {
+    if (timer !== null) {
+      clearTimeout(timer);
+      timer = null;
+    }
+    pending = null;
+  };
+
+  const flush = () => {
+    if (timer !== null) {
+      clearTimeout(timer);
+      timer = null;
+    }
+    const fn = pending;
+    pending = null;
+    if (fn) fn();
+  };
+
+  const schedule = (fn: () => void) => {
+    pending = fn;
+    if (timer !== null) {
+      clearTimeout(timer);
+    }
+    timer = setTimeout(flush, delayMs);
+  };
+
+  return { schedule, cancel, flush };
+}
+
+/**
+ * Determines whether digital volume attenuation should show the Bit-Perfect warning banner.
+ * Only warns when a USB DAC is actually connected so non-USB speaker/BT routes never mislead.
+ */
+export function isDigitalVolumeBlockingBitPerfect(params: {
+  bitPerfect: boolean;
+  connectedDac: unknown | null;
+  volumeControlMode: VolumeControlMode;
+  hasHardwareVolume: boolean;
+  hardwareVolumeDb: number;
+  digitalVolumeDb?: number;
+  isPlaying?: boolean;
+  bitPerfectBlockers?: readonly string[];
+}): boolean {
+  if (!params.bitPerfect || params.connectedDac == null) return false;
+  if (
+    params.bitPerfectBlockers?.some((blocker) =>
+      blocker.toLowerCase().includes('digital volume'),
+    )
+  ) {
+    return true;
+  }
+  const activeDb = params.isPlaying ? (params.digitalVolumeDb ?? 0) : params.hardwareVolumeDb;
+  if (activeDb >= -0.05) return false;
+  return (
+    params.volumeControlMode === 'digital' ||
+    (!params.hasHardwareVolume &&
+      (params.volumeControlMode === 'auto' || params.volumeControlMode === 'dac_hardware'))
+  );
+}

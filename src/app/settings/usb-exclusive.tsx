@@ -16,6 +16,7 @@ import { SafeAreaView } from 'react-native-safe-area-context';
 import Icon from '@/components/Icon';
 import { useAudioRoute } from '@/hooks/useAudioRoute';
 import { useT } from '@/i18n';
+import { isDigitalVolumeBlockingBitPerfect } from '@/lib/audiophileVolume';
 import { haptic } from '@/lib/haptics';
 import {
   dbToVolumePercent,
@@ -90,6 +91,7 @@ export default function UsbExclusiveScreen() {
   const setHardwareVolumeDb = useAudiophile((s) => s.setHardwareVolumeDb);
   const volumeControlMode = useAudiophile((s) => s.volumeControlMode);
   const setVolumeControlMode = useAudiophile((s) => s.setVolumeControlMode);
+  const smoothVolumeHandoff = useAudiophile((s) => s.smoothVolumeHandoff);
   const setSmoothVolumeHandoff = useAudiophile((s) => s.setSmoothVolumeHandoff);
   const safeVolumeOnNewDac = useAudiophile((s) => s.safeVolumeOnNewDac);
   const setSafeVolumeOnNewDac = useAudiophile((s) => s.setSafeVolumeOnNewDac);
@@ -148,12 +150,16 @@ export default function UsbExclusiveScreen() {
     detectedDacs.length === 0 &&
     audioRoute?.kind === 'wired';
   const fixedVolume = volumeControlMode === 'fixed_100';
-  const digitalVolBreaksBp =
-    bitPerfect &&
-    hardwareVolumeDb < -0.05 &&
-    (volumeControlMode === 'digital' ||
-      (!signalPath.hasHardwareVolume &&
-        (volumeControlMode === 'auto' || volumeControlMode === 'dac_hardware')));
+  const digitalVolBreaksBp = isDigitalVolumeBlockingBitPerfect({
+    bitPerfect,
+    connectedDac,
+    volumeControlMode,
+    hasHardwareVolume: signalPath.hasHardwareVolume,
+    hardwareVolumeDb,
+    digitalVolumeDb: signalPath.digitalVolumeDb,
+    isPlaying: signalPath.isPlaying,
+    bitPerfectBlockers: signalPath.bitPerfectBlockers,
+  });
   const usbRouted =
     connectedDac != null && signalPath.outputMode.toUpperCase().includes('USB EXCLUSIVE');
   const showWarning = signalPath.isPlaying && !usbRouted;
@@ -509,8 +515,22 @@ export default function UsbExclusiveScreen() {
               value={safeVolumeOnNewDac}
               onValueChange={(on) => {
                 setSafeVolumeOnNewDac(on);
-                setSmoothVolumeHandoff(on);
               }}
+              trackColor={{ false: colors.control, true: colors.accent }}
+              thumbColor={colors.knob}
+            />
+          </View>
+
+          <View style={styles.toggleRow}>
+            <View style={styles.flex1}>
+              <Text style={styles.rowLabel}>{t('Smooth volume handoff')}</Text>
+              <Text style={styles.subtle}>
+                {t('Briefly mutes DAC during stream start and sample-rate changes to prevent pops')}
+              </Text>
+            </View>
+            <Switch
+              value={smoothVolumeHandoff}
+              onValueChange={setSmoothVolumeHandoff}
               trackColor={{ false: colors.control, true: colors.accent }}
               thumbColor={colors.knob}
             />

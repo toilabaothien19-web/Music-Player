@@ -5,7 +5,7 @@
      `src/i18n/context.jsonc`, and where a string shows up is read off the
      code, so both are fixed at the source and this page follows. -->
 
-Every string the app can show, under the screen it shows up on. 1631 of them.
+Every string the app can show, under the screen it shows up on. 1633 of them.
 The second column is only filled in where the English is ambiguous on its own.
 If one tripped you up and the column is empty, that is worth telling us, and
 the answer goes into `src/i18n/context.jsonc` where the next translator of the
@@ -1949,6 +1949,7 @@ you are actually typing into, which is easier than reading it here.
 | `Battery optimization` |  |
 | `Bit depth compatibility` |  |
 | `Bit-Perfect mode` |  |
+| `Briefly mutes DAC during stream start and sample-rate changes to prevent pops` |  |
 | `Buffer waterline` |  |
 | `Bypass headroom, dither, EQ, and resampling` |  |
 | `Bypassed` |  |
@@ -2001,6 +2002,7 @@ you are actually typing into, which is easier than reading it here.
 | `Signal path` |  |
 | `Signal statistics reset` |  |
 | `Silent audio anchor + Android 14+ ADPF hint to prevent background stutter on Samsung One UI` |  |
+| `Smooth volume handoff` |  |
 | `Source file` |  |
 | `Standby` |  |
 | `Stop 440 Hz` |  |

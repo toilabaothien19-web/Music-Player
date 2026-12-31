@@ -63,6 +63,11 @@ class AudiophilePlaybackService : Service() {
   private var playing: Boolean = true
   private var durationMs: Long = 0L
   private var positionMs: Long = 0L
+  private var appliedVolumeProvider: VolumeProviderCompat? = null
+  private var isRemotePlayback: Boolean = false
+  private var lastPublishedState: Int = PlaybackStateCompat.STATE_NONE
+  private var lastPublishedPositionMs: Long = 0L
+  private var lastPublishedRealtimeMs: Long = 0L
 
   private val becomingNoisyReceiver = object : BroadcastReceiver() {
     override fun onReceive(context: Context?, intent: Intent?) {
@@ -80,6 +85,7 @@ class AudiophilePlaybackService : Service() {
         }
       }
       playing = false
+      notifyPlaybackPaused()
       applyPlaybackState()
       renotify()
       releaseLocks()
@@ -142,11 +148,16 @@ class AudiophilePlaybackService : Service() {
     val provider = activeVolumeProvider
     if (provider != null) {
       s.setPlaybackToRemote(provider)
+      appliedVolumeProvider = provider
+      isRemotePlayback = true
     } else {
       s.setPlaybackToLocal(AudioManager.STREAM_MUSIC)
+      appliedVolumeProvider = null
+      isRemotePlayback = false
     }
     s.isActive = true
     session = s
+    notifyServiceStarted()
   }
 
   @Suppress("DEPRECATION")
@@ -208,8 +219,11 @@ class AudiophilePlaybackService : Service() {
       ACTION_PAUSE -> {
         resumeOnFocusGain = false
         clearDuckingIfNeeded()
+        activeVolumeProvider = null
+        updateVolumeProvider(null)
         emitTransport("pause", null)
         playing = false
+        notifyPlaybackPaused()
         applyPlaybackState()
         renotify()
         releaseLocks()
@@ -312,11 +326,30 @@ class AudiophilePlaybackService : Service() {
       mainHandler.post { noteProgress(isPlaying, posMs, durMs) }
       return
     }
+    val clampedPos = posMs.coerceAtLeast(0L)
     val buttonChanged = isPlaying != playing
+    val durationChanged = durMs > 0L && durMs != durationMs
     playing = isPlaying
-    positionMs = posMs.coerceAtLeast(0L)
-    if (durMs > 0) durationMs = durMs
-    applyPlaybackState()
+    positionMs = clampedPos
+    if (durationChanged) {
+      durationMs = durMs
+      applyMetadata()
+    }
+    val targetState = when {
+      !isServiceRunning -> PlaybackStateCompat.STATE_STOPPED
+      playing -> PlaybackStateCompat.STATE_PLAYING
+      else -> PlaybackStateCompat.STATE_PAUSED
+    }
+    val nowMs = SystemClock.elapsedRealtime()
+    val expectedPosMs = if (lastPublishedState == PlaybackStateCompat.STATE_PLAYING) {
+      lastPublishedPositionMs + (nowMs - lastPublishedRealtimeMs).coerceAtLeast(0L)
+    } else {
+      lastPublishedPositionMs
+    }
+    val driftMs = kotlin.math.abs(clampedPos - expectedPosMs)
+    if (buttonChanged || lastPublishedState != targetState || driftMs > POSITION_DRIFT_RESYNC_MS) {
+      applyPlaybackState()
+    }
     if (buttonChanged) renotify()
     if (playing) {
       acquireLocks()
@@ -332,12 +365,19 @@ class AudiophilePlaybackService : Service() {
       mainHandler.post { updateVolumeProvider(activeVolumeProvider) }
       return
     }
+    val s = session ?: return
     val effective = activeVolumeProvider
     try {
       if (effective != null) {
-        session?.setPlaybackToRemote(effective)
+        if (isRemotePlayback && appliedVolumeProvider === effective) return
+        s.setPlaybackToRemote(effective)
+        appliedVolumeProvider = effective
+        isRemotePlayback = true
       } else {
-        session?.setPlaybackToLocal(AudioManager.STREAM_MUSIC)
+        if (!isRemotePlayback && appliedVolumeProvider == null) return
+        s.setPlaybackToLocal(AudioManager.STREAM_MUSIC)
+        appliedVolumeProvider = null
+        isRemotePlayback = false
       }
     } catch (_: Throwable) {
       // ignore if session already released
@@ -393,6 +433,11 @@ class AudiophilePlaybackService : Service() {
       release()
     }
     session = null
+    appliedVolumeProvider = null
+    isRemotePlayback = false
+    lastPublishedState = PlaybackStateCompat.STATE_NONE
+    lastPublishedPositionMs = 0L
+    lastPublishedRealtimeMs = 0L
   }
 
   private fun applyMetadata() {
@@ -415,6 +460,7 @@ class AudiophilePlaybackService : Service() {
       else -> PlaybackStateCompat.STATE_PAUSED
     }
     val speed = if (playing) 1f else 0f
+    val nowMs = SystemClock.elapsedRealtime()
     val ps = PlaybackStateCompat.Builder()
       .setActions(
         PlaybackStateCompat.ACTION_PLAY or
@@ -425,9 +471,12 @@ class AudiophilePlaybackService : Service() {
           PlaybackStateCompat.ACTION_SEEK_TO or
           PlaybackStateCompat.ACTION_STOP,
       )
-      .setState(state, positionMs, speed, SystemClock.elapsedRealtime())
+      .setState(state, positionMs, speed, nowMs)
       .build()
     session?.setPlaybackState(ps)
+    lastPublishedState = state
+    lastPublishedPositionMs = positionMs
+    lastPublishedRealtimeMs = nowMs
   }
 
   private fun loadArtwork(url: String) {
@@ -654,6 +703,7 @@ class AudiophilePlaybackService : Service() {
       }
     }
     playing = false
+    notifyPlaybackPaused()
     applyPlaybackState()
     renotify()
     releaseLocks()
@@ -810,6 +860,7 @@ class AudiophilePlaybackService : Service() {
     const val FOCUS_MODE_DUCK = "duck"
     const val FOCUS_MODE_PAUSE = "pause"
     const val FOCUS_MODE_IGNORE = "ignore"
+    private const val POSITION_DRIFT_RESYNC_MS = 2500L
 
     @Volatile
     var isServiceRunning: Boolean = false
@@ -822,6 +873,12 @@ class AudiophilePlaybackService : Service() {
 
     @Volatile
     var onTransport: ((action: String, value: Long?) -> Unit)? = null
+
+    @Volatile
+    var onServiceStarted: (() -> Unit)? = null
+
+    @Volatile
+    var onPlaybackPaused: (() -> Unit)? = null
 
     @Volatile
     var onServiceStopped: (() -> Unit)? = null
@@ -881,6 +938,22 @@ class AudiophilePlaybackService : Service() {
         svc.mainHandler.post { svc.abandonAudioFocus() }
       } else if (svc.playing) {
         svc.mainHandler.post { svc.requestAudioFocus() }
+      }
+    }
+
+    fun notifyServiceStarted() {
+      try {
+        onServiceStarted?.invoke()
+      } catch (_: Throwable) {
+        // ignore
+      }
+    }
+
+    fun notifyPlaybackPaused() {
+      try {
+        onPlaybackPaused?.invoke()
+      } catch (_: Throwable) {
+        // ignore
       }
     }
 
