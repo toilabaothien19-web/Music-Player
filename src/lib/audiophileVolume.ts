@@ -64,10 +64,13 @@ export interface MergeableDacInfo {
  * so stripped `listAudioDacs()` entries never wipe `hasVolumeControl`, `uacVersion`,
  * or per-DAC volume mode metadata.
  */
-export function mergeConnectedDacInfo<T extends MergeableDacInfo>(
+export function mergeConnectedDacInfo<
+  T extends MergeableDacInfo,
+  P extends MergeableDacInfo = T,
+>(
   detected: T | null,
-  previous: T | null,
-): T | null {
+  previous: P | null,
+): (T & MergeableDacInfo) | null {
   if (detected == null) return null;
   if (previous == null || previous.vidPid !== detected.vidPid) return detected;
   return {
