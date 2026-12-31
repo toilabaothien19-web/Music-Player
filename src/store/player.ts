@@ -999,6 +999,19 @@ export function localSourceFor(song: Song): string | undefined {
 }
 
 /**
+ * Classifies where `localSourceFor(song)` comes from so the Signal Path sheet
+ * shows "Cached (Local)" for server rolling cache instead of "Local file".
+ */
+export function localSourceKindFor(song: Song): 'local' | 'download' | 'cache' | null {
+  const uri = localSourceFor(song);
+  if (!uri) return null;
+  if (song.localUri && uri === song.localUri) return 'local';
+  const dl = downloadedUri(song);
+  if (dl && uri === dl) return 'download';
+  return 'cache';
+}
+
+/**
  * The cached copy (#180), when it is no worse than what a stream would bring
  * now: a copy made on mobile data at 128 kbps is not played over a Wi-Fi set
  * to the original. `always` is for when there is no stream to compare with.

@@ -49,6 +49,8 @@ pub const UAC2_CS_CUR: u8 = 0x01;
 pub const UAC2_CS_RANGE: u8 = 0x02;
 
 pub const UAC2_CS_SAM_FREQ_CONTROL: u8 = 0x01;
+pub const UAC2_CS_CLOCK_VALID_CONTROL: u8 = 0x02;
+pub const UAC2_CX_CLOCK_SELECTOR_CONTROL: u8 = 0x01;
 pub const UAC1_EP_SAMPLING_FREQ_CONTROL: u8 = 0x01;
 pub const UAC_FU_MUTE_CONTROL: u8 = 0x01;
 pub const UAC_FU_VOLUME_CONTROL: u8 = 0x02;
@@ -145,6 +147,21 @@ pub fn uac_volume_i16_to_db(raw: i16) -> f32 {
     (raw as f32) / 256.0
 }
 
+/// Clamps and rounds a signed Q8.8 UAC volume value to the hardware step resolution (`wRES`).
+pub fn quantize_uac_volume_i16(raw: i16, min_raw: i16, max_raw: i16, res_raw: u16) -> i16 {
+    if min_raw > max_raw {
+        return raw;
+    }
+    let clamped = raw.clamp(min_raw, max_raw);
+    if res_raw <= 1 {
+        return clamped;
+    }
+    let step = res_raw as i32;
+    let off = (clamped as i32) - (min_raw as i32);
+    let steps = (off + step / 2) / step;
+    (min_raw as i32 + steps * step).clamp(min_raw as i32, max_raw as i32) as i16
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -178,5 +195,38 @@ mod tests {
         }
         assert_eq!(db_to_uac_volume_i16(10.0), 0);
         assert_eq!(db_to_uac_volume_i16(-150.0), -127 * 256);
+    }
+
+    #[test]
+    fn quantize_uac_volume_respects_resolution_and_bounds() {
+        // 2.0 dB step (0x0200 = 512) over [-60 dB, 0 dB]
+        let min_raw = db_to_uac_volume_i16(-60.0);
+        let max_raw = 0;
+        let res_raw = 0x0200u16;
+        assert_eq!(
+            quantize_uac_volume_i16(db_to_uac_volume_i16(-20.7), min_raw, max_raw, res_raw),
+            db_to_uac_volume_i16(-20.0)
+        );
+        assert_eq!(
+            quantize_uac_volume_i16(db_to_uac_volume_i16(-21.2), min_raw, max_raw, res_raw),
+            db_to_uac_volume_i16(-22.0)
+        );
+        assert_eq!(
+            quantize_uac_volume_i16(db_to_uac_volume_i16(6.0), min_raw, max_raw, res_raw),
+            0
+        );
+        assert_eq!(
+            quantize_uac_volume_i16(db_to_uac_volume_i16(-90.0), min_raw, max_raw, res_raw),
+            min_raw
+        );
+        // Passthrough when res_raw <= 1
+        assert_eq!(
+            quantize_uac_volume_i16(-1234, min_raw, max_raw, 1),
+            -1234
+        );
+        assert_eq!(
+            quantize_uac_volume_i16(-1234, min_raw, max_raw, 0),
+            -1234
+        );
     }
 }

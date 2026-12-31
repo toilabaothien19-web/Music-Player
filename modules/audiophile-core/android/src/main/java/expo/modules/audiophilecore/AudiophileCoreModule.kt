@@ -367,6 +367,23 @@ class AudiophileCoreModule : Module() {
           }
         }
 
+        NativeAudioCore.hardwareVolumeAvailabilityListener = { available ->
+          usbManager?.setActiveHasVolumeControl(available)
+          if (!available &&
+            (currentVolumeControlMode == "auto" || currentVolumeControlMode == "dac_hardware")
+          ) {
+            if (currentDigitalVolumeDb >= -0.05 && currentHardwareVolumeDb < -0.05) {
+              val fallbackDig = currentHardwareVolumeDb.toDouble().coerceIn(-96.0, 0.0)
+              currentDigitalVolumeDb = if (fallbackDig > -0.01) 0.0 else fallbackDig
+              volumeController?.syncCurrentDb(currentDigitalVolumeDb.toFloat())
+            }
+            safeSendEvent(
+              "onHardwareVolumeChange",
+              mapOf("volumeDb" to currentDigitalVolumeDb, "isHardware" to false),
+            )
+          }
+        }
+
         NativeAudioCore.playbackStateListener = { playing, posMs, durMs, ended, playSeq ->
           volumeController?.onPlaybackChanged(playing)
           keepAliveManager?.onPlaybackState(playing)
@@ -450,6 +467,7 @@ class AudiophileCoreModule : Module() {
       NativeAudioCore.trackTransitionListener = null
       NativeAudioCore.playbackErrorListener = null
       NativeAudioCore.playbackThreadListener = null
+      NativeAudioCore.hardwareVolumeAvailabilityListener = null
       AudiophilePlaybackService.onTransport = null
       AudiophilePlaybackService.onServiceStopped = null
       try {

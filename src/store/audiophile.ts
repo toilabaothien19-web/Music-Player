@@ -750,9 +750,15 @@ export const useAudiophile = create<AudiophileState>((set, get) => ({
       try {
         eventsWired = true;
         audiophileNative.addListener<PlaybackStateEvent>('onPlaybackStateChange', (e) => {
+          if (e.isPlaying && !e.ended && get().lastError && !get().diagnostics.lastError) {
+            set({ lastError: '' });
+          }
           playbackBridgeHandlers.onState?.(e);
         });
         audiophileNative.addListener<TrackTransitionEvent>('onTrackTransition', (e) => {
+          if (get().lastError) {
+            set({ lastError: '' });
+          }
           playbackBridgeHandlers.onTransition?.(e);
         });
         audiophileNative.addListener<{ volumeDb: number; isHardware: boolean }>(
@@ -1491,7 +1497,25 @@ export const useAudiophile = create<AudiophileState>((set, get) => ({
     try {
       const signalPath = audiophileNative.getSignalPath();
       const diagnostics = audiophileNative.getDiagnostics();
-      set({ signalPath, diagnostics });
+      const cur = get();
+      const clearErr =
+        cur.lastError !== '' &&
+        signalPath.isPlaying &&
+        signalPath.formatNegotiationStatus === 'established' &&
+        !diagnostics.lastError;
+      const hwVolLost =
+        cur.connectedDac?.hasVolumeControl === true &&
+        signalPath.formatNegotiationStatus === 'established' &&
+        signalPath.outputMode.startsWith('USB EXCLUSIVE') &&
+        !signalPath.hasHardwareVolume;
+      set({
+        signalPath,
+        diagnostics,
+        ...(clearErr ? { lastError: '' } : {}),
+        ...(hwVolLost && cur.connectedDac
+          ? { connectedDac: { ...cur.connectedDac, hasVolumeControl: false } }
+          : {}),
+      });
     } catch {
       // ignore
     }

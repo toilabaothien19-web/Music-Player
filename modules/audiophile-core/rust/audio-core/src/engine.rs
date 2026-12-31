@@ -64,6 +64,7 @@ pub fn compute_bit_perfect_blockers(
     vol_mode: &str,
     source_rate: u32,
     source_bits: u8,
+    source_channels: u16,
     is_dsd: bool,
     neg: Option<&NegotiatedFormat>,
     system_mixer_bypassed: bool,
@@ -71,6 +72,7 @@ pub fn compute_bit_perfect_blockers(
     let mut blockers = Vec::new();
     let out_rate = neg.map(|n| n.sample_rate).unwrap_or(0);
     let out_bits = neg.map(|n| n.bit_depth).unwrap_or(0);
+    let out_channels = neg.map(|n| n.channels).unwrap_or(0);
 
     if !cfg.bit_perfect {
         let peq_active = cfg.peq_enabled && cfg.peq_filters.iter().any(|f| f.enabled);
@@ -129,6 +131,10 @@ pub fn compute_bit_perfect_blockers(
 
     if source_rate > 0 && out_rate > 0 && source_rate != out_rate {
         blockers.push("Resampling".to_string());
+    }
+
+    if !is_dsd && source_channels > 0 && out_channels > 0 && source_channels != out_channels {
+        blockers.push("Channel downmix".to_string());
     }
 
     // Padding 24-bit source into a 32-bit USB container is lossless (NOT a blocker);
@@ -787,7 +793,7 @@ impl AudioEngine {
         raw_descriptors: Vec<u8>,
         device_name: String,
     ) -> Result<String, String> {
-        let parsed = UsbExclusiveSink::probe_usb_descriptor(fd, &raw_descriptors)?;
+        let (parsed, initial_hw_vol_db) = UsbExclusiveSink::probe_usb_device(fd, &raw_descriptors)?;
         let tree = parsed.format_descriptor_tree();
         let uac_version = parsed.version.label().to_string();
         let has_volume_control = parsed.has_volume_control();
@@ -806,6 +812,7 @@ impl AudioEngine {
             "uacVersion": uac_version,
             "descriptorTree": tree,
             "hasVolumeControl": has_volume_control,
+            "initialHardwareVolumeDb": initial_hw_vol_db,
             "clockSourceId": parsed.primary_clock_source_id(),
         }))
         .map_err(|e| e.to_string())
@@ -1159,6 +1166,7 @@ impl AudioEngine {
                 let mut frames_played: u64 = 0;
                 let mut last_vol_db: f32 = -999.0;
                 let mut last_vol_mode = String::new();
+                let mut hw_vol_failure_reported = false;
                 let mut sink_paused = false;
                 let mut i32_buf: Vec<i32> = Vec::with_capacity(4096);
                 let mut last_notify_ms: u64 = 0;
@@ -1263,6 +1271,19 @@ impl AudioEngine {
                     if vol_sync_failed {
                         if let Ok(mut g) = engine_ref.lock() {
                             g.telemetry = sink_tel.clone();
+                            if is_usb_exclusive && !sink_tel.has_hardware_volume {
+                                if let Some(u) = g.usb_conn.as_mut() {
+                                    u.has_volume_control = false;
+                                }
+                            }
+                        }
+                        if is_usb_exclusive
+                            && !sink_tel.has_hardware_volume
+                            && !hw_vol_failure_reported
+                        {
+                            hw_vol_failure_reported = true;
+                            #[cfg(target_os = "android")]
+                            crate::jni_bridge::emit_hardware_volume_availability(false);
                         }
                     }
                     let has_hw_vol = if is_usb_exclusive {
@@ -2266,14 +2287,19 @@ impl AudioEngine {
             );
         }
 
+        let source_channels = track.map(|t| t.channels).unwrap_or(0);
         let mut active_dsp_list = Vec::new();
+        if (!bp && effective_dsp_cfg.digital_volume_db < -0.05)
+            || (bp
+                && volume_mapping_mode == "digital"
+                && effective_dsp_cfg.digital_volume_db < -0.05)
+        {
+            active_dsp_list.push(format!(
+                "Digital Volume ({:.1} dB)",
+                effective_dsp_cfg.digital_volume_db
+            ));
+        }
         if !bp {
-            if effective_dsp_cfg.digital_volume_db < -0.05 {
-                active_dsp_list.push(format!(
-                    "Digital Volume ({:.1} dB)",
-                    effective_dsp_cfg.digital_volume_db
-                ));
-            }
             if effective_dsp_cfg.digital_headroom_db < -0.05 {
                 active_dsp_list.push(format!(
                     "Digital Headroom ({:.1} dB)",
@@ -2357,6 +2383,7 @@ impl AudioEngine {
             &volume_mapping_mode,
             source_rate,
             source_bits,
+            source_channels,
             is_dsd_track,
             neg,
             system_mixer_bypassed,
@@ -2646,7 +2673,8 @@ mod play_seq_tests {
         let neg = usb_neg(96_000, 32, true);
         assert!(can_use_pure_integer_pcm(&cfg, "auto", 96_000, 2, false, &neg));
         assert!(!can_use_pure_integer_pcm(&cfg, "auto", 96_000, 1, false, &neg));
-        let blockers = compute_bit_perfect_blockers(&cfg, "auto", 96_000, 24, false, Some(&neg), true);
+        let blockers =
+            compute_bit_perfect_blockers(&cfg, "auto", 96_000, 24, 2, false, Some(&neg), true);
         assert!(blockers.is_empty(), "expected no blockers, got {blockers:?}");
     }
 
@@ -2672,7 +2700,8 @@ mod play_seq_tests {
         let neg = usb_neg(48_000, 16, false);
 
         assert!(!can_use_pure_integer_pcm(&cfg, "auto", 44_100, 2, false, &neg));
-        let blockers = compute_bit_perfect_blockers(&cfg, "auto", 44_100, 24, false, Some(&neg), false);
+        let blockers =
+            compute_bit_perfect_blockers(&cfg, "auto", 44_100, 24, 2, false, Some(&neg), false);
         for expected in [
             "EQ/DSP",
             "FIR Convolver",
@@ -2710,6 +2739,7 @@ mod play_seq_tests {
             "auto",
             96_000,
             24,
+            2,
             false,
             Some(&neg),
             neg.system_mixer_bypassed,
@@ -2727,7 +2757,8 @@ mod play_seq_tests {
         cfg.digital_volume_db = -6.0;
         let neg = usb_neg(96_000, 32, true);
         assert!(!can_use_pure_integer_pcm(&cfg, "digital", 96_000, 2, false, &neg));
-        let blockers = compute_bit_perfect_blockers(&cfg, "digital", 96_000, 24, false, Some(&neg), true);
+        let blockers =
+            compute_bit_perfect_blockers(&cfg, "digital", 96_000, 24, 2, false, Some(&neg), true);
         assert_eq!(blockers, vec!["Digital volume".to_string()]);
     }
 
@@ -2937,5 +2968,69 @@ mod play_seq_tests {
         // 1000 ms of DSD64 (2.8224 MHz) = 2_822_400 1-bit DSD frames, NOT 176_400 DoP frames.
         assert_eq!(frames_for_position_ms(1_000, true, 2_822_400, 176_400), 2_822_400);
         assert_eq!(frames_for_position_ms(1_000, false, 2_822_400, 176_400), 176_400);
+    }
+
+    #[test]
+    fn channel_downmix_blocker_flags_mismatch_and_allows_exact_match() {
+        let cfg = DspConfig::default(); // bit_perfect = true
+        let neg = usb_neg(96_000, 32, true); // 2 channels
+
+        let stereo = compute_bit_perfect_blockers(&cfg, "auto", 96_000, 24, 2, false, Some(&neg), true);
+        assert!(stereo.is_empty(), "2->2 must stay bit-perfect: {stereo:?}");
+
+        let surround = compute_bit_perfect_blockers(&cfg, "auto", 96_000, 24, 6, false, Some(&neg), true);
+        assert!(
+            surround.iter().any(|b| b == "Channel downmix"),
+            "6->2 must report Channel downmix blocker: {surround:?}"
+        );
+
+        let mono = compute_bit_perfect_blockers(&cfg, "auto", 96_000, 24, 1, false, Some(&neg), true);
+        assert!(
+            mono.iter().any(|b| b == "Channel downmix"),
+            "1->2 must report Channel downmix blocker: {mono:?}"
+        );
+    }
+
+    #[test]
+    fn signal_path_reports_digital_volume_dsp_status_when_bit_perfect_on() {
+        let eng = AudioEngine::new();
+        eng.set_bit_perfect(true);
+        eng.set_digital_volume_db(-24.0);
+        eng.set_output_mode(OutputMode::UsbExclusive);
+        if let Ok(mut g) = eng.inner.lock() {
+            g.usb_exclusive_cfg.volume_control_mode = "digital".to_string();
+            g.usb_conn = Some(UsbConnectionInfo {
+                fd: -1,
+                raw_descriptors: Vec::new(),
+                device_name: "MockDAC".to_string(),
+                descriptor_tree: String::new(),
+                uac_version: "UAC2 (2.0)".to_string(),
+                has_volume_control: true,
+            });
+            g.active_track = Some(TrackFormat {
+                uri: "file:///test.flac".to_string(),
+                kind: SourceKind::Pcm,
+                codec_name: "FLAC".to_string(),
+                sample_rate: 96_000,
+                bit_depth: 24,
+                channels: 2,
+                bitrate_kbps: 2800,
+                duration_ms: 180_000,
+                dsd_sample_rate: 0,
+                source_path_or_server: "file:///test.flac".to_string(),
+            });
+            g.negotiated = Some(usb_neg(96_000, 32, true));
+        }
+        let sp: serde_json::Value = serde_json::from_str(&eng.signal_path_json()).unwrap();
+        let dsp_status = sp["dspStatus"].as_str().unwrap_or("");
+        assert!(
+            dsp_status.contains("Digital Volume (-24.0 dB)"),
+            "expected Digital Volume in dspStatus, got: {dsp_status}"
+        );
+        assert!(
+            !dsp_status.contains("Requested"),
+            "must not claim Bit-Perfect Bypass (Requested) while attenuating digitally: {dsp_status}"
+        );
+        assert_eq!(sp["bitPerfectActive"], false);
     }
 }

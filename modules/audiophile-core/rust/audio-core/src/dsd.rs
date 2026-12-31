@@ -254,7 +254,7 @@ impl<R: Read + Seek> DsdReader<R> {
     pub fn seek_ms(&mut self, ms: u64) -> Result<(), String> {
         let clamped_ms = ms.min(self.info.duration_ms);
         let bit_pos = ((clamped_ms as u128) * (self.info.dsd_sample_rate as u128) / 1000) as u64;
-        let byte_pos = (bit_pos / 8).min(self.info.total_sample_bytes_per_ch);
+        let byte_pos = ((bit_pos / 8) & !3).min(self.info.total_sample_bytes_per_ch);
         let ch = self.info.channels as u64;
 
         match self.info.container {
@@ -662,5 +662,27 @@ mod tests {
                 "{label} DC gain expected ~0.5 (-6 dB), got {last_l}"
             );
         }
+    }
+
+    #[test]
+    fn seek_ms_aligns_byte_position_to_4_bytes() {
+        let dsf = build_minimal_dsf(0xAA, 0x55, 64);
+        let mut reader = DsdReader::open(Cursor::new(dsf)).expect("open dsf");
+        // Choose seek positions that produce non-multiple-of-4 raw byte offsets
+        for ms in [1u64, 3, 5, 7, 11, 13] {
+            let mut r = DsdReader::open(Cursor::new(build_minimal_dsf(0xAA, 0x55, 4096))).unwrap();
+            r.info.dsd_sample_rate = 2_822_400;
+            r.info.duration_ms = 200;
+            r.seek_ms(ms).expect("seek");
+            assert_eq!(
+                r.byte_pos_per_ch % 4,
+                0,
+                "ms={ms} produced unaligned byte_pos_per_ch={}",
+                r.byte_pos_per_ch
+            );
+        }
+        // Also verify seeking to 0 works cleanly on the small DSF fixture
+        reader.seek_ms(0).expect("seek 0");
+        assert_eq!(reader.byte_pos_per_ch, 0);
     }
 }
