@@ -37,6 +37,7 @@ import {
   SwitchList,
 } from '@/components/SettingsUI';
 import { useT } from '@/i18n';
+import { isDigitalVolumeBlockingBitPerfect } from '@/lib/audiophileVolume';
 import {
   AUTOEQ_APP_URL,
   fetchPresetText,
@@ -326,12 +327,16 @@ export default function AudioEngineSettings() {
 
   const usbModeAllowed = outputMode === 'usb_exclusive' || outputMode === 'auto';
   const fixedVolume = volumeControlMode === 'fixed_100';
-  const digitalVolBreaksBp =
-    bitPerfect &&
-    hardwareVolumeDb < -0.05 &&
-    (volumeControlMode === 'digital' ||
-      (!signalPath.hasHardwareVolume &&
-        (volumeControlMode === 'auto' || volumeControlMode === 'dac_hardware')));
+  const digitalVolBreaksBp = isDigitalVolumeBlockingBitPerfect({
+    bitPerfect,
+    connectedDac,
+    volumeControlMode,
+    hasHardwareVolume: signalPath.hasHardwareVolume,
+    hardwareVolumeDb,
+    digitalVolumeDb: signalPath.digitalVolumeDb,
+    isPlaying: signalPath.isPlaying,
+    bitPerfectBlockers: signalPath.bitPerfectBlockers,
+  });
   const bitPerfectLockDesc = bitPerfect ? t('Locked while Bit-Perfect mode is on') : undefined;
   const usbModeLockDesc = !usbModeAllowed ? t('Only applies to USB Exclusive / Auto') : undefined;
   const fixedVolumeDesc = fixedVolume ? t('Locked at 0.0 dB (Fixed 100%)') : undefined;

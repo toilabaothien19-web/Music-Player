@@ -13,8 +13,8 @@ import kotlin.math.roundToInt
  * Intercepts physical hardware volume buttons while audiophile playback is active
  * using `VolumeProviderCompat` attached to `AudiophilePlaybackService`'s active
  * `MediaSessionCompat` (with a fallback session only when the service is stopped),
- * mapping system volume (`0..100`) to USB DAC Hardware Volume (`-60..0 dB`) in fine
- * steps (`0.5`, `1.0`, `2.0 dB`) persisted per `VID:PID`.
+ * mapping system volume (`0%` = mute `-96 dB`, `1..100%` = linear `-60..0 dB`)
+ * in fine steps (`0.5`, `1.0`, `2.0 dB`) persisted per `VID:PID`.
  */
 class HardwareVolumeController(
   private val context: Context,
@@ -22,9 +22,14 @@ class HardwareVolumeController(
   private val usbManager: () -> UsbDacManager?,
   private val onVolumeChanged: (db: Float, isHardware: Boolean) -> Unit,
 ) {
+  private enum class AttachedTarget { NONE, SERVICE, FALLBACK }
+
   private val mainHandler = Handler(Looper.getMainLooper())
   private var fallbackSession: MediaSessionCompat? = null
   private var activeProvider: VolumeProviderCompat? = null
+  // Mutated only on Main Looper inside syncAttachmentOnMain / onServiceStarted / release.
+  private var attachedTarget: AttachedTarget = AttachedTarget.NONE
+  private val deferredDeactivateRunnable = Runnable { syncAttachmentOnMain() }
 
   @Volatile
   var enabled: Boolean = true
@@ -50,11 +55,17 @@ class HardwareVolumeController(
   fun configure(enabled: Boolean, stepDb: Float) {
     this.enabled = enabled
     this.stepDb = stepDb.coerceIn(0.5f, 4.0f)
+    if (!enabled) {
+      cancelPendingDeactivate()
+    }
     refreshState()
   }
 
   fun setVolumeControlMode(mode: String) {
     volumeControlModeVal = mode
+    if (mode == "fixed_100") {
+      cancelPendingDeactivate()
+    }
     refreshState()
   }
 
@@ -62,40 +73,71 @@ class HardwareVolumeController(
     outputModeVal = mode
     if (mode != "usb_exclusive" && mode != "auto") {
       usbPlaybackActive = false
-      AudiophilePlaybackService.setVolumeProvider(null)
+      cancelPendingDeactivate()
+      deactivate()
+      return
     }
     refreshState()
   }
 
   fun onPlaybackThread(tid: Int, isUsbExclusive: Boolean) {
-    usbPlaybackActive = isUsbExclusive && tid > 0
-    if (!usbPlaybackActive) {
-      AudiophilePlaybackService.setVolumeProvider(null)
+    val nextActive = isUsbExclusive && tid > 0
+    if (usbPlaybackActive == nextActive) return
+    usbPlaybackActive = nextActive
+    if (nextActive) {
+      cancelPendingDeactivate()
+      refreshState()
+    } else if (canKeepWarmForTransition()) {
+      scheduleDeferredDeactivate()
+    } else {
+      cancelPendingDeactivate()
+      deactivate()
     }
-    refreshState()
   }
 
   fun onDacConnectionChanged(connected: Boolean, initialDb: Float?) {
     if (!connected) {
       usbPlaybackActive = false
-      AudiophilePlaybackService.setVolumeProvider(null)
-    } else if (initialDb != null) {
+      cancelPendingDeactivate()
+      deactivate()
+      return
+    }
+    if (initialDb != null) {
       syncCurrentDb(initialDb)
     }
     refreshState()
   }
 
+  fun onServiceStarted() {
+    mainHandler.post {
+      try {
+        fallbackSession?.setPlaybackToLocal(AudioManager.STREAM_MUSIC)
+        fallbackSession?.isActive = false
+        if (attachedTarget == AttachedTarget.FALLBACK) {
+          attachedTarget = AttachedTarget.NONE
+        }
+        syncAttachmentOnMain()
+      } catch (_: Throwable) {
+        // ignore
+      }
+    }
+  }
+
   fun syncCurrentDb(db: Float) {
-    val clamped = db.coerceIn(-96f, 0f)
+    val clamped = db.coerceIn(MUTE_DB, 0f)
     currentDb = clamped
     val pct = dbToVolumePercent(clamped)
     updateProviderVolume(pct)
   }
 
   private fun updateProviderVolume(pct: Int) {
+    val targetPct = pct.coerceIn(0, 100)
     if (Looper.myLooper() == Looper.getMainLooper()) {
       try {
-        activeProvider?.currentVolume = pct
+        val provider = activeProvider
+        if (provider != null && provider.currentVolume != targetPct) {
+          provider.currentVolume = targetPct
+        }
       } catch (_: Throwable) {
         // ignore
       }
@@ -103,16 +145,47 @@ class HardwareVolumeController(
     }
     mainHandler.post {
       try {
-        activeProvider?.currentVolume = pct
+        val provider = activeProvider
+        if (provider != null && provider.currentVolume != targetPct) {
+          provider.currentVolume = targetPct
+        }
       } catch (_: Throwable) {
         // ignore
       }
     }
   }
 
-  fun onPlaybackChanged(playing: Boolean) {
+  fun onPlaybackChanged(playing: Boolean, immediate: Boolean = false) {
+    if (isPlaying == playing && !immediate) return
     isPlaying = playing
-    refreshState()
+    if (playing) {
+      cancelPendingDeactivate()
+      refreshState()
+    } else if (immediate) {
+      cancelPendingDeactivate()
+      deactivate()
+    } else if (canKeepWarmForTransition()) {
+      scheduleDeferredDeactivate()
+    } else {
+      cancelPendingDeactivate()
+      deactivate()
+    }
+  }
+
+  private fun canKeepWarmForTransition(): Boolean {
+    if (!enabled || volumeControlModeVal == "fixed_100") return false
+    if (outputModeVal != "usb_exclusive" && outputModeVal != "auto") return false
+    val mgr = usbManager()
+    return mgr?.isConnected() == true && mgr.activeVidPid() != null
+  }
+
+  private fun cancelPendingDeactivate() {
+    mainHandler.removeCallbacks(deferredDeactivateRunnable)
+  }
+
+  private fun scheduleDeferredDeactivate() {
+    mainHandler.removeCallbacks(deferredDeactivateRunnable)
+    mainHandler.postDelayed(deferredDeactivateRunnable, TRACK_TRANSITION_GRACE_MS)
   }
 
   private fun shouldUseHardware(): Boolean {
@@ -143,7 +216,7 @@ class HardwareVolumeController(
   }
 
   private fun applyVolumeDb(nextDb: Float) {
-    val raw = nextDb.coerceIn(-96f, 0f)
+    val raw = nextDb.coerceIn(MUTE_DB, 0f)
     val clamped = if (raw > -0.01f) 0f else raw
     currentDb = clamped
     val pct = dbToVolumePercent(clamped)
@@ -154,14 +227,19 @@ class HardwareVolumeController(
 
   private fun adjust(direction: Int) {
     if (direction == 0) return
-    val step = if (direction > 0) stepDb else -stepDb
-    applyVolumeDb(currentDb + step)
+    val targetDb = when {
+      direction > 0 && currentDb < -60f -> -60f
+      direction < 0 && currentDb <= -60f + 0.01f -> MUTE_DB
+      direction < 0 && currentDb > -60f && currentDb - stepDb < -60f -> -60f
+      direction > 0 -> currentDb + stepDb
+      else -> currentDb - stepDb
+    }
+    applyVolumeDb(targetDb)
   }
 
   private fun ensureProvider(): VolumeProviderCompat {
     val existing = activeProvider
     if (existing != null) {
-      existing.currentVolume = dbToVolumePercent(currentDb)
       return existing
     }
     val provider = object : VolumeProviderCompat(
@@ -174,63 +252,90 @@ class HardwareVolumeController(
       }
 
       override fun onSetVolumeTo(volume: Int) {
-        applyVolumeDb(volumePercentToDb(volume))
+        val targetPct = volume.coerceIn(0, 100)
+        val raw = volumePercentToDb(targetPct).coerceIn(MUTE_DB, 0f)
+        val clamped = if (raw > -0.01f) 0f else raw
+        currentDb = clamped
+        if (currentVolume != targetPct) {
+          updateProviderVolume(targetPct)
+        }
+        onVolumeChanged(clamped, shouldUseHardware())
       }
     }
     activeProvider = provider
     return provider
   }
 
-  fun activate() {
-    mainHandler.post {
-      try {
-        if (!shouldIntercept()) {
-          AudiophilePlaybackService.setVolumeProvider(null)
-          fallbackSession?.setPlaybackToLocal(AudioManager.STREAM_MUSIC)
-          fallbackSession?.isActive = false
-          return@post
+  private fun syncAttachmentOnMain() {
+    try {
+      if (!shouldIntercept()) {
+        if (attachedTarget == AttachedTarget.NONE && fallbackSession?.isActive != true) {
+          return
         }
-        val provider = ensureProvider()
-        if (AudiophilePlaybackService.isServiceRunning) {
-          AudiophilePlaybackService.setVolumeProvider(provider)
+        AudiophilePlaybackService.setVolumeProvider(null)
+        fallbackSession?.setPlaybackToLocal(AudioManager.STREAM_MUSIC)
+        fallbackSession?.isActive = false
+        attachedTarget = AttachedTarget.NONE
+        return
+      }
+      val provider = ensureProvider()
+      if (AudiophilePlaybackService.isServiceRunning) {
+        if (fallbackSession?.isActive == true || attachedTarget == AttachedTarget.FALLBACK) {
           fallbackSession?.setPlaybackToLocal(AudioManager.STREAM_MUSIC)
           fallbackSession?.isActive = false
-          return@post
+        }
+        if (attachedTarget == AttachedTarget.SERVICE &&
+          AudiophilePlaybackService.activeVolumeProvider === provider
+        ) {
+          return
         }
         AudiophilePlaybackService.setVolumeProvider(provider)
-        if (fallbackSession == null) {
-          val s = MediaSessionCompat(context.applicationContext, "ResonusExtendedVolumeSession")
-          s.setPlaybackToRemote(provider)
-          fallbackSession = s
-        } else {
-          fallbackSession?.setPlaybackToRemote(provider)
-        }
-        val state = PlaybackStateCompat.Builder()
-          .setActions(PlaybackStateCompat.ACTION_PLAY or PlaybackStateCompat.ACTION_PAUSE)
-          .setState(PlaybackStateCompat.STATE_PLAYING, 0L, 1.0f)
-          .build()
-        fallbackSession?.setPlaybackState(state)
-        fallbackSession?.isActive = true
-      } catch (_: Throwable) {
-        // Ignore if MediaSession cannot be created on restricted devices.
+        attachedTarget = AttachedTarget.SERVICE
+        return
       }
+      if (attachedTarget == AttachedTarget.FALLBACK && fallbackSession?.isActive == true) {
+        return
+      }
+      AudiophilePlaybackService.setVolumeProvider(provider)
+      val s = fallbackSession ?: MediaSessionCompat(
+        context.applicationContext,
+        "ResonusExtendedVolumeSession",
+      ).also { fallbackSession = it }
+      s.setPlaybackToRemote(provider)
+      val state = PlaybackStateCompat.Builder()
+        .setActions(PlaybackStateCompat.ACTION_PLAY or PlaybackStateCompat.ACTION_PAUSE)
+        .setState(PlaybackStateCompat.STATE_PLAYING, 0L, 1.0f)
+        .build()
+      s.setPlaybackState(state)
+      s.isActive = true
+      attachedTarget = AttachedTarget.FALLBACK
+    } catch (_: Throwable) {
+      // Ignore if MediaSession cannot be created on restricted devices.
+    }
+  }
+
+  fun activate() {
+    cancelPendingDeactivate()
+    if (Looper.myLooper() == Looper.getMainLooper()) {
+      syncAttachmentOnMain()
+    } else {
+      mainHandler.post { syncAttachmentOnMain() }
     }
   }
 
   fun deactivate() {
-    mainHandler.post {
-      try {
-        AudiophilePlaybackService.setVolumeProvider(null)
-        fallbackSession?.setPlaybackToLocal(AudioManager.STREAM_MUSIC)
-        fallbackSession?.isActive = false
-      } catch (_: Throwable) {
-        // ignore
-      }
+    cancelPendingDeactivate()
+    if (Looper.myLooper() == Looper.getMainLooper()) {
+      syncAttachmentOnMain()
+    } else {
+      mainHandler.post { syncAttachmentOnMain() }
     }
   }
 
   fun release() {
+    cancelPendingDeactivate()
     mainHandler.post {
+      cancelPendingDeactivate()
       try {
         AudiophilePlaybackService.setVolumeProvider(null)
         fallbackSession?.setPlaybackToLocal(AudioManager.STREAM_MUSIC)
@@ -239,20 +344,28 @@ class HardwareVolumeController(
       } catch (_: Throwable) {
         // ignore
       }
+      attachedTarget = AttachedTarget.NONE
       fallbackSession = null
       activeProvider = null
     }
   }
 
   companion object {
+    const val MUTE_DB = -96.0f
+    private const val MUTE_THRESHOLD_DB = -60.25f
+    private const val TRACK_TRANSITION_GRACE_MS = 500L
+
     fun dbToVolumePercent(db: Float): Int {
+      if (db <= MUTE_THRESHOLD_DB) return 0
       val clamped = db.coerceIn(-60f, 0f)
-      return (((clamped + 60f) / 60f) * 100f).roundToInt().coerceIn(0, 100)
+      return (1 + (((clamped + 60f) / 60f) * 99f).roundToInt()).coerceIn(1, 100)
     }
 
     fun volumePercentToDb(pct: Int): Float {
       val clamped = pct.coerceIn(0, 100)
-      return ((clamped / 100f) * 60f - 60f).coerceIn(-60f, 0f)
+      if (clamped == 0) return MUTE_DB
+      val ratio = (clamped - 1).toFloat() / 99f
+      return (-60f + ratio * 60f).coerceIn(-60f, 0f)
     }
   }
 }
