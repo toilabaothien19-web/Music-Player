@@ -1,19 +1,13 @@
-&lt;p align=&quot;center&quot;&gt;
-  &lt;img src=&quot;./assets/images/icon-transparent.png&quot; width=&quot;120&quot; alt=&quot;Resonus Extended icon&quot; /&gt;
-&lt;/p&gt;
 
-&lt;h1 align=&quot;center&quot;&gt;Resonus Extended&lt;/h1&gt;
 
-&lt;p align=&quot;center&quot;&gt;
-  A personal audiophile-focused fork of &lt;a href=&quot;https://github.com/juananzzz/resonus&quot;&gt;&lt;b&gt;Resonus&lt;/b&gt;&lt;/a&gt; for self-hosted music servers and local lossless files.
-&lt;/p&gt;
+# Resonus Extended
 
-&lt;p align=&quot;center&quot;&gt;
-  &lt;a href=&quot;https://www.navidrome.org&quot;&gt;&lt;img src=&quot;https://img.shields.io/badge/Navidrome-1F2A44?style=for-the-badge&quot; alt=&quot;Works with Navidrome&quot; /&gt;&lt;/a&gt;
-  &lt;a href=&quot;https://opensubsonic.netlify.app&quot;&gt;&lt;img src=&quot;https://img.shields.io/badge/OpenSubsonic-2E7D32?style=for-the-badge&quot; alt=&quot;Works with OpenSubsonic&quot; /&gt;&lt;/a&gt;
-  &lt;a href=&quot;https://jellyfin.org&quot;&gt;&lt;img src=&quot;https://img.shields.io/badge/Jellyfin-00A4DC?style=for-the-badge&quot; alt=&quot;Works with Jellyfin&quot; /&gt;&lt;/a&gt;
-  &lt;a href=&quot;https://ampache.org&quot;&gt;&lt;img src=&quot;https://img.shields.io/badge/Ampache-E8590C?style=for-the-badge&quot; alt=&quot;Works with Ampache&quot; /&gt;&lt;/a&gt;
-&lt;/p&gt;
+A personal audiophile-focused fork of **[Resonus](https://www.google.com/search?q=https%3A%2F%2Fgithub.com%2Fjuananzzz%2Fresonus)** for self-hosted music servers and local lossless files.
+
+[Works with Navidrome](https://www.google.com/search?q=https%3A%2F%2Fwww.navidrome.org)
+[Works with OpenSubsonic](https://www.google.com/search?q=https%3A%2F%2Fopensubsonic.netlify.app)
+[Works with Jellyfin](https://www.google.com/search?q=https%3A%2F%2Fjellyfin.org)
+[Works with Ampache](https://www.google.com/search?q=https%3A%2F%2Fampache.org)
 
 ## About This Fork
 
@@ -21,8 +15,8 @@
 
 > **No releases are published for this fork.**
 > If you are looking for ready-to-install APK or `.ipa` builds, download the official **Resonus** release directly from the upstream repository:
-> - **Official Resonus Releases:** [github.com/juananzzz/resonus/releases/latest](https://www.google.com/search?q=https%3A%2F%2Fgithub.com%2Fjuananzzz%2Fresonus%2Freleases%2Flatest)
-> - **Upstream Source Code:** [github.com/juananzzz/resonus](https://www.google.com/search?q=https%3A%2F%2Fgithub.com%2Fjuananzzz%2Fresonus)
+> - **Official Resonus Releases:** https://github.com/juananzzz/resonus/releases/latest
+> - **Upstream Source Code:** https://github.com/juananzzz/resonus
 
 ## What's Different from Original Resonus
 
