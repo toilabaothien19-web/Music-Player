@@ -231,7 +231,7 @@ export function SignalPathSheet({
     }
     if (song.url) return t('Direct URL stream');
     const host = serverHostLabel(auth?.serverUrl);
-    const kind = auth.serverType ? auth.serverType.toUpperCase() : 'SERVER';
+    const kind = auth?.serverType ? auth.serverType.toUpperCase() : 'SERVER';
     return `${kind} (${host})`;
   })();
 
