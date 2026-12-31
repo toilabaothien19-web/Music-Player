@@ -1,9 +1,11 @@
 /**
- * Compact live signal bar displayed on the Now Playing screen right above the SeekBar.
+ * Compact live signal bar and bottom USB DAC status pill for the Now Playing screen.
  *
- * Shows the actual output path & rate alongside the source file specs in real time
- * (e.g. `USB Exclusive (Bit-Perfect): 96 kHz 24-bit · File: FLAC 96 kHz 24-bit 2840 kbps`).
- * Tapping opens the vertical timeline Signal Path bottom sheet.
+ * - `AudioSignalBar`: single compact Salt Player–style line above the SeekBar
+ *   (e.g. `USB Exclusive · FLAC 24-bit · 48 kHz`); tapping opens `SignalPathSheet`.
+ * - `PlayerDacStatusPill`: compact bottom pill showing live USB DAC name, volume mode,
+ *   and dB level (`● FIIO QX13 · HW VOL · 0.0 dB` / `FIXED 100%` / `DIG VOL -20.0 dB`);
+ *   tapping opens `/settings/usb-exclusive`.
  */
 import { useEffect } from 'react';
 import { Pressable, Text, View } from 'react-native';
@@ -12,8 +14,8 @@ import { type Song } from '@/api/subsonic';
 import Icon from '@/components/Icon';
 import { useAudioRoute } from '@/hooks/useAudioRoute';
 import { useT } from '@/i18n';
-import { resolveTranscodeFormat, transcodeTarget, usbContainerFormat } from '@/lib/audioQuality';
-import { useAudiophile } from '@/store/audiophile';
+import { resolveTranscodeFormat, transcodeTarget } from '@/lib/audioQuality';
+import { dbToVolumePercent, useAudiophile } from '@/store/audiophile';
 import { useAuthStore } from '@/store/auth';
 import { useNetworkType } from '@/store/networkType';
 import { localSourceFor, usePlayerStore } from '@/store/player';
@@ -33,7 +35,7 @@ function routeShortTag(kind: string | undefined): string {
   return '';
 }
 
-function shortOutputLabel(mode: string, bitPerfectActive: boolean, routeTag: string): string {
+function shortOutputLabel(mode: string, routeTag: string): string {
   const upper = mode.toUpperCase();
   let base = 'Default';
   if (upper.includes('USB EXCLUSIVE')) base = 'USB Exclusive';
@@ -44,7 +46,6 @@ function shortOutputLabel(mode: string, bitPerfectActive: boolean, routeTag: str
   else if (upper.includes('AUDIOTRACK')) base = 'AudioTrack';
   else if (upper.includes('REMOTE')) base = 'Remote';
 
-  if (bitPerfectActive) return `${base} (Bit-Perfect)`;
   if (routeTag && !upper.includes('USB')) return `${base} (${routeTag})`;
   return base;
 }
@@ -96,19 +97,11 @@ export function AudioSignalBar({
   const srcBits = isAudiophile && signalPath.sourceBitDepth > 0
     ? signalPath.sourceBitDepth
     : (song.bitDepth ?? 0);
-  const srcBitrate = isAudiophile && signalPath.sourceBitrateKbps > 0
-    ? signalPath.sourceBitrateKbps
-    : (song.bitRate ?? 0);
-
-  const fileParts = [srcCodec];
-  if (srcRate > 0) fileParts.push(fmtKhz(srcRate));
-  if (srcBits > 0) fileParts.push(`${srcBits}-bit`);
-  if (srcBitrate > 0) fileParts.push(`${srcBitrate} kbps`);
-  const fileText = fileParts.join(' ');
 
   const routeTag = routeShortTag(audioRoute?.kind);
-  const outRate = isAudiophile ? signalPath.outputSampleRate : 0;
-  const outBits = isAudiophile ? signalPath.outputBitDepth : 0;
+  const outRate = isAudiophile && signalPath.outputSampleRate > 0
+    ? signalPath.outputSampleRate
+    : srcRate;
   const bitPerfectReal = isAudiophile && signalPath.bitPerfectActive;
   const resampledOrTranscoded =
     (isAudiophile && signalPath.resampled) || isTranscoded;
@@ -119,20 +112,11 @@ export function AudioSignalBar({
   } else if (!isAudiophile) {
     outLabel = routeTag ? `Default (${routeTag})` : 'Default Player';
   } else {
-    outLabel = shortOutputLabel(signalPath.outputMode, bitPerfectReal, routeTag);
+    outLabel = shortOutputLabel(signalPath.outputMode, routeTag);
   }
 
-  const outSpecParts: string[] = [];
-  if (outRate > 0 && !outLabel.includes('USB')) outSpecParts.push(fmtKhz(outRate));
-  const usbSpec =
-    isAudiophile && outLabel.includes('USB') && outRate > 0
-      ? usbContainerFormat(t, outRate, srcBits, outBits, bitPerfectReal)
-      : '';
-  const outText = usbSpec
-    ? `${outLabel}: ${usbSpec}`
-    : outSpecParts.length > 0
-      ? `${outLabel}: ${outSpecParts.join(' ')}`
-      : outLabel;
+  const codecPart = srcBits > 0 ? `${srcCodec} ${srcBits}-bit` : srcCodec;
+  const ratePart = outRate > 0 ? fmtKhz(outRate) : '';
 
   const dotColor = bitPerfectReal
     ? '#22C55E'
@@ -156,13 +140,97 @@ export function AudioSignalBar({
     >
       <View style={[styles.dot, { backgroundColor: dotColor }]} />
       <Text style={styles.text} numberOfLines={1} ellipsizeMode="tail">
-        <Text style={[styles.outText, bitPerfectReal && styles.outBitPerfect, resampledOrTranscoded && styles.outWarning]}>
-          {outText}
+        <Text
+          style={[
+            styles.outText,
+            bitPerfectReal && styles.outBitPerfect,
+            resampledOrTranscoded && styles.outWarning,
+          ]}
+        >
+          {outLabel}
         </Text>
-        <Text style={styles.sep}>{' · File: '}</Text>
-        <Text style={styles.fileText}>{fileText}</Text>
+        <Text style={styles.sep}>{' · '}</Text>
+        <Text style={styles.fileText}>{codecPart}</Text>
+        {ratePart ? (
+          <>
+            <Text style={styles.sep}>{' · '}</Text>
+            <Text style={styles.fileText}>{ratePart}</Text>
+          </>
+        ) : null}
       </Text>
       <Icon name="chevron-forward" size={14} color="#9CA3AF" />
+    </Pressable>
+  );
+}
+
+/**
+ * Salt Player–style compact USB DAC & active volume status pill at the bottom
+ * of the Now Playing screen. Updates instantly on foreground volume key presses.
+ */
+export function PlayerDacStatusPill({ onPress }: { onPress: () => void }) {
+  const t = useT();
+  const connectedDac = useAudiophile((s) => s.connectedDac);
+  const signalPath = useAudiophile((s) => s.signalPath);
+  const volumeControlMode = useAudiophile((s) => s.volumeControlMode);
+  const hardwareVolumeDb = useAudiophile((s) => s.hardwareVolumeDb);
+  const hwVolumeLocked = useAudiophile((s) => s.hwVolumeLocked);
+
+  const isUsbActive =
+    connectedDac != null ||
+    signalPath.outputMode.toUpperCase().includes('USB EXCLUSIVE');
+  if (!isUsbActive) return null;
+
+  const dacName = (
+    connectedDac?.productName ||
+    signalPath.outputDeviceName ||
+    t('USB Audio DAC')
+  ).toUpperCase();
+
+  const resolvedMode =
+    volumeControlMode === 'fixed_100'
+      ? 'fixed_100'
+      : signalPath.volumeMappingMode === 'digital' ||
+          volumeControlMode === 'digital' ||
+          (!signalPath.hasHardwareVolume && !connectedDac?.hasVolumeControl)
+        ? 'digital'
+        : 'hardware_dac';
+
+  const dbVal =
+    resolvedMode === 'fixed_100'
+      ? 0
+      : resolvedMode === 'digital'
+        ? (signalPath.digitalVolumeDb ?? hardwareVolumeDb)
+        : hardwareVolumeDb;
+  const pct = dbToVolumePercent(dbVal);
+  const dbText = pct === 0 && resolvedMode !== 'fixed_100' ? 'MUTE' : `${dbVal.toFixed(1)} dB`;
+  const summary =
+    resolvedMode === 'fixed_100'
+      ? `${dacName} · FIXED 100%`
+      : `${dacName} · ${resolvedMode === 'digital' ? 'DIG VOL' : 'HW VOL'} · ${dbText}`;
+
+  return (
+    <Pressable
+      onPress={onPress}
+      hitSlop={6}
+      accessibilityRole="button"
+      accessibilityLabel={t('USB Exclusive Mode')}
+      style={({ pressed }) => [
+        styles.dacPill,
+        hwVolumeLocked && styles.dacPillWarn,
+        pressed && { opacity: 0.72 },
+      ]}
+    >
+      <View style={[styles.dot, { backgroundColor: hwVolumeLocked ? '#F59E0B' : '#22C55E' }]} />
+      {hwVolumeLocked ? (
+        <Icon name="lock-closed-outline" size={11} color="#FBBF24" />
+      ) : null}
+      <Text
+        style={[styles.dacPillText, hwVolumeLocked && styles.outWarning]}
+        numberOfLines={1}
+        ellipsizeMode="middle"
+      >
+        {summary}
+      </Text>
     </Pressable>
   );
 }
@@ -217,5 +285,31 @@ const styles = themed((colors) => ({
   fileText: {
     color: colors.textSecondary,
     fontWeight: '400',
+  },
+  dacPill: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    alignSelf: 'center',
+    gap: 6,
+    maxWidth: '100%',
+    marginTop: spacing.sm + 2,
+    paddingHorizontal: spacing.sm + 4,
+    paddingVertical: 5,
+    borderRadius: radius.pill,
+    backgroundColor: 'rgba(255,255,255,0.07)',
+    borderWidth: 0.5,
+    borderColor: 'rgba(255,255,255,0.12)',
+  },
+  dacPillWarn: {
+    backgroundColor: 'rgba(245,158,11,0.14)',
+    borderColor: 'rgba(245,158,11,0.4)',
+  },
+  dacPillText: {
+    flexShrink: 1,
+    color: '#D1D5DB',
+    fontSize: 11,
+    fontWeight: '600',
+    letterSpacing: 0.3,
+    fontVariant: ['tabular-nums'],
   },
 }));

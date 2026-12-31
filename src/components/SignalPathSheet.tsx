@@ -1,17 +1,19 @@
 /**
- * Salt Player + UAPP inspired vertical timeline bottom sheet displaying the real-time
- * audio signal path: Source Audio Information → Audio Core & DSP → Digital Signal Output.
+ * Salt Player–inspired borderless 6-stage vertical timeline bottom sheet displaying
+ * the live audio signal path:
+ * 1. Source → 2. Resonus Core → 3. Playback Stream → 4. Sample rate conversion → 5. DSP → 6. Output.
  */
 import { useRouter } from 'expo-router';
-import { useEffect, useState } from 'react';
+import { type ComponentProps, type ReactNode, useEffect, useState } from 'react';
 import { Pressable, ScrollView, Text, View } from 'react-native';
 
 import { type Song } from '@/api/subsonic';
 import Icon from '@/components/Icon';
 import { SheetModal } from '@/components/SheetModal';
+import { UsbVolumeHud } from '@/components/UsbVolumeHud';
 import { useAudioRoute } from '@/hooks/useAudioRoute';
 import { type TFunction, useT } from '@/i18n';
-import { resolveTranscodeFormat, transcodeTarget, usbContainerFormat } from '@/lib/audioQuality';
+import { resolveTranscodeFormat, transcodeTarget } from '@/lib/audioQuality';
 import { routeLook } from '@/lib/audioRouteTypes';
 import { dbToVolumePercent, useAudiophile } from '@/store/audiophile';
 import { useAuthStore } from '@/store/auth';
@@ -84,6 +86,48 @@ function TimelineRow({
   );
 }
 
+function StageBlock({
+  icon,
+  title,
+  tone = 'neutral',
+  lineColor,
+  isLast = false,
+  children,
+}: {
+  icon: ComponentProps<typeof Icon>['name'];
+  title: string;
+  tone?: 'neutral' | 'green' | 'amber';
+  lineColor: string;
+  isLast?: boolean;
+  children: ReactNode;
+}) {
+  const iconColor = tone === 'green' ? '#4ADE80' : tone === 'amber' ? '#FBBF24' : '#E5E7EB';
+  return (
+    <View style={styles.stageRow}>
+      <View style={styles.rail}>
+        <View
+          style={[
+            styles.node,
+            tone === 'green'
+              ? styles.nodeGreen
+              : tone === 'amber'
+                ? styles.nodeAmber
+                : styles.nodeNeutral,
+          ]}
+        >
+          <Icon name={icon} size={15} color={iconColor} />
+        </View>
+        {!isLast ? <View style={[styles.connector, { backgroundColor: lineColor }]} /> : null}
+      </View>
+      <View style={[styles.stageBody, isLast && { paddingBottom: spacing.sm }]}>
+        <Text style={styles.stageTitle}>{title}</Text>
+        <View style={styles.stageRows}>{children}</View>
+        {!isLast ? <View style={styles.stageDivider} /> : null}
+      </View>
+    </View>
+  );
+}
+
 export function SignalPathSheet({
   visible,
   song,
@@ -105,8 +149,12 @@ export function SignalPathSheet({
   const diagnostics = useAudiophile((s) => s.diagnostics);
   const connectedDac = useAudiophile((s) => s.connectedDac);
   const hardwareVolumeDb = useAudiophile((s) => s.hardwareVolumeDb);
+  const hwVolumeLocked = useAudiophile((s) => s.hwVolumeLocked);
+  const peqPreampDb = useAudiophile((s) => s.peqPreampDb);
+  const peqEnabled = useAudiophile((s) => s.peqEnabled);
   const refreshTelemetry = useAudiophile((s) => s.refreshTelemetry);
   const copyDiagnosticsLog = useAudiophile((s) => s.copyDiagnosticsLog);
+  const setSignalSheetMounted = useAudiophile((s) => s.setSignalSheetMounted);
 
   const auth = useAuthStore((s) => s.auth);
   const audioRoute = useAudioRoute();
@@ -120,10 +168,14 @@ export function SignalPathSheet({
 
   useEffect(() => {
     if (!visible) return;
+    setSignalSheetMounted(true);
     refreshTelemetry();
     const timer = setInterval(refreshTelemetry, 1000);
-    return () => clearInterval(timer);
-  }, [visible, refreshTelemetry]);
+    return () => {
+      clearInterval(timer);
+      setSignalSheetMounted(false);
+    };
+  }, [visible, refreshTelemetry, setSignalSheetMounted]);
 
   const isAudiophile = playbackEngine === 'audiophile';
   const isRemote = playbackEngine === 'remote';
@@ -179,7 +231,7 @@ export function SignalPathSheet({
     }
     if (song.url) return t('Direct URL stream');
     const host = serverHostLabel(auth?.serverUrl);
-    const kind = auth?.serverType ? auth.serverType.toUpperCase() : 'SERVER';
+    const kind = auth.serverType ? auth.serverType.toUpperCase() : 'SERVER';
     return `${kind} (${host})`;
   })();
 
@@ -199,14 +251,12 @@ export function SignalPathSheet({
     isAudiophile && signalPath.outputMode.toUpperCase().includes('USB HAL');
 
   const sessionLabel = isUsbExclusiveActive
-    ? t('USB Exclusive FD (usbdevfs)')
+    ? 'USB Exclusive'
     : isAudiophile
-      ? signalPath.audioSessionId > 0
-        ? `#${signalPath.audioSessionId}`
-        : t('Native direct stream')
+      ? signalPath.outputMode
       : (() => {
           const sid = activeDefaultAudioSessionId();
-          return sid ? `#${sid}` : '—';
+          return sid ? `#${sid}` : t('Default Android Player');
         })();
 
   const look = audioRoute ? routeLook(audioRoute.kind) : null;
@@ -222,11 +272,16 @@ export function SignalPathSheet({
     return t('Phone speaker');
   })();
 
+  const uacTag = connectedDac?.uacVersion || signalPath.uacVersion || diagnostics.uacVersion;
   const outputModeLabel = isRemote
     ? 'REMOTE RENDERER'
-    : isAudiophile
-      ? signalPath.outputMode
-      : 'DEFAULT ANDROID PLAYER';
+    : isUsbExclusiveActive
+      ? uacTag
+        ? `USB Exclusive (${uacTag})`
+        : 'USB Exclusive'
+      : isAudiophile
+        ? signalPath.outputMode
+        : 'DEFAULT ANDROID PLAYER';
 
   const outputIconName: 'headset-outline' | 'bluetooth' | 'volume-high-outline' =
     isUsbExclusiveActive || (isUsbHalActive && signalPath.systemMixerBypassed)
@@ -236,16 +291,10 @@ export function SignalPathSheet({
         : 'volume-high-outline';
 
   const lineColor = bitPerfectReal
-    ? 'rgba(34,197,94,0.55)'
+    ? 'rgba(34,197,94,0.45)'
     : isWarning
-      ? 'rgba(245,158,11,0.45)'
-      : 'rgba(255,255,255,0.16)';
-
-  const nodeToneStyle = bitPerfectReal
-    ? styles.nodeGreen
-    : isWarning
-      ? styles.nodeAmber
-      : styles.nodeNeutral;
+      ? 'rgba(245,158,11,0.4)'
+      : 'rgba(255,255,255,0.14)';
 
   const badgeLabel = bitPerfectReal
     ? t('Bit-Perfect')
@@ -274,6 +323,11 @@ export function SignalPathSheet({
           : hardwareVolumeDb;
   const volPct = dbToVolumePercent(volDb);
 
+  const readbackDb =
+    typeof signalPath.hardwareVolumeReadbackDb === 'number'
+      ? signalPath.hardwareVolumeReadbackDb
+      : null;
+
   const dspList = isAudiophile ? (signalPath.activeDspList ?? []) : [];
   const blockers = isAudiophile ? (signalPath.bitPerfectBlockers ?? []) : [];
 
@@ -294,57 +348,57 @@ export function SignalPathSheet({
   const negStatusAccent: 'green' | 'amber' | undefined =
     negStatus === 'established' ? 'green' : negStatus === 'fallback' ? 'amber' : undefined;
 
-  const rateMatchInfo: { text: string; accent?: 'green' | 'amber' } = (() => {
-    if (!isAudiophile || srcRate <= 0 || outRate <= 0) {
-      return { text: '—' };
-    }
-    if (srcRate === outRate) {
-      return {
-        text: t('Matched: {rate} Hz', { rate: outRate.toLocaleString() }),
-        accent: 'green',
-      };
-    }
-    return {
-      text: t('Resampled: {src} Hz → {out} Hz', {
-        src: srcRate.toLocaleString(),
-        out: outRate.toLocaleString(),
-      }),
-      accent: 'amber',
-    };
+  const srcRateSummary = (() => {
+    if (!isAudiophile || srcRate <= 0 || outRate <= 0) return '—';
+    const srcK = Number.isInteger(srcRate / 1000) ? srcRate / 1000 : (srcRate / 1000).toFixed(1);
+    const outK = Number.isInteger(outRate / 1000) ? outRate / 1000 : (outRate / 1000).toFixed(1);
+    return `${srcK} kHz → ${outK} kHz`;
   })();
-
-  const bitMatchInfo: { text: string; accent?: 'green' | 'amber' } = (() => {
-    if (!isAudiophile) return { text: '—' };
+  const bitDepthArrow = (() => {
+    if (!isAudiophile) return '—';
     if (signalPath.isRawDsd || signalPath.decodingPrecision === '1-bit DSD') {
-      return { text: t('Direct DSD'), accent: 'green' };
+      return t('Direct DSD');
     }
-    if (srcBits <= 0 || outBits <= 0) return { text: '—' };
-    if (outBits > srcBits) {
-      return {
-        text: t('Container padded: {src}-bit source / {dac}-bit DAC', {
-          src: srcBits,
-          dac: outBits,
-        }),
-        accent: 'green',
-      };
+    if (srcBits <= 0 || outBits <= 0) return '—';
+    return `${srcBits} bits → ${outBits} bits`;
+  })();
+  const interpolationLabel =
+    !isAudiophile || bitPerfectReal || srcRate === outRate || srcRate <= 0 || outRate <= 0
+      ? '—'
+      : t('Sinc resampler');
+  const dacEndpointLabel =
+    !isAudiophile || outBits <= 0
+      ? '—'
+      : signalPath.isRawDsd || signalPath.decodingPrecision === '1-bit DSD'
+        ? t('Direct DSD')
+        : `${outBits}-bit PCM`;
+
+  const gainLabel =
+    !isAudiophile || bitPerfectReal || !peqEnabled || Math.abs(peqPreampDb) < 0.05
+      ? '0.0 dB'
+      : `${peqPreampDb > 0 ? '+' : ''}${peqPreampDb.toFixed(1)} dB`;
+
+  const volumeReadout = (() => {
+    if (!isAudiophile) return t('Managed by Android mixer');
+    const base =
+      volMapMode === 'fixed_100'
+        ? `Current 100, max 100, 0.0 dB (${t('Fixed 100%')})`
+        : `Current ${volPct}, max 100, ${volDb.toFixed(1)} dB`;
+    if (volMapMode === 'hardware_dac' && hwVolumeLocked) {
+      return `${base} · ${t('Locked at 0.0 dB')}`;
     }
-    if (outBits === srcBits) {
-      return { text: t('Matched: {bits}-bit', { bits: outBits }), accent: 'green' };
+    if (volMapMode === 'hardware_dac' && readbackDb !== null) {
+      return `${base} · ${t('Readback')} ${readbackDb.toFixed(1)} dB`;
     }
-    return {
-      text: t('Truncated: {src}-bit → {dac}-bit', { src: srcBits, dac: outBits }),
-      accent: 'amber',
-    };
+    return base;
   })();
 
-  const dacFormatLabel =
-    isAudiophile && outRate > 0 && outBits > 0
-      ? t('{rate} Hz · {ch} ch · {bits}-bit', {
-          rate: outRate.toLocaleString(),
-          ch: outChannels,
-          bits: outBits,
-        })
-      : '—';
+  const urbErrors = signalPath.urbErrors ?? diagnostics.urbErrors ?? 0;
+  const underruns = signalPath.underruns ?? diagnostics.underruns ?? 0;
+  const transferStable = urbErrors === 0 && underruns === 0;
+  const transferLabel = isUsbExclusiveActive
+    ? `${transferStable ? t('Stable') : t('Degraded')} · ${urbErrors} URB / ${underruns} underrun`
+    : '—';
 
   const mixerBypassed = isAudiophile && !!signalPath.systemMixerBypassed;
   const systemVolumeText = !isAudiophile
@@ -359,338 +413,318 @@ export function SignalPathSheet({
           ? `${t('Mapped to DAC hardware volume')} · ${volPct} / 100 · ${volDb.toFixed(1)} dB`
           : `${t('Digital volume')} · ${volPct} / 100 · ${volDb.toFixed(1)} dB`;
 
+  const mainTone: 'neutral' | 'green' | 'amber' = bitPerfectReal
+    ? 'green'
+    : isWarning
+      ? 'amber'
+      : 'neutral';
+
   return (
     <SheetModal
       visible={visible}
       onClosed={onClose}
       panEnabled={atTop}
       maxSheetHeight="88%"
+      overSheet={() => <UsbVolumeHud inModal />}
     >
       {(close) => (
         <>
           <View style={styles.header}>
-        <View style={styles.headerTitles}>
-          <Text style={styles.title} numberOfLines={1}>{t('Audio signal path')}</Text>
-          <Text style={styles.subtitle} numberOfLines={1}>
-            {song.title}
-          </Text>
-        </View>
-        <View
-          style={[
-            styles.statusBadge,
-            bitPerfectReal && styles.statusBadgeGreen,
-            isWarning && styles.statusBadgeAmber,
-          ]}
-        >
-          <Text
-            numberOfLines={1}
-            style={[
-              styles.statusBadgeText,
-              bitPerfectReal && styles.accentGreen,
-              isWarning && styles.accentAmber,
-            ]}
-          >
-            {badgeLabel}
-          </Text>
-        </View>
-      </View>
-
-      <ScrollView
-        showsVerticalScrollIndicator={false}
-        onScroll={(e) => setAtTop(e.nativeEvent.contentOffset.y <= 4)}
-        scrollEventThrottle={16}
-        contentContainerStyle={styles.scrollContent}
-      >
-        {/* Stage 1: Source Audio Information */}
-        <View style={styles.stageRow}>
-          <View style={styles.rail}>
-            <View style={[styles.node, styles.nodeNeutral]}>
-              <Icon name="musical-notes-outline" size={18} color="#E5E7EB" />
+            <View style={styles.headerTitles}>
+              <Text style={styles.title} numberOfLines={1}>{t('Audio signal path')}</Text>
+              <Text style={styles.subtitle} numberOfLines={1}>
+                {song.title}
+              </Text>
             </View>
-            <View style={[styles.connector, { backgroundColor: lineColor }]} />
-          </View>
-          <View style={styles.card}>
-            <Text style={styles.cardTitle}>{t('Source audio information')}</Text>
-            <TimelineRow label={t('Source')} value={sourceLocation} />
-            <TimelineRow
-              label={t('Stream mode')}
-              value={streamModeBadge}
-              accent={isTranscoded ? 'amber' : 'green'}
-            />
-            <TimelineRow label={t('Codec')} value={srcCodec} />
-            <TimelineRow label={t('Sample rate')} value={fmtHz(srcRate)} />
-            <TimelineRow label={t('Bit depth')} value={srcBits > 0 ? `${srcBits}-bit` : '—'} />
-            <TimelineRow
-              label={t('Bitrate')}
-              value={srcBitrate > 0 ? `${srcBitrate} kbps` : '—'}
-            />
-            <TimelineRow
-              label={t('Channels')}
-              value={t('{n} Channels', { n: srcChannels })}
-            />
-          </View>
-        </View>
-
-        {/* Stage 2: Audio Core & DSP */}
-        <View style={styles.stageRow}>
-          <View style={styles.rail}>
-            <View style={[styles.node, nodeToneStyle]}>
-              <Icon
-                name="disc-outline"
-                size={18}
-                color={bitPerfectReal ? '#4ADE80' : isWarning ? '#FBBF24' : '#E5E7EB'}
-              />
-            </View>
-            <View style={[styles.connector, { backgroundColor: lineColor }]} />
-          </View>
-          <View style={styles.card}>
-            <Text style={styles.cardTitle}>{t('Audio core & DSP')}</Text>
-            <TimelineRow
-              label={t('Engine')}
-              value={
-                isAudiophile
-                  ? t('Rust Audio Core')
-                  : isRemote
-                    ? t('Remote Renderer')
-                    : t('Default Android Player')
-              }
-              accent={isAudiophile ? 'green' : undefined}
-            />
-            <TimelineRow
-              label={t('Decoding precision')}
-              value={decodingPrecisionLabel}
-              accent={
-                isAudiophile &&
-                (signalPath.decodingPrecision === 'Integer PCM' ||
-                  signalPath.decodingPrecision === '1-bit DSD')
-                  ? 'green'
-                  : undefined
-              }
-            />
-            <TimelineRow
-              label={t('Bit-Perfect requirements')}
-              value={
-                !isAudiophile
-                  ? t('Inactive')
-                  : bitPerfectReal
-                    ? t('Active (100% bypassed)')
-                    : t('Inactive')
-              }
-              accent={bitPerfectReal ? 'green' : isAudiophile ? 'amber' : undefined}
-            />
-            {isAudiophile && !bitPerfectReal && blockers.length > 0 ? (
-              <View style={styles.pillWrap}>
-                {blockers.map((item) => (
-                  <View key={item} style={[styles.dspPill, styles.blockerPill]}>
-                    <Text style={[styles.dspPillText, styles.accentAmber]}>
-                      {localizeBlocker(t, item)}
-                    </Text>
-                  </View>
-                ))}
-              </View>
-            ) : null}
-            <TimelineRow
-              label={t('DSP mode')}
-              value={
-                !isAudiophile
-                  ? t('System / Default pipeline')
-                  : bitPerfectReal
-                    ? t('Bit-Perfect Bypass')
-                    : dspList.length > 0
-                      ? dspList.join(' · ')
-                      : signalPath.dspStatus
-              }
-              accent={bitPerfectReal ? 'green' : isWarning ? 'amber' : undefined}
-            />
-            {isAudiophile && dspList.length > 0 ? (
-              <View style={styles.pillWrap}>
-                {dspList.map((item) => (
-                  <View key={item} style={styles.dspPill}>
-                    <Text style={styles.dspPillText}>{item}</Text>
-                  </View>
-                ))}
-              </View>
-            ) : null}
-            <TimelineRow label={t('Audio session')} value={sessionLabel} />
-          </View>
-        </View>
-
-        {/* Stage 3: Format Negotiation */}
-        <View style={styles.stageRow}>
-          <View style={styles.rail}>
             <View
               style={[
-                styles.node,
-                negStatus === 'established' && !isWarning
-                  ? styles.nodeGreen
-                  : negStatus === 'fallback' || isWarning
-                    ? styles.nodeAmber
-                    : styles.nodeNeutral,
+                styles.statusBadge,
+                bitPerfectReal && styles.statusBadgeGreen,
+                isWarning && styles.statusBadgeAmber,
               ]}
             >
-              <Icon
-                name="swap-horizontal-outline"
-                size={18}
-                color={
-                  negStatus === 'established' && !isWarning
-                    ? '#4ADE80'
-                    : negStatus === 'fallback' || isWarning
-                      ? '#FBBF24'
-                      : '#E5E7EB'
+              <Text
+                numberOfLines={1}
+                style={[
+                  styles.statusBadgeText,
+                  bitPerfectReal && styles.accentGreen,
+                  isWarning && styles.accentAmber,
+                ]}
+              >
+                {badgeLabel}
+              </Text>
+            </View>
+          </View>
+
+          <ScrollView
+            showsVerticalScrollIndicator={false}
+            onScroll={(e) => setAtTop(e.nativeEvent.contentOffset.y <= 4)}
+            scrollEventThrottle={16}
+            contentContainerStyle={styles.scrollContent}
+          >
+            {/* 1. Source */}
+            <StageBlock
+              icon="musical-notes-outline"
+              title={t('Source')}
+              tone="neutral"
+              lineColor={lineColor}
+            >
+              <TimelineRow label={t('Source')} value={sourceLocation} />
+              <TimelineRow
+                label={t('Stream mode')}
+                value={streamModeBadge}
+                accent={isTranscoded ? 'amber' : 'green'}
+              />
+              <TimelineRow label={t('Codec')} value={srcCodec} />
+              <TimelineRow label={t('Sample rate')} value={fmtHz(srcRate)} />
+              <TimelineRow label={t('Bit depth')} value={srcBits > 0 ? `${srcBits}-bit` : '—'} />
+              <TimelineRow label={t('Bitrate')} value={srcBitrate > 0 ? `${srcBitrate} kbps` : '—'} />
+              <TimelineRow label={t('Channels')} value={t('{n} ch', { n: srcChannels })} />
+            </StageBlock>
+
+            {/* 2. Resonus Core */}
+            <StageBlock
+              icon="disc-outline"
+              title="Resonus Core"
+              tone={mainTone}
+              lineColor={lineColor}
+            >
+              <TimelineRow
+                label={t('Decoder')}
+                value={
+                  isAudiophile
+                    ? t('Rust Audio Core')
+                    : isRemote
+                      ? t('Remote Renderer')
+                      : t('Default Android Player')
+                }
+                accent={isAudiophile ? 'green' : undefined}
+              />
+              <TimelineRow label={t('Audio session')} value={sessionLabel} />
+              <TimelineRow
+                label={t('Decoding precision')}
+                value={decodingPrecisionLabel}
+                accent={
+                  isAudiophile &&
+                  (signalPath.decodingPrecision === 'Integer PCM' ||
+                    signalPath.decodingPrecision === '1-bit DSD')
+                    ? 'green'
+                    : undefined
                 }
               />
-            </View>
-            <View style={[styles.connector, { backgroundColor: lineColor }]} />
-          </View>
-          <View style={styles.card}>
-            <Text style={styles.cardTitle}>{t('Format negotiation')}</Text>
-            <TimelineRow
-              label={t('Status')}
-              value={negStatusLabel}
-              accent={negStatusAccent}
-            />
-            <TimelineRow
-              label={t('Sample rate match')}
-              value={rateMatchInfo.text}
-              accent={rateMatchInfo.accent}
-            />
-            <TimelineRow
-              label={t('Bit depth match')}
-              value={bitMatchInfo.text}
-              accent={bitMatchInfo.accent}
-            />
-            <TimelineRow
-              label={t('DAC format')}
-              value={dacFormatLabel}
-              accent={bitPerfectReal ? 'green' : undefined}
-            />
-          </View>
-        </View>
+            </StageBlock>
 
-        {/* Stage 4: Digital Signal Output */}
-        <View style={styles.stageRow}>
-          <View style={styles.rail}>
-            <View style={[styles.node, nodeToneStyle]}>
-              <Icon
-                name={outputIconName}
-                size={18}
-                color={bitPerfectReal ? '#4ADE80' : isWarning ? '#FBBF24' : '#E5E7EB'}
-              />
-            </View>
-          </View>
-          <View style={[styles.card, { marginBottom: spacing.md }]}>
-            <Text style={styles.cardTitle}>{t('Digital signal output')}</Text>
-            <TimelineRow
-              label={t('Audio output mode')}
-              value={outputModeLabel}
-              accent={bitPerfectReal ? 'green' : undefined}
-            />
-            <TimelineRow label={t('Output device')} value={outputDeviceName} />
-            {isPassiveAnalogAdapter && !isAudiophile ? (
-              <TimelineRow
-                label={t('USB DAC')}
-                value={t('Passive analog adapter (no USB DAC chip)')}
-                accent="amber"
-              />
-            ) : null}
-            <TimelineRow
-              label={t('System mixer')}
-              value={mixerBypassed ? t('Bypassed') : t('Android mixer')}
-              accent={mixerBypassed ? 'green' : 'amber'}
-            />
-            <TimelineRow
-              label={t('System volume')}
-              value={systemVolumeText}
-              accent={isAudiophile && volMapMode !== 'digital' ? 'green' : undefined}
-            />
-            <TimelineRow
-              label={t('Output format')}
-              value={
-                isAudiophile && outRate > 0
-                  ? usbContainerFormat(
-                      t,
-                      outRate,
-                      srcBits,
-                      outBits,
-                      bitPerfectReal,
-                    ) || t('Managed by Android mixer')
-                  : t('Managed by Android mixer')
+            {/* 3. Playback Stream */}
+            <StageBlock
+              icon="pulse-outline"
+              title={t('Playback stream')}
+              tone={mainTone}
+              lineColor={lineColor}
+            >
+              <TimelineRow label={t('Sample rate')} value={fmtHz(srcRate)} />
+              <TimelineRow label={t('Bitrate')} value={srcBitrate > 0 ? `${srcBitrate} kbps` : '—'} />
+              <TimelineRow label={t('Channels')} value={t('{n} ch', { n: srcChannels })} />
+            </StageBlock>
+
+            {/* 4. Sample rate conversion */}
+            <StageBlock
+              icon="swap-horizontal-outline"
+              title={t('Sample rate conversion')}
+              tone={
+                negStatus === 'established' && !isWarning
+                  ? 'green'
+                  : negStatus === 'fallback' || isWarning
+                    ? 'amber'
+                    : 'neutral'
               }
-              accent={bitPerfectReal ? 'green' : isWarning ? 'amber' : undefined}
-            />
-            {isUsbExclusiveActive ? (
-              <>
-                <TimelineRow
-                  label={t('Feedback clock')}
-                  value={
-                    signalPath.feedbackStale
-                      ? feedbackHz > 0
-                        ? `${feedbackHz.toFixed(2)} Hz · ${t('Stale (>2s)')}`
-                        : t('Stale (>2s · nominal fallback)')
-                      : feedbackHz > 0
-                        ? `${feedbackHz.toFixed(2)} Hz`
-                        : '—'
-                  }
-                  accent={signalPath.feedbackStale ? 'amber' : undefined}
-                />
-                {volMapMode === 'digital' ? (
-                  <>
-                    <TimelineRow
-                      label={t('Digital volume')}
-                      value={`${volPct} / 100 · ${volDb.toFixed(1)} dB`}
-                    />
-                    {!signalPath.hasHardwareVolume ? (
-                      <TimelineRow
-                        label={t('DAC hardware volume')}
-                        value={t('Unsupported')}
-                      />
-                    ) : null}
-                  </>
-                ) : (
-                  <TimelineRow
-                    label={t('Hardware volume')}
-                    value={`${volPct} / 100 · ${volDb.toFixed(1)} dB`}
-                  />
-                )}
-                <TimelineRow
-                  label={t('URB errors')}
-                  value={`${signalPath.urbErrors ?? diagnostics.urbErrors ?? 0}`}
-                  accent={(signalPath.urbErrors ?? 0) > 0 ? 'amber' : 'green'}
-                />
-              </>
-            ) : null}
-          </View>
-        </View>
+              lineColor={lineColor}
+            >
+              <TimelineRow
+                label={t('Sample rate')}
+                value={srcRateSummary}
+                accent={
+                  isAudiophile && srcRate > 0 && outRate > 0
+                    ? srcRate === outRate
+                      ? 'green'
+                      : 'amber'
+                    : undefined
+                }
+              />
+              <TimelineRow label={t('Interpolation')} value={interpolationLabel} />
+              <TimelineRow
+                label={t('Bit depth')}
+                value={bitDepthArrow}
+                accent={
+                  isAudiophile && outBits > 0 && srcBits > 0
+                    ? outBits >= srcBits
+                      ? 'green'
+                      : 'amber'
+                    : undefined
+                }
+              />
+              <TimelineRow
+                label={t('DAC endpoint')}
+                value={dacEndpointLabel}
+                accent={bitPerfectReal ? 'green' : undefined}
+              />
+              <TimelineRow label={t('Channels')} value={t('{n} ch', { n: outChannels })} />
+              <TimelineRow label={t('Status')} value={negStatusLabel} accent={negStatusAccent} />
+            </StageBlock>
 
-        <View style={styles.actionsGroup}>
-          <Pressable
-            onPress={() => close(() => router.push('/settings/usb-exclusive'))}
-            style={({ pressed }) => [styles.actionBtn, styles.actionPrimary, pressed && { opacity: 0.78 }]}
-          >
-            <Icon name="hardware-chip-outline" size={16} color="#4ADE80" />
-            <Text style={styles.actionText} numberOfLines={1}>{t('USB Exclusive Mode')}</Text>
-          </Pressable>
-          <View style={styles.actionsRow}>
-            <Pressable
-              onPress={() => close(() => router.push('/settings/audio-engine'))}
-              style={({ pressed }) => [styles.actionBtn, styles.actionGrow, pressed && { opacity: 0.78 }]}
+            {/* 5. DSP */}
+            <StageBlock
+              icon="options-outline"
+              title="DSP"
+              tone={bitPerfectReal ? 'green' : isAudiophile && blockers.length > 0 ? 'amber' : 'neutral'}
+              lineColor={lineColor}
             >
-              <Icon name="settings-outline" size={16} color="#E5E7EB" />
-              <Text style={styles.actionText} numberOfLines={1}>{t('Audio Engine & USB DAC')}</Text>
-            </Pressable>
-            <Pressable
-              onPress={() => {
-                copyDiagnosticsLog();
-                toast(t('Diagnostics log copied'));
-              }}
-              style={({ pressed }) => [styles.actionBtn, styles.actionCopy, pressed && { opacity: 0.78 }]}
+              <TimelineRow
+                label={t('DSP mode')}
+                value={
+                  !isAudiophile
+                    ? t('System / Default pipeline')
+                    : bitPerfectReal || dspList.length === 0
+                      ? t('Bypass')
+                      : dspList.join(' · ')
+                }
+                accent={bitPerfectReal ? 'green' : isWarning ? 'amber' : undefined}
+              />
+              {isAudiophile && dspList.length > 0 ? (
+                <View style={styles.pillWrap}>
+                  {dspList.map((item) => (
+                    <View key={item} style={styles.dspPill}>
+                      <Text style={styles.dspPillText}>{item}</Text>
+                    </View>
+                  ))}
+                </View>
+              ) : null}
+              <TimelineRow label={t('Gain')} value={gainLabel} />
+              <TimelineRow
+                label={t('Volume')}
+                value={volumeReadout}
+                accent={hwVolumeLocked ? 'amber' : undefined}
+              />
+              {volMapMode === 'digital' && isUsbExclusiveActive && !signalPath.hasHardwareVolume ? (
+                <TimelineRow label={t('DAC hardware volume')} value={t('Unsupported')} />
+              ) : null}
+              <TimelineRow
+                label={t('Bit-Perfect requirements')}
+                value={
+                  !isAudiophile
+                    ? t('Inactive')
+                    : bitPerfectReal
+                      ? t('Met')
+                      : t('Not met')
+                }
+                accent={bitPerfectReal ? 'green' : isAudiophile ? 'amber' : undefined}
+              />
+              {isAudiophile && !bitPerfectReal && blockers.length > 0 ? (
+                <View style={styles.pillWrap}>
+                  {blockers.map((item) => (
+                    <View key={item} style={[styles.dspPill, styles.blockerPill]}>
+                      <Text style={[styles.dspPillText, styles.accentAmber]}>
+                        {localizeBlocker(t, item)}
+                      </Text>
+                    </View>
+                  ))}
+                </View>
+              ) : null}
+            </StageBlock>
+
+            {/* 6. Output */}
+            <StageBlock
+              icon={outputIconName}
+              title={t('Output')}
+              tone={mainTone}
+              lineColor={lineColor}
+              isLast
             >
-              <Icon name="duplicate" size={16} color="#E5E7EB" />
-              <Text style={styles.actionText} numberOfLines={1}>{t('Copy log')}</Text>
-            </Pressable>
-          </View>
-        </View>
-      </ScrollView>
+              <TimelineRow
+                label={t('Audio output mode')}
+                value={outputModeLabel}
+                accent={bitPerfectReal ? 'green' : undefined}
+              />
+              <TimelineRow
+                label={t('State')}
+                value={signalPath.isPlaying ? t('Running') : t('Paused')}
+                accent={signalPath.isPlaying ? 'green' : undefined}
+              />
+              <TimelineRow label="DAC" value={outputDeviceName} />
+              {isPassiveAnalogAdapter && !isAudiophile ? (
+                <TimelineRow
+                  label={t('USB DAC')}
+                  value={t('Passive analog adapter (no USB DAC chip)')}
+                  accent="amber"
+                />
+              ) : null}
+              {isUsbExclusiveActive ? (
+                <>
+                  <TimelineRow
+                    label={t('Transfer status')}
+                    value={transferLabel}
+                    accent={transferStable ? 'green' : 'amber'}
+                  />
+                  <TimelineRow
+                    label={t('Buffer waterline')}
+                    value={`${signalPath.bufferWaterlineMs ?? 0} ms`}
+                  />
+                  <TimelineRow
+                    label={t('Feedback clock')}
+                    value={
+                      signalPath.feedbackStale
+                        ? feedbackHz > 0
+                          ? `${feedbackHz.toFixed(2)} Hz · ${t('Stale (>2s)')}`
+                          : t('Stale (>2s · nominal fallback)')
+                        : feedbackHz > 0
+                          ? `${feedbackHz.toFixed(2)} Hz`
+                          : '—'
+                    }
+                    accent={signalPath.feedbackStale ? 'amber' : undefined}
+                  />
+                </>
+              ) : null}
+              <TimelineRow
+                label={t('Transport')}
+                value={
+                  isUsbExclusiveActive
+                    ? 'Isochronous USB transfer / usbdevfs'
+                    : isAudiophile
+                      ? signalPath.outputBackend || '—'
+                      : t('Default Android Player')
+                }
+              />
+              <TimelineRow
+                label={t('System mixer')}
+                value={mixerBypassed ? t('Bypassed') : t('Android mixer')}
+                accent={mixerBypassed ? 'green' : 'amber'}
+              />
+              <TimelineRow
+                label={t('System volume')}
+                value={systemVolumeText}
+                accent={isAudiophile && volMapMode !== 'digital' ? 'green' : undefined}
+              />
+            </StageBlock>
+
+            <View style={styles.actionsRow}>
+              <Pressable
+                onPress={() => close(() => router.push('/settings/audio-engine'))}
+                style={({ pressed }) => [styles.actionBtn, styles.actionGrow, pressed && { opacity: 0.78 }]}
+              >
+                <Icon name="settings-outline" size={16} color="#E5E7EB" />
+                <Text style={styles.actionText} numberOfLines={1}>{t('Audio Engine & USB DAC')}</Text>
+              </Pressable>
+              <Pressable
+                onPress={() => {
+                  copyDiagnosticsLog();
+                  toast(t('Diagnostics log copied'));
+                }}
+                style={({ pressed }) => [styles.actionBtn, styles.actionCopy, pressed && { opacity: 0.78 }]}
+              >
+                <Icon name="duplicate" size={16} color="#E5E7EB" />
+                <Text style={styles.actionText} numberOfLines={1}>{t('Copy log')}</Text>
+              </Pressable>
+            </View>
+          </ScrollView>
         </>
       )}
     </SheetModal>
@@ -756,54 +790,57 @@ const styles = themed(() => ({
   stageRow: {
     flexDirection: 'row',
     alignItems: 'stretch',
-    gap: spacing.md,
+    gap: spacing.sm + 4,
   },
   rail: {
-    width: 36,
+    width: 28,
     alignItems: 'center',
   },
   node: {
-    width: 36,
-    height: 36,
-    borderRadius: 18,
+    width: 28,
+    height: 28,
+    borderRadius: 14,
     alignItems: 'center',
     justifyContent: 'center',
     borderWidth: 1,
   },
   nodeNeutral: {
-    backgroundColor: 'rgba(255,255,255,0.07)',
-    borderColor: 'rgba(255,255,255,0.18)',
+    backgroundColor: 'rgba(255,255,255,0.06)',
+    borderColor: 'rgba(255,255,255,0.16)',
   },
   nodeGreen: {
     backgroundColor: 'rgba(34,197,94,0.14)',
-    borderColor: 'rgba(34,197,94,0.5)',
+    borderColor: 'rgba(34,197,94,0.48)',
   },
   nodeAmber: {
     backgroundColor: 'rgba(245,158,11,0.14)',
-    borderColor: 'rgba(245,158,11,0.5)',
+    borderColor: 'rgba(245,158,11,0.48)',
   },
   connector: {
-    width: 2,
+    width: 1.5,
     flex: 1,
-    minHeight: 16,
-    marginVertical: 4,
+    minHeight: 14,
+    marginVertical: 3,
     borderRadius: 1,
   },
-  card: {
+  stageBody: {
     flex: 1,
-    backgroundColor: 'rgba(255,255,255,0.05)',
-    borderRadius: radius.md,
-    borderWidth: 0.5,
-    borderColor: 'rgba(255,255,255,0.09)',
-    padding: spacing.md,
-    marginBottom: spacing.sm + 4,
-    gap: 6,
+    paddingBottom: spacing.sm + 2,
   },
-  cardTitle: {
+  stageTitle: {
     color: '#F3F4F6',
     fontSize: fontSize.sm,
     fontWeight: '700',
-    marginBottom: 2,
+    marginTop: 4,
+    marginBottom: 6,
+  },
+  stageRows: {
+    gap: 4,
+  },
+  stageDivider: {
+    height: 0.5,
+    backgroundColor: 'rgba(255,255,255,0.08)',
+    marginTop: spacing.sm + 2,
   },
   kvRow: {
     flexDirection: 'row',
@@ -851,30 +888,21 @@ const styles = themed(() => ({
     color: '#D1D5DB',
     fontSize: 11,
   },
-  actionsGroup: {
-    gap: spacing.sm,
-    marginTop: spacing.xs,
-  },
   actionsRow: {
     flexDirection: 'row',
     gap: spacing.sm,
+    marginTop: spacing.md,
   },
   actionBtn: {
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'center',
     gap: spacing.xs + 2,
-    minHeight: 44,
-    paddingVertical: spacing.sm + 2,
+    minHeight: 42,
+    paddingVertical: spacing.sm,
     paddingHorizontal: spacing.md,
     borderRadius: radius.md,
     backgroundColor: 'rgba(255,255,255,0.08)',
-  },
-  actionPrimary: {
-    width: '100%',
-    backgroundColor: 'rgba(34,197,94,0.18)',
-    borderWidth: 0.5,
-    borderColor: 'rgba(34,197,94,0.45)',
   },
   actionGrow: {
     flex: 1,

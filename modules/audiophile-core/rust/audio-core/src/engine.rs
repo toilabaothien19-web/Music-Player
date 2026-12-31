@@ -28,11 +28,47 @@ use crate::sink::audio_track::AudioTrackSink;
 use crate::sink::direct_bit_perfect::DirectBitPerfectSink;
 use crate::sink::oboe::{OboeBackendPreference, OboeSink};
 use crate::sink::usb_exclusive::{UsbExclusiveConfig, UsbExclusiveSink};
-use crate::sink::{AudioSink, NegotiatedFormat, OutputMode, SinkTelemetry, StreamConfig};
+use crate::sink::{
+    AudioSink, HardwareVolumeReadback, NegotiatedFormat, OutputMode, SinkTelemetry, StreamConfig,
+};
 
 const MAX_RECENT_LOGS: usize = 80;
 const STALL_TIMEOUT: Duration = Duration::from_secs(15);
 const HW_VOL_MIN_INTERVAL: Duration = Duration::from_millis(28);
+const HW_VOL_READBACK_QUIET_WINDOW: Duration = Duration::from_millis(180);
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum HardwareVolumeReadbackOutcome {
+    Matched { actual_db: f32 },
+    Quantized { actual_db: f32 },
+    Locked { actual_db: f32 },
+}
+
+fn classify_hw_volume_readback(
+    target_db: f32,
+    rb: HardwareVolumeReadback,
+) -> HardwareVolumeReadbackOutcome {
+    let step_tol = rb.res_db.max(0.5);
+    let min_db = rb.min_db.min(rb.max_db);
+    let max_db = rb.max_db;
+    let clamped_target = target_db.clamp(min_db, max_db);
+    if target_db <= -5.0
+        && rb.actual_db >= -0.5
+        && (rb.actual_db - clamped_target).abs() > (step_tol * 2.0).max(3.0)
+    {
+        HardwareVolumeReadbackOutcome::Locked {
+            actual_db: rb.actual_db,
+        }
+    } else if (rb.actual_db - target_db).abs() <= 0.25 {
+        HardwareVolumeReadbackOutcome::Matched {
+            actual_db: rb.actual_db,
+        }
+    } else {
+        HardwareVolumeReadbackOutcome::Quantized {
+            actual_db: rb.actual_db,
+        }
+    }
+}
 
 /// Coalesces rapid `USBDEVFS_CONTROL` hardware volume updates while ensuring
 /// the final resting value is always sent once `min_interval` elapses.
@@ -431,6 +467,8 @@ pub struct SignalPathSnapshot {
     pub feedback_rate_hz: f64,
     pub feedback_stale: bool,
     pub hardware_volume_db: f32,
+    pub hardware_volume_readback_db: Option<f32>,
+    pub hw_volume_locked: bool,
     pub digital_volume_db: f32,
     pub urb_errors: u64,
     pub underruns: u64,
@@ -489,6 +527,8 @@ struct EngineInner {
     usb_exclusive_cfg: UsbExclusiveConfig,
     target_sample_rate: u32, // 0 = native/source
     hardware_volume_db: f32,
+    hardware_volume_readback_db: Option<f32>,
+    hw_volume_locked: bool,
     volume_transition_gen: u64,
     pending_volume_transition: Option<VolumeTransitionRequest>,
     usb_conn: Option<UsbConnectionInfo>,
@@ -643,6 +683,8 @@ impl AudioEngine {
                 usb_exclusive_cfg: UsbExclusiveConfig::default(),
                 target_sample_rate: 0,
                 hardware_volume_db: -20.0,
+                hardware_volume_readback_db: None,
+                hw_volume_locked: false,
                 volume_transition_gen: 0,
                 pending_volume_transition: None,
                 usb_conn: None,
@@ -677,6 +719,10 @@ impl AudioEngine {
     pub fn set_output_mode(&self, mode: OutputMode) {
         if let Ok(mut g) = self.inner.lock() {
             g.output_mode = mode;
+            if !matches!(mode, OutputMode::Auto | OutputMode::UsbExclusive) {
+                g.hardware_volume_readback_db = None;
+                g.hw_volume_locked = false;
+            }
         }
     }
 
@@ -857,6 +903,8 @@ impl AudioEngine {
                 && g.negotiated.is_some();
 
             g.usb_exclusive_cfg.volume_control_mode = mode.to_string();
+            g.hardware_volume_readback_db = None;
+            g.hw_volume_locked = false;
 
             if !is_usb_exclusive {
                 g.dsp_config.digital_volume_db = 0.0;
@@ -940,6 +988,8 @@ impl AudioEngine {
                 uac_version: uac_version.clone(),
                 has_volume_control,
             });
+            g.hardware_volume_readback_db = initial_hw_vol_db;
+            g.hw_volume_locked = false;
             g.last_error.clear();
         }
         serde_json::to_string(&serde_json::json!({
@@ -957,6 +1007,8 @@ impl AudioEngine {
         if let Ok(mut g) = self.inner.lock() {
             g.usb_conn = None;
             g.negotiated = None;
+            g.hardware_volume_readback_db = None;
+            g.hw_volume_locked = false;
             g.is_playing.store(false, Ordering::SeqCst);
             g.is_paused.store(true, Ordering::SeqCst);
             g.using_integer_pcm.store(false, Ordering::Relaxed);
@@ -1327,6 +1379,7 @@ impl AudioEngine {
                 let mut last_vol_db: f32 = -999.0;
                 let mut hw_vol_limiter =
                     HardwareVolumeRateLimiter::new(last_vol_db, HW_VOL_MIN_INTERVAL);
+                let mut pending_hw_readback: Option<(f32, Instant)> = None;
                 let mut last_vol_mode = String::new();
                 let mut seen_vol_transition_gen: u64 = initial_vol_transition_gen;
                 let mut hw_vol_failure_reported = false;
@@ -1454,6 +1507,17 @@ impl AudioEngine {
                                 cur_dsp_cfg.digital_volume_db = 0.0;
                                 dsp.update_config(cur_dsp_cfg.clone());
                                 dsp.snap_digital_gain();
+                                if is_usb_exclusive
+                                    && req.mode != "fixed_100"
+                                    && req.mode != "digital"
+                                {
+                                    pending_hw_readback = Some((
+                                        req.target_db as f32,
+                                        Instant::now() + HW_VOL_READBACK_QUIET_WINDOW,
+                                    ));
+                                } else {
+                                    pending_hw_readback = None;
+                                }
                             }
                             Ok(false) => {
                                 let final_dig = if req.mode == "fixed_100" {
@@ -1470,9 +1534,11 @@ impl AudioEngine {
                                 cur_dsp_cfg.digital_volume_db = final_dig;
                                 dsp.update_config(cur_dsp_cfg.clone());
                                 dsp.snap_digital_gain();
+                                pending_hw_readback = None;
                             }
                             Err(_) => {
                                 vol_sync_failed = true;
+                                pending_hw_readback = None;
                                 if let Ok(mut g) = engine_ref.lock() {
                                     if g.volume_transition_gen == req.gen {
                                         g.dsp_config.digital_volume_db = req.target_db;
@@ -1495,6 +1561,7 @@ impl AudioEngine {
                                 sink.set_volume_control_mode("fixed_100");
                                 last_vol_mode = "fixed_100".to_string();
                             }
+                            pending_hw_readback = None;
                         } else if raw_vol_mode != last_vol_mode {
                             let prev_mode = std::mem::replace(&mut last_vol_mode, raw_vol_mode.clone());
                             let prev_db = last_vol_db;
@@ -1510,22 +1577,59 @@ impl AudioEngine {
                                 } else {
                                     sink.set_volume_control_mode("digital");
                                 }
+                                pending_hw_readback = None;
                             } else if prev_mode.is_empty() {
                                 sink.set_volume_control_mode(&raw_vol_mode);
-                                if usb_has_hw_pre && sink.set_hardware_volume_db(cur_hw_vol_db).is_err() {
-                                    vol_sync_failed = true;
+                                if usb_has_hw_pre {
+                                    if sink.set_hardware_volume_db(cur_hw_vol_db).is_err() {
+                                        vol_sync_failed = true;
+                                        pending_hw_readback = None;
+                                    } else if is_usb_exclusive {
+                                        pending_hw_readback = Some((
+                                            cur_hw_vol_db,
+                                            Instant::now() + HW_VOL_READBACK_QUIET_WINDOW,
+                                        ));
+                                    }
                                 }
-                            } else if sink.transition_volume_mode(&prev_mode, &raw_vol_mode, cur_hw_vol_db).is_err() {
-                                vol_sync_failed = true;
+                            } else {
+                                match sink.transition_volume_mode(
+                                    &prev_mode,
+                                    &raw_vol_mode,
+                                    cur_hw_vol_db,
+                                ) {
+                                    Ok(true) if is_usb_exclusive => {
+                                        pending_hw_readback = Some((
+                                            cur_hw_vol_db,
+                                            Instant::now() + HW_VOL_READBACK_QUIET_WINDOW,
+                                        ));
+                                    }
+                                    Ok(_) => {
+                                        pending_hw_readback = None;
+                                    }
+                                    Err(_) => {
+                                        vol_sync_failed = true;
+                                        pending_hw_readback = None;
+                                    }
+                                }
                             }
                             hw_vol_limiter.note_applied(last_vol_db, Instant::now());
                         } else if raw_vol_mode != "digital" {
                             if let Some(target_db) = hw_vol_limiter.poll(cur_hw_vol_db, Instant::now()) {
                                 last_vol_db = target_db;
-                                if usb_has_hw_pre && sink.set_hardware_volume_db(last_vol_db).is_err() {
-                                    vol_sync_failed = true;
+                                if usb_has_hw_pre {
+                                    if sink.set_hardware_volume_db(last_vol_db).is_err() {
+                                        vol_sync_failed = true;
+                                        pending_hw_readback = None;
+                                    } else if is_usb_exclusive {
+                                        pending_hw_readback = Some((
+                                            last_vol_db,
+                                            Instant::now() + HW_VOL_READBACK_QUIET_WINDOW,
+                                        ));
+                                    }
                                 }
                             }
+                        } else {
+                            pending_hw_readback = None;
                         }
                     }
 
@@ -1545,6 +1649,7 @@ impl AudioEngine {
                         is_usb_exclusive,
                     );
                     if vol_sync_failed {
+                        pending_hw_readback = None;
                         let applied_fallback = apply_usb_runtime_digital_volume_fallback(
                             &mut cur_dsp_cfg,
                             cur_hw_vol_db,
@@ -1576,6 +1681,43 @@ impl AudioEngine {
                             #[cfg(target_os = "android")]
                             crate::jni_bridge::emit_hardware_volume_availability(false);
                         }
+                    } else if resolved_vol_mode == "hardware_dac" && is_usb_exclusive {
+                        if let Some((target_db, due_at)) = pending_hw_readback {
+                            if Instant::now() >= due_at {
+                                pending_hw_readback = None;
+                                if let Some(rb) = sink.read_hardware_volume_readback() {
+                                    let outcome = classify_hw_volume_readback(target_db, rb);
+                                    let (actual_db, locked, sync_ui) = match outcome {
+                                        HardwareVolumeReadbackOutcome::Matched { actual_db } => {
+                                            (actual_db, false, false)
+                                        }
+                                        HardwareVolumeReadbackOutcome::Quantized { actual_db } => {
+                                            (actual_db, false, true)
+                                        }
+                                        HardwareVolumeReadbackOutcome::Locked { actual_db } => {
+                                            (actual_db, true, true)
+                                        }
+                                    };
+                                    if let Ok(mut g) = engine_ref.lock() {
+                                        g.hardware_volume_readback_db = Some(actual_db);
+                                        g.hw_volume_locked = locked;
+                                        if sync_ui {
+                                            g.hardware_volume_db = actual_db;
+                                        }
+                                    }
+                                    if sync_ui {
+                                        last_vol_db = actual_db;
+                                        hw_vol_limiter.note_applied(actual_db, Instant::now());
+                                        #[cfg(target_os = "android")]
+                                        crate::jni_bridge::emit_hardware_volume_readback(
+                                            actual_db, locked,
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        pending_hw_readback = None;
                     }
 
                     match consumer.pop() {
@@ -2929,6 +3071,8 @@ impl AudioEngine {
             feedback_rate_hz: g.telemetry.feedback_hz,
             feedback_stale: g.telemetry.feedback_stale,
             hardware_volume_db: g.hardware_volume_db,
+            hardware_volume_readback_db: g.hardware_volume_readback_db,
+            hw_volume_locked: g.hw_volume_locked,
             digital_volume_db: effective_dsp_cfg.digital_volume_db as f32,
             urb_errors: g.telemetry.urb_errors,
             underruns: g.telemetry.underruns,
@@ -3578,5 +3722,77 @@ mod play_seq_tests {
         let g = eng.inner.lock().unwrap();
         assert!(!g.test_tone_enabled.load(Ordering::SeqCst));
         assert!(!g.is_playing.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn classify_hw_volume_readback_distinguishes_matched_quantized_and_locked() {
+        let matched = classify_hw_volume_readback(
+            -20.0,
+            HardwareVolumeReadback {
+                actual_db: -20.0,
+                min_db: -60.0,
+                max_db: 0.0,
+                res_db: 0.5,
+            },
+        );
+        assert_eq!(
+            matched,
+            HardwareVolumeReadbackOutcome::Matched { actual_db: -20.0 }
+        );
+
+        let quantized = classify_hw_volume_readback(
+            -20.2,
+            HardwareVolumeReadback {
+                actual_db: -21.0,
+                min_db: -60.0,
+                max_db: 0.0,
+                res_db: 1.0,
+            },
+        );
+        assert_eq!(
+            quantized,
+            HardwareVolumeReadbackOutcome::Quantized { actual_db: -21.0 }
+        );
+
+        let locked = classify_hw_volume_readback(
+            -20.0,
+            HardwareVolumeReadback {
+                actual_db: 0.0,
+                min_db: -60.0,
+                max_db: 0.0,
+                res_db: 0.5,
+            },
+        );
+        assert_eq!(
+            locked,
+            HardwareVolumeReadbackOutcome::Locked { actual_db: 0.0 }
+        );
+    }
+
+    #[test]
+    fn signal_path_exports_readback_db_and_hw_volume_locked() {
+        let eng = AudioEngine::new();
+        {
+            let mut g = eng.inner.lock().unwrap();
+            g.hardware_volume_readback_db = Some(-18.5);
+            g.hw_volume_locked = false;
+        }
+        let sp: serde_json::Value = serde_json::from_str(&eng.signal_path_json()).unwrap();
+        assert_eq!(sp["hardwareVolumeReadbackDb"], -18.5);
+        assert_eq!(sp["hwVolumeLocked"], false);
+
+        {
+            let mut g = eng.inner.lock().unwrap();
+            g.hardware_volume_readback_db = Some(0.0);
+            g.hw_volume_locked = true;
+        }
+        let sp2: serde_json::Value = serde_json::from_str(&eng.signal_path_json()).unwrap();
+        assert_eq!(sp2["hardwareVolumeReadbackDb"], 0.0);
+        assert_eq!(sp2["hwVolumeLocked"], true);
+
+        eng.set_output_mode(OutputMode::AndroidDirect);
+        let sp3: serde_json::Value = serde_json::from_str(&eng.signal_path_json()).unwrap();
+        assert!(sp3["hardwareVolumeReadbackDb"].is_null());
+        assert_eq!(sp3["hwVolumeLocked"], false);
     }
 }
