@@ -28,6 +28,7 @@ import {
   type AudiophileStoredPrefs,
   type CrossfeedPreset,
   type DigitalHeadroomDb,
+  type LoudVolumeThresholdPct,
   type OutputBitDepthPref,
   type OutputMode,
   type PeqFilterBand,
@@ -42,6 +43,8 @@ import {
   resolveConnectedDacVolumeMode,
   resolveEffectiveVolumeTarget,
   resolveReturnVolumeDbFromFixed100,
+  shouldConfirmLoudVolume,
+  shouldShowForegroundVolumeHud,
   volumePercentToDb,
 } from '@/lib/audiophileVolume';
 import { getItem, setItem } from '@/lib/storage';
@@ -58,6 +61,7 @@ export {
   type AudiophileStoredPrefs,
   type CrossfeedPreset,
   type DigitalHeadroomDb,
+  type LoudVolumeThresholdPct,
   type OutputBitDepthPref,
   type OutputMode,
   type PeqFilterBand,
@@ -117,6 +121,8 @@ export interface SignalPathInfo {
   feedbackRateHz: number;
   feedbackStale?: boolean;
   hardwareVolumeDb: number;
+  hardwareVolumeReadbackDb?: number | null;
+  hwVolumeLocked?: boolean;
   digitalVolumeDb?: number;
   urbErrors: number;
   underruns: number;
@@ -387,6 +393,8 @@ const EMPTY_SIGNAL_PATH: SignalPathInfo = {
   feedbackRateHz: 0,
   feedbackStale: false,
   hardwareVolumeDb: -20,
+  hardwareVolumeReadbackDb: null,
+  hwVolumeLocked: false,
   digitalVolumeDb: 0,
   urbErrors: 0,
   underruns: 0,
@@ -486,6 +494,10 @@ interface AudiophileState extends StoredPrefs {
   activeDeviceKey: string;
   activeDeviceLabel: string;
   hardwareVolumeDb: number;
+  hwVolumeLocked: boolean;
+  volumeHudTriggerId: number;
+  signalSheetVisibleCount: number;
+  pendingLoudVolumeDb: number | null;
   testToneEnabled: boolean;
   signalSheetOpen: boolean;
   signalPath: SignalPathInfo;
@@ -494,6 +506,7 @@ interface AudiophileState extends StoredPrefs {
   hydrate: () => Promise<void>;
   shouldRoutePlayback: () => boolean;
   setSignalSheetOpen: (open: boolean) => void;
+  setSignalSheetMounted: (mounted: boolean) => void;
   setOutputMode: (mode: OutputMode) => void;
   setAutoSwitchUsbDac: (on: boolean) => void;
   setBitPerfect: (on: boolean) => void;
@@ -507,6 +520,11 @@ interface AudiophileState extends StoredPrefs {
   setChannelBalance: (balance: number) => void;
   setTargetSampleRate: (rate: number) => void;
   setSafeVolumeOnNewDac: (on: boolean, safeDb?: number) => void;
+  setConfirmLoudVolume: (on: boolean) => void;
+  setLoudVolumeThresholdPct: (pct: LoudVolumeThresholdPct) => void;
+  requestSliderVolumeDb: (db: number) => void;
+  confirmPendingLoudVolume: () => void;
+  cancelPendingLoudVolume: () => void;
   setHardwareVolumeDb: (db: number) => void;
   setAutoDeviceEqEnabled: (on: boolean) => void;
   saveCurrentPresetForDevice: () => void;
@@ -652,6 +670,10 @@ export const useAudiophile = create<AudiophileState>((set, get) => ({
   activeDeviceKey: 'speaker',
   activeDeviceLabel: 'Phone Speaker',
   hardwareVolumeDb: -20,
+  hwVolumeLocked: false,
+  volumeHudTriggerId: 0,
+  signalSheetVisibleCount: 0,
+  pendingLoudVolumeDb: null,
   testToneEnabled: false,
   signalSheetOpen: false,
   signalPath: EMPTY_SIGNAL_PATH,
@@ -679,9 +701,11 @@ export const useAudiophile = create<AudiophileState>((set, get) => ({
     const validDepths: OutputBitDepthPref[] = [0, 16, 24, 32];
     const validHeadrooms: DigitalHeadroomDb[] = [0, -1, -2, -3, -6];
     const validFocusModes: TransientFocusLossMode[] = ['duck', 'pause', 'ignore'];
+    const validLoudThresholds: LoudVolumeThresholdPct[] = [60, 70, 80, 90];
     const rawDepth = stored?.outputBitDepthPref;
     const rawHeadroom = stored?.digitalHeadroomDb;
     const rawFocusMode = stored?.transientFocusLossMode;
+    const rawLoudThreshold = stored?.loudVolumeThresholdPct;
 
     const next: StoredPrefs = {
       outputMode: stored?.outputMode ?? 'auto',
@@ -697,6 +721,11 @@ export const useAudiophile = create<AudiophileState>((set, get) => ({
       targetSampleRate: typeof stored?.targetSampleRate === 'number' ? stored.targetSampleRate : 0,
       safeVolumeOnNewDac: stored?.safeVolumeOnNewDac ?? true,
       safeVolumeDb: typeof stored?.safeVolumeDb === 'number' ? stored.safeVolumeDb : -20,
+      confirmLoudVolume: stored?.confirmLoudVolume ?? true,
+      loudVolumeThresholdPct:
+        rawLoudThreshold !== undefined && validLoudThresholds.includes(rawLoudThreshold)
+          ? rawLoudThreshold
+          : 80,
       autoDeviceEqEnabled: stored?.autoDeviceEqEnabled ?? true,
       devicePresets: Array.isArray(stored?.devicePresets) ? stored.devicePresets : [],
       volumeButtonControlEnabled: stored?.volumeButtonControlEnabled ?? true,
@@ -779,18 +808,35 @@ export const useAudiophile = create<AudiophileState>((set, get) => ({
           }
           playbackBridgeHandlers.onTransition?.(e);
         });
-        audiophileNative.addListener<{ volumeDb: number; isHardware: boolean }>(
+        audiophileNative.addListener<{
+          volumeDb: number;
+          isHardware: boolean;
+          source?: string;
+          hwVolumeLocked?: boolean;
+          readbackDb?: number;
+        }>(
           'onHardwareVolumeChange',
           (e) => {
             if (typeof e.volumeDb === 'number') {
               const snapped = e.volumeDb > -0.01 ? 0 : e.volumeDb;
+              const triggerHud = shouldShowForegroundVolumeHud(e.source);
               set((s) => ({
                 hardwareVolumeDb: snapped,
+                ...(triggerHud ? { volumeHudTriggerId: s.volumeHudTriggerId + 1 } : {}),
+                ...(typeof e.hwVolumeLocked === 'boolean'
+                  ? { hwVolumeLocked: e.hwVolumeLocked }
+                  : {}),
                 signalPath: {
                   ...s.signalPath,
                   ...(e.isHardware
                     ? { hardwareVolumeDb: snapped, digitalVolumeDb: 0 }
                     : { digitalVolumeDb: snapped, hardwareVolumeDb: 0 }),
+                  ...(typeof e.hwVolumeLocked === 'boolean'
+                    ? { hwVolumeLocked: e.hwVolumeLocked }
+                    : {}),
+                  ...(typeof e.readbackDb === 'number'
+                    ? { hardwareVolumeReadbackDb: e.readbackDb }
+                    : {}),
                 },
               }));
               volumeTelemetryDebouncer.schedule(() => get().refreshTelemetry());
@@ -816,13 +862,19 @@ export const useAudiophile = create<AudiophileState>((set, get) => ({
               curMode === 'usb_exclusive' &&
               (get().askUsbVolumeOnConnect ||
                 (!e.dac.hasSavedVolumeMode && prevMode === 'fixed_100'));
-            set({
+            set((s) => ({
               connectedDac: e.dac,
               volumeControlMode: effectiveMode,
               hardwareVolumeDb: vol,
+              hwVolumeLocked: false,
+              signalPath: {
+                ...s.signalPath,
+                hardwareVolumeReadbackDb: null,
+                hwVolumeLocked: false,
+              },
               lastError: '',
               ...(shouldPrompt ? { usbVolumePromptDac: e.dac } : {}),
-            });
+            }));
             get().detectDacs();
             get().syncActiveOutputDevice(true);
             get().refreshTelemetry();
@@ -833,7 +885,13 @@ export const useAudiophile = create<AudiophileState>((set, get) => ({
             set((s) => ({
               connectedDac: null,
               usbVolumePromptDac: null,
-              signalPath: { ...s.signalPath, digitalVolumeDb: 0 },
+              hwVolumeLocked: false,
+              signalPath: {
+                ...s.signalPath,
+                digitalVolumeDb: 0,
+                hardwareVolumeReadbackDb: null,
+                hwVolumeLocked: false,
+              },
             }));
             get().detectDacs();
             get().syncActiveOutputDevice(true);
@@ -869,7 +927,13 @@ export const useAudiophile = create<AudiophileState>((set, get) => ({
           } else {
             set((s) => ({
               connectedDac: null,
-              signalPath: { ...s.signalPath, digitalVolumeDb: 0 },
+              hwVolumeLocked: false,
+              signalPath: {
+                ...s.signalPath,
+                digitalVolumeDb: 0,
+                hardwareVolumeReadbackDb: null,
+                hwVolumeLocked: false,
+              },
             }));
             get().detectDacs();
             get().syncActiveOutputDevice(false);
@@ -914,7 +978,13 @@ export const useAudiophile = create<AudiophileState>((set, get) => ({
         outputMode: mode,
         connectedDac: null,
         usbVolumePromptDac: null,
-        signalPath: { ...s.signalPath, digitalVolumeDb: 0 },
+        hwVolumeLocked: false,
+        signalPath: {
+          ...s.signalPath,
+          digitalVolumeDb: 0,
+          hardwareVolumeReadbackDb: null,
+          hwVolumeLocked: false,
+        },
       }));
     } else {
       set({ outputMode: mode });
@@ -1036,9 +1106,54 @@ export const useAudiophile = create<AudiophileState>((set, get) => ({
     persistPrefs(get());
   },
 
+  setConfirmLoudVolume: (on) => {
+    set({ confirmLoudVolume: on });
+    persistPrefs(get());
+  },
+
+  setLoudVolumeThresholdPct: (pct) => {
+    set({ loudVolumeThresholdPct: pct });
+    persistPrefs(get());
+  },
+
+  requestSliderVolumeDb: (db) => {
+    const s = get();
+    if (
+      shouldConfirmLoudVolume({
+        enabled: s.confirmLoudVolume,
+        thresholdPct: s.loudVolumeThresholdPct,
+        currentDb: s.hardwareVolumeDb,
+        nextDb: db,
+        fixedVolume: s.volumeControlMode === 'fixed_100',
+      })
+    ) {
+      set({ pendingLoudVolumeDb: db });
+      return;
+    }
+    get().setHardwareVolumeDb(db);
+  },
+
+  confirmPendingLoudVolume: () => {
+    const target = get().pendingLoudVolumeDb;
+    set({ pendingLoudVolumeDb: null });
+    if (typeof target === 'number') {
+      get().setHardwareVolumeDb(target);
+    }
+  },
+
+  cancelPendingLoudVolume: () => {
+    set({ pendingLoudVolumeDb: null });
+  },
+
   setSignalSheetOpen: (open) => {
     set({ signalSheetOpen: open });
     if (open) get().refreshTelemetry();
+  },
+
+  setSignalSheetMounted: (mounted) => {
+    set((s) => ({
+      signalSheetVisibleCount: Math.max(0, s.signalSheetVisibleCount + (mounted ? 1 : -1)),
+    }));
   },
 
   setHardwareVolumeDb: (db) => {
@@ -1240,7 +1355,15 @@ export const useAudiophile = create<AudiophileState>((set, get) => ({
         safeVolumeDb: prev.safeVolumeDb,
       });
     }
-    set({ volumeControlMode: mode });
+    set((s) => ({
+      volumeControlMode: mode,
+      hwVolumeLocked: false,
+      signalPath: {
+        ...s.signalPath,
+        hardwareVolumeReadbackDb: null,
+        hwVolumeLocked: false,
+      },
+    }));
 
     if (audiophileNative?.switchVolumeControlMode) {
       const res = audiophileNative.switchVolumeControlMode(mode, vol);
@@ -1248,8 +1371,11 @@ export const useAudiophile = create<AudiophileState>((set, get) => ({
       const isHw = mode !== 'fixed_100' && Boolean(res?.isHardware);
       set((s) => ({
         hardwareVolumeDb: appliedDb,
+        hwVolumeLocked: false,
         signalPath: {
           ...s.signalPath,
+          hardwareVolumeReadbackDb: null,
+          hwVolumeLocked: false,
           ...(mode === 'fixed_100'
             ? { hardwareVolumeDb: 0, digitalVolumeDb: 0 }
             : isHw
@@ -1535,7 +1661,7 @@ export const useAudiophile = create<AudiophileState>((set, get) => ({
           hasSavedVolumeMode: info.hasSavedVolumeMode,
           currentGlobalMode: get().volumeControlMode,
         });
-        set({
+        set((s) => ({
           connectedDac: info,
           volumeControlMode: effectiveMode,
           hardwareVolumeDb:
@@ -1544,8 +1670,14 @@ export const useAudiophile = create<AudiophileState>((set, get) => ({
               : typeof info.initialVolumeDb === 'number'
                 ? info.initialVolumeDb
                 : get().hardwareVolumeDb,
+          hwVolumeLocked: false,
+          signalPath: {
+            ...s.signalPath,
+            hardwareVolumeReadbackDb: null,
+            hwVolumeLocked: false,
+          },
           lastError: '',
-        });
+        }));
         get().detectDacs();
         get().refreshTelemetry();
       }
@@ -1562,7 +1694,13 @@ export const useAudiophile = create<AudiophileState>((set, get) => ({
     set((s) => ({
       connectedDac: null,
       usbVolumePromptDac: null,
-      signalPath: { ...s.signalPath, digitalVolumeDb: 0 },
+      hwVolumeLocked: false,
+      signalPath: {
+        ...s.signalPath,
+        digitalVolumeDb: 0,
+        hardwareVolumeReadbackDb: null,
+        hwVolumeLocked: false,
+      },
     }));
     get().detectDacs();
     get().refreshTelemetry();
@@ -1598,6 +1736,7 @@ export const useAudiophile = create<AudiophileState>((set, get) => ({
       set({
         signalPath,
         diagnostics,
+        hwVolumeLocked: Boolean(signalPath.hwVolumeLocked),
         ...(clearErr ? { lastError: '' } : {}),
         ...(hwVolLost && cur.connectedDac
           ? { connectedDac: { ...cur.connectedDac, hasVolumeControl: false } }

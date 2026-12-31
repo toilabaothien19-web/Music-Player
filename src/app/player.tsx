@@ -55,7 +55,7 @@ import { StyledCover } from '@/components/StyledCover';
 import { CoverLyrics, LyricsCard, SingleSyncedLyricLine } from '@/components/LyricsCard';
 import { MarqueeText } from '@/components/MarqueeText';
 import { JamCatchUp, JamControl, JamCoverPeople, JamFloats, useJamWaiting } from '@/components/jam/JamPlayer';
-import { AudioSignalBar } from '@/components/AudioSignalBar';
+import { AudioSignalBar, PlayerDacStatusPill } from '@/components/AudioSignalBar';
 import { OutputSheet } from '@/components/OutputSheet';
 import { SignalPathSheet } from '@/components/SignalPathSheet';
 import { SpeedSheet } from '@/components/SpeedSheet';
@@ -2049,6 +2049,7 @@ export default function PlayerScreen() {
               playerButtons.map(bottomButton)
             )}
           </View>
+          <PlayerDacStatusPill onPress={() => pushOnce('/settings/usb-exclusive')} />
         </View>
         </View>
         </View>

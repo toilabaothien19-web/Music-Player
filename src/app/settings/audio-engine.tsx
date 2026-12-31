@@ -177,7 +177,7 @@ export default function AudioEngineSettings() {
   const setChannelBalance = useAudiophile((s) => s.setChannelBalance);
   const setTargetSampleRate = useAudiophile((s) => s.setTargetSampleRate);
   const setSafeVolumeOnNewDac = useAudiophile((s) => s.setSafeVolumeOnNewDac);
-  const setHardwareVolumeDb = useAudiophile((s) => s.setHardwareVolumeDb);
+  const requestSliderVolumeDb = useAudiophile((s) => s.requestSliderVolumeDb);
   const setAutoDeviceEqEnabled = useAudiophile((s) => s.setAutoDeviceEqEnabled);
   const saveCurrentPresetForDevice = useAudiophile((s) => s.saveCurrentPresetForDevice);
   const deleteDevicePreset = useAudiophile((s) => s.deleteDevicePreset);
@@ -460,7 +460,7 @@ export default function AudioEngineSettings() {
             step={0.5}
             formatValue={formatDb}
             disabled={!connectedDac || fixedVolume}
-            onChange={setHardwareVolumeDb}
+            onChange={requestSliderVolumeDb}
           />
           <SwitchList
             options={[

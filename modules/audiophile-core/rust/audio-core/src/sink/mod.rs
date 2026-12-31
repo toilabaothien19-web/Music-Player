@@ -109,6 +109,15 @@ impl Default for SinkTelemetry {
     }
 }
 
+/// Actual hardware volume reported by a UAC `GET_CUR` readback transfer.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HardwareVolumeReadback {
+    pub actual_db: f32,
+    pub res_db: f32,
+    pub min_db: f32,
+    pub max_db: f32,
+}
+
 pub trait AudioSink: Send {
     fn name(&self) -> &str;
 
@@ -127,6 +136,11 @@ pub trait AudioSink: Send {
     /// Sets hardware volume in dB (`<= 0.0`) when supported by the backend.
     fn set_hardware_volume_db(&mut self, _db: f32) -> Result<(), String> {
         Ok(())
+    }
+
+    /// Reads back the DAC's actual hardware volume (`GET_CUR`). Returns `None` if unsupported or stalled.
+    fn read_hardware_volume_readback(&mut self) -> Option<HardwareVolumeReadback> {
+        None
     }
 
     /// Hot-updates the active volume control mode (`auto`, `dac_hardware`, `digital`, `fixed_100`).

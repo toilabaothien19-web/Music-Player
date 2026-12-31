@@ -29,6 +29,8 @@ export interface PeqFilterBand {
 
 export type VolumeControlMode = 'auto' | 'dac_hardware' | 'digital' | 'fixed_100';
 
+export type LoudVolumeThresholdPct = 60 | 70 | 80 | 90;
+
 export type OutputBitDepthPref = 0 | 16 | 24 | 32;
 
 export type DigitalHeadroomDb = 0 | -1 | -2 | -3 | -6;
@@ -52,6 +54,8 @@ export interface AudiophileStoredPrefs {
   targetSampleRate: number;
   safeVolumeOnNewDac: boolean;
   safeVolumeDb: number;
+  confirmLoudVolume: boolean;
+  loudVolumeThresholdPct: LoudVolumeThresholdPct;
   autoDeviceEqEnabled: boolean;
   devicePresets: DeviceEqPreset[];
   volumeButtonControlEnabled: boolean;
@@ -100,6 +104,8 @@ export function extractAudiophilePrefs(s: AudiophileStoredPrefs): AudiophileStor
     targetSampleRate: s.targetSampleRate,
     safeVolumeOnNewDac: s.safeVolumeOnNewDac,
     safeVolumeDb: s.safeVolumeDb,
+    confirmLoudVolume: s.confirmLoudVolume,
+    loudVolumeThresholdPct: s.loudVolumeThresholdPct,
     autoDeviceEqEnabled: s.autoDeviceEqEnabled,
     devicePresets: s.devicePresets.map((p) => ({
       ...p,
@@ -154,6 +160,8 @@ export function buildDefaultAudiophilePrefs(
     targetSampleRate: 0,
     safeVolumeOnNewDac: true,
     safeVolumeDb: -20,
+    confirmLoudVolume: true,
+    loudVolumeThresholdPct: 80,
     autoDeviceEqEnabled: true,
     devicePresets: preserveDevicePresets.map((p) => ({
       ...p,

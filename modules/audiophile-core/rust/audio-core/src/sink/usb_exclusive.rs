@@ -13,7 +13,9 @@
 
 use std::ffi::c_void;
 
-use crate::sink::{AudioSink, NegotiatedFormat, SinkTelemetry, StreamConfig};
+use crate::sink::{
+    AudioSink, HardwareVolumeReadback, NegotiatedFormat, SinkTelemetry, StreamConfig,
+};
 use crate::usb_ioctl::{
     db_to_uac_volume_i16, quantize_uac_volume_i16, uac_volume_i16_to_db, UsbDevFsCtrlTransfer,
     UsbDevFsIoctl, UsbDevFsIsoPacketDesc, UsbDevFsSetInterface, UsbDevFsUrb,
@@ -464,6 +466,8 @@ pub struct UsbExclusiveSink {
     hw_volume_failed: bool,
     hw_vol_queried_fu_id: Option<u8>,
     hw_vol_initial_cur_db: Option<f32>,
+    hw_vol_active_ch: Option<u8>,
+    hw_vol_get_cur_unsupported: bool,
 }
 
 unsafe impl Send for UsbExclusiveSink {}
@@ -555,6 +559,8 @@ impl UsbExclusiveSink {
             hw_volume_failed: false,
             hw_vol_queried_fu_id: None,
             hw_vol_initial_cur_db: None,
+            hw_vol_active_ch: None,
+            hw_vol_get_cur_unsupported: false,
         };
         sink.query_uac2_clock_ranges();
         sink.query_playback_volume_range();
@@ -876,6 +882,8 @@ impl UsbExclusiveSink {
             hw_volume_failed: false,
             hw_vol_queried_fu_id: None,
             hw_vol_initial_cur_db: None,
+            hw_vol_active_ch: None,
+            hw_vol_get_cur_unsupported: false,
         };
         if need_uac2_clock {
             probe.query_uac2_clock_ranges();
@@ -983,13 +991,25 @@ impl UsbExclusiveSink {
         index: u16,
         data: &mut [u8],
     ) -> Result<i32, String> {
+        self.control_transfer_timeout(req_type, req, value, index, data, 1000)
+    }
+
+    fn control_transfer_timeout(
+        &self,
+        req_type: u8,
+        req: u8,
+        value: u16,
+        index: u16,
+        data: &mut [u8],
+        timeout_ms: u32,
+    ) -> Result<i32, String> {
         let mut xfer = UsbDevFsCtrlTransfer {
             b_request_type: req_type,
             b_request: req,
             w_value: value,
             w_index: index,
             w_length: data.len() as u16,
-            timeout: 1000,
+            timeout: timeout_ms,
             data: data.as_mut_ptr() as *mut c_void,
         };
         self.ioctl_raw(USBDEVFS_CONTROL, &mut xfer as *mut _ as *mut c_void)
@@ -2570,10 +2590,12 @@ impl AudioSink for UsbExclusiveSink {
 
         let mut ch_attempted = 0usize;
         let mut ch_ok = 0usize;
+        let mut first_ok_ch: Option<u8> = None;
         let mut master_ok = false;
         let mut fallback_master_ok = false;
         let mut fallback_ch_attempted = 0usize;
         let mut fallback_ch_ok = 0usize;
+        let mut first_fallback_ch: Option<u8> = None;
         let mut tried_explicit = false;
         let mut last_err = String::new();
 
@@ -2590,7 +2612,12 @@ impl AudioSink for UsbExclusiveSink {
                         w_index,
                         &mut payload,
                     ) {
-                        Ok(_) => ch_ok += 1,
+                        Ok(_) => {
+                            ch_ok += 1;
+                            if first_ok_ch.is_none() {
+                                first_ok_ch = Some(ch);
+                            }
+                        }
                         Err(e) => last_err = e,
                     }
                 }
@@ -2632,7 +2659,12 @@ impl AudioSink for UsbExclusiveSink {
                             w_index,
                             &mut payload,
                         ) {
-                            Ok(_) => fallback_ch_ok += 1,
+                            Ok(_) => {
+                                fallback_ch_ok += 1;
+                                if first_fallback_ch.is_none() {
+                                    first_fallback_ch = Some(ch);
+                                }
+                            }
                             Err(ce) => last_err = ce,
                         }
                     }
@@ -2651,6 +2683,13 @@ impl AudioSink for UsbExclusiveSink {
 
         if succeeded {
             self.hw_volume_failed = false;
+            self.hw_vol_active_ch = if ch_attempted > 0 && ch_ok == ch_attempted {
+                first_ok_ch
+            } else if master_ok || fallback_master_ok {
+                Some(0)
+            } else {
+                first_fallback_ch
+            };
             Ok(())
         } else {
             self.hw_volume_failed = true;
@@ -2663,6 +2702,74 @@ impl AudioSink for UsbExclusiveSink {
             } else {
                 last_err
             })
+        }
+    }
+
+    fn read_hardware_volume_readback(&mut self) -> Option<HardwareVolumeReadback> {
+        if self.detached
+            || self.usb_dead
+            || self.hw_volume_failed
+            || self.hw_vol_get_cur_unsupported
+            || self.config.volume_control_mode == "fixed_100"
+            || self.config.volume_control_mode == "digital"
+        {
+            return None;
+        }
+        let active_tl = self.active_alt.as_ref().map(|a| a.terminal_link);
+        let fu = self
+            .descriptor
+            .playback_volume_feature_unit(active_tl)
+            .cloned()?;
+        if !fu.has_volume {
+            return None;
+        }
+        let ch = self.hw_vol_active_ch.unwrap_or_else(|| {
+            if (fu.channel_volume_mask & 1) != 0 {
+                1
+            } else if fu.channel_volume_mask != 0 {
+                (fu.channel_volume_mask.trailing_zeros() as u8) + 1
+            } else {
+                0
+            }
+        });
+        let w_value = ((UAC_FU_VOLUME_CONTROL as u16) << 8) | (ch as u16);
+        let w_index = ((fu.id as u16) << 8) | (self.descriptor.ac_interface as u16);
+        let req = match self.descriptor.version {
+            UacVersion::Uac2 => UAC2_CS_CUR,
+            UacVersion::Uac1 => UAC1_GET_CUR,
+        };
+        let mut cur_buf = [0u8; 2];
+        match self.control_transfer_timeout(
+            USB_REQ_TYPE_CLASS_IF_IN,
+            req,
+            w_value,
+            w_index,
+            &mut cur_buf,
+            80,
+        ) {
+            Ok(n) if n >= 2 => {
+                let cur_raw = i16::from_le_bytes(cur_buf);
+                let actual_db = if cur_raw == i16::MIN {
+                    if self.volume_db <= -90.0 {
+                        (-96.0_f32).max(self.hw_vol_min_db)
+                    } else {
+                        return None;
+                    }
+                } else {
+                    uac_volume_i16_to_db(cur_raw)
+                };
+                Some(HardwareVolumeReadback {
+                    actual_db,
+                    res_db: (self.hw_vol_res_raw.max(1) as f32) / 256.0,
+                    min_db: self.hw_vol_min_db,
+                    max_db: self.hw_vol_max_db.min(0.0),
+                })
+            }
+            _ => {
+                // Disable runtime GET_CUR for this sink session without failing hardware volume.
+                self.hw_vol_get_cur_unsupported = true;
+                None
+            }
         }
     }
 
@@ -3747,6 +3854,8 @@ mod tests {
         stall_mute: bool,
         stall_vol_ch: Option<u8>,
         stall_all_vol: bool,
+        stall_get_cur: bool,
+        cur_vol_raw: Option<i16>,
         ebusy_submit_remaining: usize,
         in_flight_urbs: std::collections::VecDeque<usize>,
     }
@@ -3789,7 +3898,12 @@ mod tests {
                                 unsafe { std::ptr::copy_nonoverlapping(raw.as_ptr(), xfer.data as *mut u8, 2); }
                             }
                             UAC1_GET_CUR => {
-                                let raw = (-24i16 * 256).to_le_bytes();
+                                if st.stall_get_cur {
+                                    st.events.push(format!("get_cur_stall:ch{ch}"));
+                                    return Err((Some(libc::EPIPE), "STALL".to_string()));
+                                }
+                                let raw = st.cur_vol_raw.unwrap_or(-24i16 * 256).to_le_bytes();
+                                st.events.push(format!("get_cur:ch{ch}"));
                                 unsafe { std::ptr::copy_nonoverlapping(raw.as_ptr(), xfer.data as *mut u8, 2); }
                             }
                             UAC1_SET_CUR => {
@@ -4120,5 +4234,83 @@ mod tests {
             !events_rec.iter().any(|e| e.starts_with("vol:")),
             "digital mode at 0 dB must skip SET_CUR on soft recovery: {events_rec:?}"
         );
+    }
+
+    #[test]
+    fn get_cur_readback_returns_actual_quantized_db_and_active_channel() {
+        let raw = build_uac1_per_ch_vol_descriptor();
+        let state = std::sync::Arc::new(std::sync::Mutex::new(SafetyAuditState {
+            cur_vol_raw: Some(-18i16 * 256 - 128), // -18.5 dB
+            ..SafetyAuditState::default()
+        }));
+        let mut sink = UsbExclusiveSink::with_mock_transport(
+            &raw,
+            "ReadbackDAC".to_string(),
+            UsbExclusiveConfig {
+                volume_control_mode: "dac_hardware".to_string(),
+                smooth_volume_handoff: true,
+                ..UsbExclusiveConfig::default()
+            },
+            Box::new(SafetyAuditTransport { state: state.clone() }),
+        )
+        .expect("sink init");
+
+        sink.open(&StreamConfig {
+            sample_rate: 48_000,
+            bit_depth: 24,
+            channels: 2,
+            is_dsd: false,
+            bit_perfect: true,
+        })
+        .expect("open");
+        sink.set_hardware_volume_db(-18.2).expect("set volume");
+        let rb = sink
+            .read_hardware_volume_readback()
+            .expect("readback must succeed");
+        assert!(
+            state.lock().unwrap().events.iter().any(|e| e == "get_cur:ch1"),
+            "expected GET_CUR on active channel 1"
+        );
+        assert!((rb.actual_db - (-18.5)).abs() < 0.05);
+        assert!(!sink.hw_volume_failed);
+        assert!(!sink.hw_vol_get_cur_unsupported);
+    }
+
+    #[test]
+    fn get_cur_readback_stall_disables_readback_without_marking_hw_volume_failed() {
+        let raw = build_uac1_per_ch_vol_descriptor();
+        let state = std::sync::Arc::new(std::sync::Mutex::new(SafetyAuditState {
+            stall_get_cur: true,
+            ..SafetyAuditState::default()
+        }));
+        let mut sink = UsbExclusiveSink::with_mock_transport(
+            &raw,
+            "NoGetCurDAC".to_string(),
+            UsbExclusiveConfig {
+                volume_control_mode: "dac_hardware".to_string(),
+                smooth_volume_handoff: true,
+                ..UsbExclusiveConfig::default()
+            },
+            Box::new(SafetyAuditTransport { state: state.clone() }),
+        )
+        .expect("sink init");
+
+        sink.open(&StreamConfig {
+            sample_rate: 48_000,
+            bit_depth: 24,
+            channels: 2,
+            is_dsd: false,
+            bit_perfect: true,
+        })
+        .expect("open");
+        sink.set_hardware_volume_db(-20.0).expect("set volume");
+        assert!(sink.read_hardware_volume_readback().is_none());
+        assert!(sink.hw_vol_get_cur_unsupported);
+        assert!(!sink.hw_volume_failed);
+        assert!(sink.telemetry().has_hardware_volume);
+        // Subsequent reads are skipped immediately without issuing another control transfer.
+        let before = state.lock().unwrap().events.len();
+        assert!(sink.read_hardware_volume_readback().is_none());
+        assert_eq!(state.lock().unwrap().events.len(), before);
     }
 }

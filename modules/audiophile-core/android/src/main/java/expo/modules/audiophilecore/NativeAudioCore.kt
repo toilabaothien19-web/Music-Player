@@ -25,6 +25,7 @@ object NativeAudioCore {
   var playbackErrorListener: ((code: String, message: String, playSeq: Long) -> Unit)? = null
   var playbackThreadListener: ((tid: Int, isUsbExclusive: Boolean) -> Unit)? = null
   var hardwareVolumeAvailabilityListener: ((available: Boolean) -> Unit)? = null
+  var hardwareVolumeReadbackListener: ((actualDb: Float, locked: Boolean) -> Unit)? = null
 
   init {
     try {
@@ -93,6 +94,15 @@ object NativeAudioCore {
   fun onNativeHardwareVolumeAvailability(available: Boolean) {
     try {
       hardwareVolumeAvailabilityListener?.invoke(available)
+    } catch (_: Throwable) {
+      // ignore
+    }
+  }
+
+  @JvmStatic
+  fun onNativeHardwareVolumeReadback(actualDb: Float, locked: Boolean) {
+    try {
+      hardwareVolumeReadbackListener?.invoke(actualDb, locked)
     } catch (_: Throwable) {
       // ignore
     }

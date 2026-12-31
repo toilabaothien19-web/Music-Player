@@ -6,9 +6,49 @@
  */
 const fs = require('fs');
 const path = require('path');
-const { withAndroidManifest, withDangerousMod, withStringsXml } = require('@expo/config-plugins');
 
 const SERVICE_NAME = 'expo.modules.audiophilecore.AudiophilePlaybackService';
+const MAIN_ACTIVITY_MARKER = 'handleForegroundKeyEvent';
+const KEY_EVENT_IMPORT = 'import android.view.KeyEvent';
+const HW_VOL_IMPORT = 'import expo.modules.audiophilecore.HardwareVolumeController';
+
+const DISPATCH_KEY_OVERRIDE = `
+  /**
+   * Intercepts physical volume buttons while USB Exclusive playback is active
+   * in the foreground so Samsung SecVolumeDialog does not appear over the app's HUD.
+   * See plugins/withAudiophileCore.js.
+   */
+  override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+    if (HardwareVolumeController.handleForegroundKeyEvent(event)) {
+      return true
+    }
+    return super.dispatchKeyEvent(event)
+  }
+`;
+
+function applyMainActivityVolumeKeyOverride(source) {
+  if (source.includes(MAIN_ACTIVITY_MARKER)) return source;
+
+  const pkgMatch = source.match(/^package\s+[^\r\n]+/m);
+  if (!pkgMatch) {
+    throw new Error('withAudiophileCore: MainActivity has no package declaration');
+  }
+
+  let updated = source;
+  const missingImports = [];
+  if (!updated.includes(KEY_EVENT_IMPORT)) missingImports.push(KEY_EVENT_IMPORT);
+  if (!updated.includes(HW_VOL_IMPORT)) missingImports.push(HW_VOL_IMPORT);
+  if (missingImports.length > 0) {
+    const anchor = pkgMatch[0];
+    updated = updated.replace(anchor, `${anchor}\n\n${missingImports.join('\n')}`);
+  }
+
+  const end = updated.lastIndexOf('}');
+  if (end === -1) {
+    throw new Error('withAudiophileCore: MainActivity has no closing brace');
+  }
+  return updated.slice(0, end) + DISPATCH_KEY_OVERRIDE + updated.slice(end);
+}
 
 const REQUIRED_PERMISSIONS = [
   'android.permission.INTERNET',
@@ -29,7 +69,14 @@ const NETWORK_SECURITY_CONFIG_XML = `<?xml version="1.0" encoding="utf-8"?>
 </network-security-config>
 `;
 
-module.exports = function withAudiophileCore(config) {
+function withAudiophileCore(config) {
+  const {
+    withAndroidManifest,
+    withAppBuildGradle,
+    withDangerousMod,
+    withMainActivity,
+    withStringsXml,
+  } = require('@expo/config-plugins');
   config = withAndroidManifest(config, (cfg) => {
     const manifest = cfg.modResults.manifest;
 
@@ -112,6 +159,14 @@ module.exports = function withAudiophileCore(config) {
     },
   ]);
 
+  config = withMainActivity(config, (cfg) => {
+    if (cfg.modResults.language !== 'kt') {
+      return cfg;
+    }
+    cfg.modResults.contents = applyMainActivityVolumeKeyOverride(cfg.modResults.contents);
+    return cfg;
+  });
+
   config = withStringsXml(config, (cfg) => {
     const strings = cfg.modResults.resources.string ?? [];
     const existing = strings.find((item) => item?.$?.name === 'app_name');
@@ -127,7 +182,6 @@ module.exports = function withAudiophileCore(config) {
     return cfg;
   });
 
-  const { withAppBuildGradle } = require('@expo/config-plugins');
   config = withAppBuildGradle(config, (cfg) => {
     if (cfg.modResults.language !== 'groovy') return cfg;
     const marker = 'META-INF/versions/9/OSGI-INF/MANIFEST.MF';
@@ -160,4 +214,7 @@ android {
   });
 
   return config;
-};
+}
+
+withAudiophileCore.applyMainActivityVolumeKeyOverride = applyMainActivityVolumeKeyOverride;
+module.exports = withAudiophileCore;

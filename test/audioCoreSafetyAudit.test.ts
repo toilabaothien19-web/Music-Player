@@ -1,8 +1,13 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import { createRequire } from 'node:module';
 import path from 'node:path';
 import test from 'node:test';
 
+import {
+  buildDefaultAudiophilePrefs,
+  extractAudiophilePrefs,
+} from '@/lib/audiophileDefaults';
 import {
   createTrailingDebounce,
   dbToVolumePercent,
@@ -11,10 +16,13 @@ import {
   resolveConnectedDacVolumeMode,
   resolveEffectiveVolumeTarget,
   resolveReturnVolumeDbFromFixed100,
+  shouldConfirmLoudVolume,
+  shouldShowForegroundVolumeHud,
   VOLUME_MUTE_DB,
   volumePercentToDb,
 } from '@/lib/audiophileVolume';
 
+const require = createRequire(import.meta.url);
 const ROOT = path.resolve(import.meta.dirname, '..');
 
 function readRepoFile(relPath: string): string {
@@ -489,4 +497,189 @@ test('Samsung One UI volume bar anti-spam guards and Rust rate-limiter/test-tone
   assert.match(engineRs, /struct HardwareVolumeRateLimiter/);
   assert.match(engineRs, /const HW_VOL_MIN_INTERVAL: Duration = Duration::from_millis\(28\)/);
   assert.match(engineRs, /crate::jni_bridge::emit_playback_state\(true, 0, 0, false, 0\)/);
+});
+
+test('withAudiophileCore patches MainActivity dispatchKeyEvent cleanly after withoutFontWeightAdjustment and is idempotent', () => {
+  const plugin = require('../plugins/withAudiophileCore.js') as {
+    applyMainActivityVolumeKeyOverride: (source: string) => string;
+  };
+  const patchedByFontPlugin = `package com.resonus.app
+
+import android.content.Context
+import android.content.res.Configuration
+import android.os.Build
+import com.facebook.react.ReactActivity
+
+class MainActivity : ReactActivity() {
+  override fun attachBaseContext(newBase: Context) {
+    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) {
+      super.attachBaseContext(newBase)
+      return
+    }
+    val config = Configuration(newBase.resources.configuration)
+    config.fontWeightAdjustment = 0
+    super.attachBaseContext(newBase.createConfigurationContext(config))
+  }
+}
+`;
+
+  const once = plugin.applyMainActivityVolumeKeyOverride(patchedByFontPlugin);
+  assert.match(once, /import android\.view\.KeyEvent/);
+  assert.match(once, /import expo\.modules\.audiophilecore\.HardwareVolumeController/);
+  assert.match(once, /override fun dispatchKeyEvent\(event: KeyEvent\): Boolean/);
+  assert.match(once, /HardwareVolumeController\.handleForegroundKeyEvent\(event\)/);
+  assert.match(once, /override fun attachBaseContext\(newBase: Context\)/);
+
+  const twice = plugin.applyMainActivityVolumeKeyOverride(once);
+  assert.equal(twice, once);
+  assert.equal((twice.match(/import android\.view\.KeyEvent/g) ?? []).length, 1);
+  assert.equal(
+    (twice.match(/override fun dispatchKeyEvent/g) ?? []).length,
+    1,
+  );
+});
+
+test('shouldShowForegroundVolumeHud and shouldConfirmLoudVolume cover edge cases', () => {
+  assert.equal(shouldShowForegroundVolumeHud('foreground_key'), true);
+  assert.equal(shouldShowForegroundVolumeHud('remote_provider'), false);
+  assert.equal(shouldShowForegroundVolumeHud('readback'), false);
+  assert.equal(shouldShowForegroundVolumeHud(undefined), false);
+
+  // Upward crossing triggers confirmation at each preset threshold.
+  for (const thresholdPct of [60, 70, 80, 90] as const) {
+    const belowDb = volumePercentToDb(thresholdPct - 5);
+    const aboveDb = volumePercentToDb(thresholdPct + 5);
+    const exactDb = volumePercentToDb(thresholdPct);
+    assert.equal(
+      shouldConfirmLoudVolume({
+        enabled: true,
+        thresholdPct,
+        currentDb: belowDb,
+        nextDb: aboveDb,
+        fixedVolume: false,
+      }),
+      true,
+      `expected confirm when crossing above ${thresholdPct}%`,
+    );
+    // Landing exactly on the threshold does not trigger (strictly above).
+    assert.equal(
+      shouldConfirmLoudVolume({
+        enabled: true,
+        thresholdPct,
+        currentDb: belowDb,
+        nextDb: exactDb,
+        fixedVolume: false,
+      }),
+      false,
+    );
+    // Already above threshold -> do not re-prompt.
+    assert.equal(
+      shouldConfirmLoudVolume({
+        enabled: true,
+        thresholdPct,
+        currentDb: aboveDb,
+        nextDb: volumePercentToDb(Math.min(100, thresholdPct + 8)),
+        fixedVolume: false,
+      }),
+      false,
+    );
+    // Downward drag -> never prompt.
+    assert.equal(
+      shouldConfirmLoudVolume({
+        enabled: true,
+        thresholdPct,
+        currentDb: aboveDb,
+        nextDb: belowDb,
+        fixedVolume: false,
+      }),
+      false,
+    );
+    // Disabled or fixed_100 -> never prompt.
+    assert.equal(
+      shouldConfirmLoudVolume({
+        enabled: false,
+        thresholdPct,
+        currentDb: belowDb,
+        nextDb: aboveDb,
+        fixedVolume: false,
+      }),
+      false,
+    );
+    assert.equal(
+      shouldConfirmLoudVolume({
+        enabled: true,
+        thresholdPct,
+        currentDb: belowDb,
+        nextDb: aboveDb,
+        fixedVolume: true,
+      }),
+      false,
+    );
+  }
+});
+
+test('audiophileDefaults enables Confirm loud volume at 80% by default and preserves it in extractAudiophilePrefs', () => {
+  const defaults = buildDefaultAudiophilePrefs();
+  assert.equal(defaults.confirmLoudVolume, true);
+  assert.equal(defaults.loudVolumeThresholdPct, 80);
+
+  const extracted = extractAudiophilePrefs({
+    ...defaults,
+    confirmLoudVolume: false,
+    loudVolumeThresholdPct: 70,
+  });
+  assert.equal(extracted.confirmLoudVolume, false);
+  assert.equal(extracted.loudVolumeThresholdPct, 70);
+});
+
+test('PR 3 native, HUD, 6-stage SignalPathSheet, player pill, and usb-exclusive contracts hold', () => {
+  const hwCtrl = readRepoFile(
+    'modules/audiophile-core/android/src/main/java/expo/modules/audiophilecore/HardwareVolumeController.kt',
+  );
+  assert.match(hwCtrl, /fun handleForegroundKeyEvent\(event: KeyEvent\): Boolean/);
+  assert.match(hwCtrl, /FOREGROUND_REPEAT_MIN_MS = 70L/);
+  assert.match(hwCtrl, /KeyEvent\.ACTION_DOWN ->/);
+  assert.match(hwCtrl, /KeyEvent\.ACTION_UP -> true/);
+  assert.match(hwCtrl, /VOLUME_CONTROL_ABSOLUTE,\s*100,/);
+
+  const coreMod = readRepoFile(
+    'modules/audiophile-core/android/src/main/java/expo/modules/audiophilecore/AudiophileCoreModule.kt',
+  );
+  assert.match(coreMod, /volumeExecutor/);
+  assert.match(coreMod, /volumeEpoch/);
+  assert.match(coreMod, /NativeAudioCore\.hardwareVolumeReadbackListener =/);
+  assert.match(coreMod, /if \(!audioFocusDucked\) \{/);
+  assert.match(coreMod, /volumeExecutor\.shutdownNow\(\)/);
+
+  const keepAlive = readRepoFile(
+    'modules/audiophile-core/android/src/main/java/expo/modules/audiophilecore/OneUiKeepAliveManager.kt',
+  );
+  assert.match(keepAlive, /USAGE_MEDIA/);
+
+  const hud = readRepoFile('src/components/UsbVolumeHud.tsx');
+  assert.match(hud, /const HUD_AUTO_HIDE_MS = 1900;/);
+  assert.match(hud, /inModal/);
+  assert.match(hud, /signalSheetVisibleCount/);
+  assert.match(hud, /export function LoudVolumeConfirmDialog\(\)/);
+
+  const sheet = readRepoFile('src/components/SignalPathSheet.tsx');
+  assert.match(sheet, /overSheet=\{\(\) => <UsbVolumeHud inModal \/>\}/);
+  assert.match(sheet, /setSignalSheetMounted\(true\)/);
+  assert.match(sheet, /title=\{t\('Source'\)\}/);
+  assert.match(sheet, /title="Resonus Core"/);
+  assert.match(sheet, /title=\{t\('Playback stream'\)\}/);
+  assert.match(sheet, /title=\{t\('Sample rate conversion'\)\}/);
+  assert.match(sheet, /title="DSP"/);
+  assert.match(sheet, /title=\{t\('Output'\)\}/);
+  assert.match(sheet, /t\('Readback'\)/);
+
+  const bar = readRepoFile('src/components/AudioSignalBar.tsx');
+  assert.match(bar, /export function PlayerDacStatusPill\(/);
+  const player = readRepoFile('src/app/player.tsx');
+  assert.match(player, /<PlayerDacStatusPill onPress=\{\(\) => pushOnce\('\/settings\/usb-exclusive'\)\} \/>/);
+
+  const usbScreen = readRepoFile('src/app/settings/usb-exclusive.tsx');
+  assert.match(usbScreen, /t\('Confirm loud volume'\)/);
+  assert.match(usbScreen, /const LOUD_VOLUME_THRESHOLDS: LoudVolumeThresholdPct\[\] = \[60, 70, 80, 90\];/);
+  assert.match(usbScreen, /t\('Readback'\)/);
 });

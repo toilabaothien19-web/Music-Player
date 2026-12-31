@@ -229,3 +229,28 @@ export function isDigitalVolumeBlockingBitPerfect(params: {
       (params.volumeControlMode === 'auto' || params.volumeControlMode === 'dac_hardware'))
   );
 }
+
+/**
+ * Floating `UsbVolumeHud` only appears when triggered by foreground hardware volume keys,
+ * never when dragging sliders on Settings screens or from background/readback updates.
+ */
+export function shouldShowForegroundVolumeHud(source?: string): boolean {
+  return source === 'foreground_key';
+}
+
+/**
+ * Guards slider drags from jumping above the user's loud-volume threshold without confirmation.
+ * Only triggers when crossing from `<= thresholdPct` to `> thresholdPct`.
+ */
+export function shouldConfirmLoudVolume(params: {
+  enabled: boolean;
+  thresholdPct: number;
+  currentDb: number;
+  nextDb: number;
+  fixedVolume?: boolean;
+}): boolean {
+  if (!params.enabled || params.fixedVolume) return false;
+  const currentPct = dbToVolumePercent(params.currentDb);
+  const nextPct = dbToVolumePercent(params.nextDb);
+  return currentPct <= params.thresholdPct && nextPct > params.thresholdPct;
+}

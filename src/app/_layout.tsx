@@ -38,6 +38,7 @@ import { SongInfoSheet } from '@/components/SongInfoSheet';
 import { SongMenuSheet } from '@/components/SongMenuSheet';
 import { Toast } from '@/components/Toast';
 import { UpdatedNotice, UpdatePrompt } from '@/components/UpdatePrompt';
+import { LoudVolumeConfirmDialog, UsbVolumeHud } from '@/components/UsbVolumeHud';
 import { UsbVolumePromptModal } from '@/components/UsbVolumePromptModal';
 import { UPSTREAM_UPDATES_DISABLED } from '@/lib/appUpdate';
 import { SELF_UPDATES } from '@/lib/distribution';
@@ -601,6 +602,8 @@ export default function RootLayout() {
                 screen because a two-release-old bug is exactly who needs it. */}
             {SELF_UPDATES && !UPSTREAM_UPDATES_DISABLED ? <UpdatePrompt /> : null}
             <UpdatedNotice />
+            <UsbVolumeHud />
+            <LoudVolumeConfirmDialog />
             <Toast />
           </View>
           </ErrorBoundary>

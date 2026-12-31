@@ -2,6 +2,7 @@
  * Salt Player–inspired detailed USB Exclusive Mode screen with 12 card groups,
  * two-way synced with `audiophile-core` (Rust + Android `usbdevfs`).
  */
+import Slider from '@react-native-community/slider';
 import { useRouter } from 'expo-router';
 import { useCallback, useEffect, useState } from 'react';
 import {
@@ -16,13 +17,17 @@ import { SafeAreaView } from 'react-native-safe-area-context';
 import Icon from '@/components/Icon';
 import { useAudioRoute } from '@/hooks/useAudioRoute';
 import { useT } from '@/i18n';
-import { isDigitalVolumeBlockingBitPerfect } from '@/lib/audiophileVolume';
+import {
+  isDigitalVolumeBlockingBitPerfect,
+  volumePercentToDb,
+} from '@/lib/audiophileVolume';
 import { haptic } from '@/lib/haptics';
 import {
   dbToVolumePercent,
   useAudiophile,
   type BatteryDiagnosticsInfo,
   type DigitalHeadroomDb,
+  type LoudVolumeThresholdPct,
   type OutputBitDepthPref,
   type VolumeControlMode,
 } from '@/store/audiophile';
@@ -54,6 +59,8 @@ const VOLUME_MODES: { value: VolumeControlMode; label: string }[] = [
   { value: 'digital', label: 'Digital' },
   { value: 'fixed_100', label: 'Fixed 100%' },
 ];
+
+const LOUD_VOLUME_THRESHOLDS: LoudVolumeThresholdPct[] = [60, 70, 80, 90];
 
 const HEADROOM_OPTIONS: DigitalHeadroomDb[] = [0, -1, -2, -3, -6];
 
@@ -88,7 +95,12 @@ export default function UsbExclusiveScreen() {
   const outputBitDepthPref = useAudiophile((s) => s.outputBitDepthPref);
   const setOutputBitDepthPref = useAudiophile((s) => s.setOutputBitDepthPref);
   const hardwareVolumeDb = useAudiophile((s) => s.hardwareVolumeDb);
-  const setHardwareVolumeDb = useAudiophile((s) => s.setHardwareVolumeDb);
+  const hwVolumeLocked = useAudiophile((s) => s.hwVolumeLocked);
+  const requestSliderVolumeDb = useAudiophile((s) => s.requestSliderVolumeDb);
+  const confirmLoudVolume = useAudiophile((s) => s.confirmLoudVolume);
+  const setConfirmLoudVolume = useAudiophile((s) => s.setConfirmLoudVolume);
+  const loudVolumeThresholdPct = useAudiophile((s) => s.loudVolumeThresholdPct);
+  const setLoudVolumeThresholdPct = useAudiophile((s) => s.setLoudVolumeThresholdPct);
   const volumeControlMode = useAudiophile((s) => s.volumeControlMode);
   const setVolumeControlMode = useAudiophile((s) => s.setVolumeControlMode);
   const smoothVolumeHandoff = useAudiophile((s) => s.smoothVolumeHandoff);
@@ -125,6 +137,7 @@ export default function UsbExclusiveScreen() {
   const openBatteryOptimizationSettings = useAudiophile((s) => s.openBatteryOptimizationSettings);
 
   const [battery, setBattery] = useState<BatteryDiagnosticsInfo>(() => getBatteryDiagnostics());
+  const [draggingPct, setDraggingPct] = useState<number | null>(null);
   const audioRoute = useAudioRoute();
 
   const refreshAll = useCallback(() => {
@@ -165,7 +178,19 @@ export default function UsbExclusiveScreen() {
   const showWarning = signalPath.isPlaying && !usbRouted;
   const waterlineMs = signalPath.bufferWaterlineMs ?? 0;
   const waterlineRatio = fgBufferMs > 0 ? Math.max(0, Math.min(1, waterlineMs / fgBufferMs)) : 0;
+  const minWaterlineMs = Math.max(20, Math.round(fgBufferMs * 0.25));
+  const minWaterlineRatio = fgBufferMs > 0 ? Math.min(1, minWaterlineMs / fgBufferMs) : 0.25;
+  const urbErrors = signalPath.urbErrors ?? diagnostics.urbErrors ?? 0;
+  const underruns = signalPath.underruns ?? diagnostics.underruns ?? 0;
+  const transferStable = urbErrors === 0 && underruns === 0;
   const isoTotal = signalPath.isoTotalUrbs > 0 ? signalPath.isoTotalUrbs : 8;
+  const readbackDb =
+    typeof signalPath.hardwareVolumeReadbackDb === 'number'
+      ? signalPath.hardwareVolumeReadbackDb
+      : null;
+  const actualVolPct = dbToVolumePercent(hardwareVolumeDb);
+  const shownVolPct = draggingPct ?? actualVolPct;
+  const shownVolDb = draggingPct !== null ? volumePercentToDb(draggingPct) : hardwareVolumeDb;
   const peakText =
     signalPath.samplePeakDb <= -119 ? '-∞ dBFS' : `${signalPath.samplePeakDb.toFixed(1)} dBFS`;
   const uacLabel =
@@ -213,7 +238,11 @@ export default function UsbExclusiveScreen() {
             <View style={[styles.statusPill, connectedDac ? styles.pillGreen : styles.pillAmber]}>
               <View style={[styles.dot, connectedDac ? styles.dotGreen : styles.dotAmber]} />
               <Text style={[styles.pillText, connectedDac ? styles.textGreen : styles.textAmber]}>
-                {connectedDac ? t('Connected') : t('Waiting for connection')}
+                {connectedDac
+                  ? usbRouted && signalPath.isPlaying
+                    ? t('Running')
+                    : t('Connected')
+                  : t('Waiting for connection')}
               </Text>
             </View>
           </View>
@@ -280,9 +309,31 @@ export default function UsbExclusiveScreen() {
         <View style={styles.card}>
           <View style={styles.rowBetween}>
             <Text style={styles.cardTitle}>{t('Transfer status')}</Text>
-            <View style={[styles.statusPill, signalPath.isPlaying ? styles.pillGreen : styles.pillNeutral]}>
-              <Text style={[styles.pillText, signalPath.isPlaying && styles.textGreen]}>
-                {signalPath.isPlaying ? t('Streaming') : t('Idle')}
+            <View
+              style={[
+                styles.statusPill,
+                !transferStable
+                  ? styles.pillAmber
+                  : signalPath.isPlaying
+                    ? styles.pillGreen
+                    : styles.pillNeutral,
+              ]}
+            >
+              <Text
+                style={[
+                  styles.pillText,
+                  !transferStable
+                    ? styles.textAmber
+                    : signalPath.isPlaying
+                      ? styles.textGreen
+                      : undefined,
+                ]}
+              >
+                {!transferStable
+                  ? t('Degraded')
+                  : signalPath.isPlaying
+                    ? t('Stable')
+                    : t('Idle')}
               </Text>
             </View>
           </View>
@@ -296,12 +347,22 @@ export default function UsbExclusiveScreen() {
                 ISO {signalPath.isoInFlight}/{isoTotal}
               </Text>
               <Text style={styles.subtle}>
-                FB {signalPath.feedbackHz > 0 ? `${signalPath.feedbackHz.toFixed(1)} Hz` : '—'} · ERR {signalPath.urbErrors}
+                FB {signalPath.feedbackHz > 0 ? `${signalPath.feedbackHz.toFixed(1)} Hz` : '—'} · ERR {urbErrors}
               </Text>
             </View>
           </View>
           <View style={styles.progressTrack}>
             <View style={[styles.progressFill, { width: `${Math.round(waterlineRatio * 100)}%` }]} />
+            <View
+              style={[
+                styles.minMarker,
+                { left: `${Math.round(minWaterlineRatio * 100)}%` },
+              ]}
+            />
+          </View>
+          <View style={styles.rowBetween}>
+            <Text style={styles.subtle}>{`${t('Min')} ${minWaterlineMs} ms`}</Text>
+            <Text style={styles.subtle}>{`${t('Target')} ${fgBufferMs} ms`}</Text>
           </View>
         </View>
 
@@ -442,24 +503,47 @@ export default function UsbExclusiveScreen() {
           <View style={styles.rowBetween}>
             <Text style={styles.cardTitle}>{t('Volume')}</Text>
             <Text style={styles.metricInline}>
-              {dbToVolumePercent(hardwareVolumeDb)}% · {hardwareVolumeDb.toFixed(1)} dB
+              {shownVolPct}% · {shownVolPct === 0 ? 'Mute' : `${shownVolDb.toFixed(1)} dB`}
             </Text>
           </View>
+          {draggingPct !== null ? (
+            <View style={styles.floatingDbWrap} pointerEvents="none">
+              <View style={styles.floatingDbBadge}>
+                <Text style={styles.floatingDbText}>
+                  {shownVolPct}% · {shownVolPct === 0 ? 'Mute' : `${shownVolDb.toFixed(1)} dB`}
+                </Text>
+              </View>
+            </View>
+          ) : null}
           <View style={[styles.stepperRow, fixedVolume && { opacity: 0.5 }]}>
             <Pressable
               style={styles.stepBtn}
               disabled={fixedVolume}
-              onPress={() => setHardwareVolumeDb(hardwareVolumeDb - 2)}
+              onPress={() => requestSliderVolumeDb(hardwareVolumeDb - 2)}
             >
               <Icon name="remove" size={18} color={colors.text} />
             </Pressable>
-            <View style={styles.volTrack}>
-              <View style={[styles.volFill, { width: `${dbToVolumePercent(hardwareVolumeDb)}%` }]} />
-            </View>
+            <Slider
+              style={styles.volSlider}
+              minimumValue={0}
+              maximumValue={100}
+              step={1}
+              value={actualVolPct}
+              disabled={fixedVolume}
+              minimumTrackTintColor={hwVolumeLocked ? '#F59E0B' : colors.accent}
+              maximumTrackTintColor={colors.surfaceHighlight}
+              thumbTintColor={colors.text}
+              onValueChange={(v) => setDraggingPct(Math.round(v))}
+              onSlidingComplete={(v) => {
+                const rounded = Math.round(v);
+                setDraggingPct(null);
+                requestSliderVolumeDb(volumePercentToDb(rounded));
+              }}
+            />
             <Pressable
               style={styles.stepBtn}
               disabled={fixedVolume}
-              onPress={() => setHardwareVolumeDb(hardwareVolumeDb + 2)}
+              onPress={() => requestSliderVolumeDb(hardwareVolumeDb + 2)}
             >
               <Icon name="add" size={18} color={colors.text} />
             </Pressable>
@@ -484,6 +568,34 @@ export default function UsbExclusiveScreen() {
             })}
           </View>
 
+          <Text
+            style={[
+              styles.readbackLine,
+              hwVolumeLocked
+                ? styles.textAmber
+                : signalPath.hasHardwareVolume
+                  ? styles.textGreen
+                  : undefined,
+            ]}
+          >
+            {signalPath.hasHardwareVolume
+              ? hwVolumeLocked
+                ? `${t('DAC hardware volume')} · ${t('Locked at 0.0 dB')}`
+                : readbackDb !== null
+                  ? `${t('DAC hardware volume')} · ${t('Readback')} ${readbackDb.toFixed(1)} dB`
+                  : `${t('DAC hardware volume')} · ${t('Supported')}`
+              : `${t('DAC hardware volume')} · ${t('Unsupported (Digital fallback)')}`}
+          </Text>
+
+          {hwVolumeLocked ? (
+            <View style={styles.warningBanner}>
+              <Icon name="lock-closed-outline" size={18} color="#F59E0B" />
+              <Text style={styles.warningText}>
+                {t('DAC locked UAC volume at 0.0 dB')}
+              </Text>
+            </View>
+          ) : null}
+
           {digitalVolBreaksBp ? (
             <View style={styles.warningBanner}>
               <Icon name="warning-outline" size={18} color="#F59E0B" />
@@ -493,16 +605,45 @@ export default function UsbExclusiveScreen() {
             </View>
           ) : null}
 
-          <View style={[styles.kvRow, { marginTop: spacing.md }]}>
-            <Text style={styles.kvKey}>{t('DAC hardware volume')}</Text>
-            <Text style={[styles.kvVal, signalPath.hasHardwareVolume && styles.textGreen]}>
-              {signalPath.hasHardwareVolume
-                ? t('Supported')
-                : t('Unsupported (Digital fallback)')}
-            </Text>
+          <View style={[styles.toggleRow, { marginTop: spacing.sm }]}>
+            <View style={styles.flex1}>
+              <Text style={styles.rowLabel}>{t('Confirm loud volume')}</Text>
+              <Text style={styles.subtle}>
+                {confirmLoudVolume
+                  ? t('Warn before dragging slider above {pct}%', { pct: loudVolumeThresholdPct })
+                  : t('Apply slider volume changes immediately')}
+              </Text>
+            </View>
+            <Switch
+              value={confirmLoudVolume}
+              onValueChange={(on) => {
+                haptic('light');
+                setConfirmLoudVolume(on);
+              }}
+              trackColor={{ false: colors.control, true: colors.accent }}
+              thumbColor={colors.knob}
+            />
+          </View>
+          <View style={[styles.wrapRow, !confirmLoudVolume && { opacity: 0.45 }]}>
+            {LOUD_VOLUME_THRESHOLDS.map((pct) => {
+              const active = loudVolumeThresholdPct === pct;
+              return (
+                <Pressable
+                  key={pct}
+                  disabled={!confirmLoudVolume}
+                  onPress={() => {
+                    haptic('light');
+                    setLoudVolumeThresholdPct(pct);
+                  }}
+                  style={[styles.chip, active && styles.chipActive]}
+                >
+                  <Text style={[styles.chipText, active && styles.chipTextActive]}>{`${pct}%`}</Text>
+                </Pressable>
+              );
+            })}
           </View>
 
-          <View style={styles.toggleRow}>
+          <View style={[styles.toggleRow, { marginTop: spacing.sm }]}>
             <View style={styles.flex1}>
               <Text style={styles.rowLabel}>{t('Safe volume on new DAC')}</Text>
               <Text style={styles.subtle}>
@@ -1011,6 +1152,7 @@ const styles = themed((c) => ({
     fontVariant: ['tabular-nums'],
   },
   progressTrack: {
+    position: 'relative',
     height: 8,
     borderRadius: radius.pill,
     backgroundColor: c.surfaceHighlight,
@@ -1021,6 +1163,13 @@ const styles = themed((c) => ({
     height: '100%',
     borderRadius: radius.pill,
     backgroundColor: c.accent,
+  },
+  minMarker: {
+    position: 'absolute',
+    top: 0,
+    bottom: 0,
+    width: 2,
+    backgroundColor: 'rgba(255,255,255,0.65)',
   },
   warningBanner: {
     flexDirection: 'row',
@@ -1096,6 +1245,31 @@ const styles = themed((c) => ({
     fontWeight: '700',
     fontVariant: ['tabular-nums'],
   },
+  floatingDbWrap: {
+    alignItems: 'center',
+    marginBottom: -2,
+  },
+  floatingDbBadge: {
+    paddingHorizontal: 10,
+    paddingVertical: 3,
+    borderRadius: radius.pill,
+    backgroundColor: 'rgba(34,197,94,0.2)',
+    borderWidth: 0.5,
+    borderColor: 'rgba(34,197,94,0.55)',
+  },
+  floatingDbText: {
+    color: '#4ADE80',
+    fontSize: fontSize.xs,
+    fontWeight: '700',
+    fontVariant: ['tabular-nums'],
+  },
+  readbackLine: {
+    color: c.textSecondary,
+    fontSize: fontSize.xs,
+    fontWeight: '600',
+    fontVariant: ['tabular-nums'],
+    marginTop: 2,
+  },
   stepperRow: {
     flexDirection: 'row',
     alignItems: 'center',
@@ -1108,6 +1282,10 @@ const styles = themed((c) => ({
     alignItems: 'center',
     justifyContent: 'center',
     backgroundColor: c.surfaceHighlight,
+  },
+  volSlider: {
+    flex: 1,
+    height: 36,
   },
   volTrack: {
     flex: 1,

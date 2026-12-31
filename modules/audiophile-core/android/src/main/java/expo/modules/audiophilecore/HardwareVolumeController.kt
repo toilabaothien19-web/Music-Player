@@ -4,8 +4,10 @@ import android.content.Context
 import android.media.AudioManager
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.support.v4.media.session.MediaSessionCompat
 import android.support.v4.media.session.PlaybackStateCompat
+import android.view.KeyEvent
 import androidx.media.VolumeProviderCompat
 import kotlin.math.roundToInt
 
@@ -20,7 +22,7 @@ class HardwareVolumeController(
   private val context: Context,
   private val volumeStore: DacVolumeStore,
   private val usbManager: () -> UsbDacManager?,
-  private val onVolumeChanged: (db: Float, isHardware: Boolean) -> Unit,
+  private val onVolumeChanged: (db: Float, isHardware: Boolean, source: String) -> Unit,
 ) {
   private enum class AttachedTarget { NONE, SERVICE, FALLBACK }
 
@@ -30,6 +32,9 @@ class HardwareVolumeController(
   // Mutated only on Main Looper inside syncAttachmentOnMain / onServiceStarted / release.
   private var attachedTarget: AttachedTarget = AttachedTarget.NONE
   private val deferredDeactivateRunnable = Runnable { syncAttachmentOnMain() }
+
+  @Volatile
+  private var lastForegroundKeyMs: Long = 0L
 
   @Volatile
   var enabled: Boolean = true
@@ -51,6 +56,10 @@ class HardwareVolumeController(
 
   @Volatile
   private var isPlaying: Boolean = false
+
+  init {
+    activeInstance = this
+  }
 
   fun configure(enabled: Boolean, stepDb: Float) {
     this.enabled = enabled
@@ -215,17 +224,17 @@ class HardwareVolumeController(
     }
   }
 
-  private fun applyVolumeDb(nextDb: Float) {
+  private fun applyVolumeDb(nextDb: Float, source: String = SOURCE_REMOTE_PROVIDER) {
     val raw = nextDb.coerceIn(MUTE_DB, 0f)
     val clamped = if (raw > -0.01f) 0f else raw
     currentDb = clamped
     val pct = dbToVolumePercent(clamped)
     updateProviderVolume(pct)
     val useHw = shouldUseHardware()
-    onVolumeChanged(clamped, useHw)
+    onVolumeChanged(clamped, useHw, source)
   }
 
-  private fun adjust(direction: Int) {
+  private fun adjust(direction: Int, source: String = SOURCE_REMOTE_PROVIDER) {
     if (direction == 0) return
     val targetDb = when {
       direction > 0 && currentDb < -60f -> -60f
@@ -234,7 +243,7 @@ class HardwareVolumeController(
       direction > 0 -> currentDb + stepDb
       else -> currentDb - stepDb
     }
-    applyVolumeDb(targetDb)
+    applyVolumeDb(targetDb, source)
   }
 
   private fun ensureProvider(): VolumeProviderCompat {
@@ -248,7 +257,7 @@ class HardwareVolumeController(
       dbToVolumePercent(currentDb),
     ) {
       override fun onAdjustVolume(direction: Int) {
-        adjust(direction)
+        adjust(direction, SOURCE_REMOTE_PROVIDER)
       }
 
       override fun onSetVolumeTo(volume: Int) {
@@ -259,7 +268,7 @@ class HardwareVolumeController(
         if (currentVolume != targetPct) {
           updateProviderVolume(targetPct)
         }
-        onVolumeChanged(clamped, shouldUseHardware())
+        onVolumeChanged(clamped, shouldUseHardware(), SOURCE_REMOTE_PROVIDER)
       }
     }
     activeProvider = provider
@@ -333,6 +342,9 @@ class HardwareVolumeController(
   }
 
   fun release() {
+    if (activeInstance === this) {
+      activeInstance = null
+    }
     cancelPendingDeactivate()
     mainHandler.post {
       cancelPendingDeactivate()
@@ -352,8 +364,47 @@ class HardwareVolumeController(
 
   companion object {
     const val MUTE_DB = -96.0f
+    const val SOURCE_FOREGROUND_KEY = "foreground_key"
+    const val SOURCE_REMOTE_PROVIDER = "remote_provider"
     private const val MUTE_THRESHOLD_DB = -60.25f
     private const val TRACK_TRANSITION_GRACE_MS = 500L
+    private const val FOREGROUND_REPEAT_MIN_MS = 70L
+
+    @Volatile
+    private var activeInstance: HardwareVolumeController? = null
+
+    /**
+     * Intercepts `KEYCODE_VOLUME_UP` / `KEYCODE_VOLUME_DOWN` in `MainActivity.dispatchKeyEvent`
+     * while USB Exclusive playback is active so Samsung `SecVolumeDialog` never flashes over
+     * the app's floating HUD. Returns `false` immediately for `fixed_100`, paused/stopped,
+     * disconnected, or non-USB routes.
+     */
+    @JvmStatic
+    fun handleForegroundKeyEvent(event: KeyEvent): Boolean {
+      if (event.keyCode != KeyEvent.KEYCODE_VOLUME_UP &&
+        event.keyCode != KeyEvent.KEYCODE_VOLUME_DOWN
+      ) {
+        return false
+      }
+      val ctrl = activeInstance ?: return false
+      if (!ctrl.shouldIntercept()) {
+        return false
+      }
+      return when (event.action) {
+        KeyEvent.ACTION_DOWN -> {
+          val now = SystemClock.uptimeMillis()
+          if (event.repeatCount > 0 && now - ctrl.lastForegroundKeyMs < FOREGROUND_REPEAT_MIN_MS) {
+            return true
+          }
+          ctrl.lastForegroundKeyMs = now
+          val dir = if (event.keyCode == KeyEvent.KEYCODE_VOLUME_UP) 1 else -1
+          ctrl.adjust(dir, SOURCE_FOREGROUND_KEY)
+          true
+        }
+        KeyEvent.ACTION_UP -> true
+        else -> false
+      }
+    }
 
     fun dbToVolumePercent(db: Float): Int {
       if (db <= MUTE_THRESHOLD_DB) return 0
