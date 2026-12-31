@@ -37,6 +37,7 @@ export function UsbVolumePromptModal() {
     title: string;
     description: string;
     badge?: { text: string; ok: boolean };
+    warning?: string;
   }[] = [
     {
       value: 'dac_hardware',
@@ -58,6 +59,9 @@ export function UsbVolumePromptModal() {
       title: t('Fixed 0 dB / Bit-Perfect'),
       description: t(
         'Full-scale 0 dB output; use the physical volume buttons or knob on your DAC.',
+      ),
+      warning: t(
+        'Warning: Outputs 100% (0 dB) — may damage hearing if your dongle has no physical volume buttons.',
       ),
     },
   ];
@@ -135,6 +139,12 @@ export function UsbVolumePromptModal() {
                           >
                             {opt.badge.text}
                           </Text>
+                        </View>
+                      ) : null}
+                      {opt.warning ? (
+                        <View style={styles.warningBox}>
+                          <Icon name="warning-outline" size={14} color="#EF4444" />
+                          <Text style={styles.warningText}>{opt.warning}</Text>
                         </View>
                       ) : null}
                     </View>
@@ -390,6 +400,25 @@ const styles = themed((colors) => ({
     color: colors.onAccent,
     fontSize: fontSize.sm,
     fontWeight: '700',
+  },
+  warningBox: {
+    flexDirection: 'row',
+    alignItems: 'flex-start',
+    gap: spacing.xs,
+    marginTop: 4,
+    paddingHorizontal: spacing.xs + 2,
+    paddingVertical: 5,
+    borderRadius: radius.sm,
+    backgroundColor: 'rgba(239,68,68,0.14)',
+    borderWidth: 0.5,
+    borderColor: 'rgba(239,68,68,0.45)',
+  },
+  warningText: {
+    flex: 1,
+    color: '#EF4444',
+    fontSize: 11,
+    fontWeight: '600',
+    lineHeight: 15,
   },
   pressed: {
     opacity: 0.72,

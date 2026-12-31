@@ -25,7 +25,7 @@ import org.json.JSONObject
 class UsbDacManager(
   private val context: Context,
   private val volumeStore: DacVolumeStore,
-  private val onApplyInitialVolume: (initialDb: Float, hasVolCtrl: Boolean) -> Unit = { _, _ -> },
+  private val onApplyInitialVolume: (initialDb: Float, hasVolCtrl: Boolean, effectiveMode: String, hasSavedMode: Boolean) -> Unit = { _, _, _, _ -> },
   private val onDacEvent: (attached: Boolean, connected: Boolean, dacInfo: Map<String, Any?>?, reason: String?) -> Unit,
 ) {
   private val usbManager: UsbManager? =
@@ -39,6 +39,7 @@ class UsbDacManager(
   private var activeDevice: UsbDevice? = null
   private var activeConnection: UsbDeviceConnection? = null
   private var activeHasVolCtrl: Boolean = false
+  private var activeUacVersion: String? = null
   @Volatile
   private var volumeControlMode: String = "auto"
   @Volatile
@@ -317,19 +318,24 @@ class UsbDacManager(
 
     // Safe volume protection: first connection starts at safe attenuation (e.g. -20 dB)
     // unless safe volume is disabled, in which case reuse the DAC's probed GET_CUR level.
+    // Unseen DACs always start in "auto" mode (never inheriting fixed_100 from another DAC).
+    val (effectiveMode, hasSavedMode) = volumeStore.resolveVolumeControlMode(vidPid)
     val (initialDb, isFirst) = volumeStore.resolveInitialVolume(vidPid, probedHwDb)
 
     activeDevice = device
     activeConnection = conn
     activeHasVolCtrl = hasVolCtrl
+    activeUacVersion = uacVersion ?: "UAC"
 
-    onApplyInitialVolume(initialDb, hasVolCtrl)
+    onApplyInitialVolume(initialDb, hasVolCtrl, effectiveMode, hasSavedMode)
 
     val info = deviceToMap(device, true).toMutableMap().apply {
       put("uacVersion", uacVersion ?: "UAC")
       put("hasVolumeControl", hasVolCtrl)
       put("initialVolumeDb", initialDb.toDouble())
       put("isFirstConnection", isFirst)
+      put("effectiveVolumeControlMode", effectiveMode)
+      put("hasSavedVolumeMode", hasSavedMode)
     }
 
     onDacEvent(true, true, info, "connected")
@@ -433,6 +439,7 @@ class UsbDacManager(
     activeConnection = null
     activeDevice = null
     activeHasVolCtrl = false
+    activeUacVersion = null
     if (conn != null) {
       releaseClaimed(conn)
     }
@@ -451,14 +458,21 @@ class UsbDacManager(
   private fun formatVidPid(device: UsbDevice): String =
     String.format("%04X:%04X", device.vendorId, device.productId)
 
-  private fun deviceToMap(device: UsbDevice, connected: Boolean): Map<String, Any?> = mapOf(
-    "deviceId" to device.deviceId,
-    "vendorId" to device.vendorId,
-    "productId" to device.productId,
-    "vidPid" to formatVidPid(device),
-    "productName" to (device.productName ?: "USB Audio DAC"),
-    "manufacturerName" to (device.manufacturerName ?: "Unknown"),
-    "hasPermission" to (usbManager?.hasPermission(device) == true),
-    "connected" to connected,
-  )
+  private fun deviceToMap(device: UsbDevice, connected: Boolean): Map<String, Any?> {
+    val map = mutableMapOf<String, Any?>(
+      "deviceId" to device.deviceId,
+      "vendorId" to device.vendorId,
+      "productId" to device.productId,
+      "vidPid" to formatVidPid(device),
+      "productName" to (device.productName ?: "USB Audio DAC"),
+      "manufacturerName" to (device.manufacturerName ?: "Unknown"),
+      "hasPermission" to (usbManager?.hasPermission(device) == true),
+      "connected" to connected,
+    )
+    if (connected && activeDevice?.deviceId == device.deviceId) {
+      map["hasVolumeControl"] = activeHasVolCtrl
+      map["uacVersion"] = activeUacVersion ?: "UAC"
+    }
+    return map
+  }
 }

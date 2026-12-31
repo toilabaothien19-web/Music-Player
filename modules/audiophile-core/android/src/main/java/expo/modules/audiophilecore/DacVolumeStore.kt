@@ -47,16 +47,66 @@ class DacVolumeStore(context: Context) {
     }
   }
 
+  fun getSavedVolume(vidPid: String): Float? {
+    val key = volumeKey(vidPid)
+    return if (prefs.contains(key)) {
+      prefs.getFloat(key, DEFAULT_SAFE_DB).coerceIn(-127f, 0f)
+    } else {
+      null
+    }
+  }
+
   fun saveVolume(vidPid: String, db: Float) {
     prefs.edit().putFloat(volumeKey(vidPid), db.coerceIn(-127f, 0f)).apply()
   }
 
+  fun getVolumeControlMode(vidPid: String): String? {
+    val raw = prefs.getString(modeKey(vidPid), null) ?: return null
+    return if (raw in VALID_MODES) raw else null
+  }
+
+  fun saveVolumeControlMode(vidPid: String, mode: String) {
+    if (mode !in VALID_MODES) return
+    prefs.edit().putString(modeKey(vidPid), mode).apply()
+  }
+
+  /**
+   * Returns Pair(effectiveMode, hasSavedMode).
+   * Unseen DACs always start in `"auto"` so `fixed_100` from a DAC with physical
+   * buttons (e.g. FiiO QX13) never leaks onto a dongle without physical buttons.
+   */
+  fun resolveVolumeControlMode(vidPid: String): Pair<String, Boolean> {
+    val saved = getVolumeControlMode(vidPid)
+    return if (saved != null) {
+      saved to true
+    } else {
+      "auto" to false
+    }
+  }
+
+  /**
+   * Returns a safe attenuation level when leaving `fixed_100`: prefers the DAC's
+   * previously saved attenuated volume, otherwise falls back to `safeInitialDb`
+   * (or `DEFAULT_SAFE_DB`) clamped strictly below 0 dB.
+   */
+  fun resolveReturnVolumeFromFixed100(vidPid: String?): Float {
+    val saved = if (!vidPid.isNullOrBlank()) getSavedVolume(vidPid) else null
+    if (saved != null && saved < -0.05f) {
+      return saved.coerceIn(-127f, 0f)
+    }
+    val safeBase = if (safeVolumeEnabled) safeInitialDb else DEFAULT_SAFE_DB
+    return safeBase.coerceIn(-127f, -0.5f)
+  }
+
   private fun volumeKey(vidPid: String): String = "dac_vol_${vidPid.uppercase()}"
+
+  private fun modeKey(vidPid: String): String = "dac_mode_${vidPid.uppercase()}"
 
   companion object {
     private const val PREFS_NAME = "audiophile_dac_volumes"
     private const val KEY_SAFE_ENABLED = "safe_volume_enabled"
     private const val KEY_SAFE_DB = "safe_volume_db"
     const val DEFAULT_SAFE_DB = -20.0f
+    private val VALID_MODES = setOf("auto", "dac_hardware", "digital", "fixed_100")
   }
 }

@@ -132,6 +132,22 @@ pub trait AudioSink: Send {
     /// Hot-updates the active volume control mode (`auto`, `dac_hardware`, `digital`, `fixed_100`).
     fn set_volume_control_mode(&mut self, _mode: &str) {}
 
+    /// Atomically transitions between volume control modes, draining in-flight buffers
+    /// and ordering attenuation before lifting the other stage to prevent 0 dB spikes.
+    /// Returns `Ok(true)` when the sink now actively enforces hardware volume attenuation.
+    fn transition_volume_mode(
+        &mut self,
+        _prev_mode: &str,
+        next_mode: &str,
+        _target_db: f32,
+    ) -> Result<bool, String> {
+        self.set_volume_control_mode(next_mode);
+        Ok(false)
+    }
+
+    /// Marks hardware Feature Unit volume control as unavailable for this sink instance.
+    fn mark_hardware_volume_unavailable(&mut self) {}
+
     /// Flushes any residual buffered samples at end-of-stream (e.g. zero-padding a final USB URB).
     fn flush(&mut self) {}
 

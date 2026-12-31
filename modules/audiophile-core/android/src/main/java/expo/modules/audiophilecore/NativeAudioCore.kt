@@ -267,6 +267,7 @@ object NativeAudioCore {
     smoothVolumeHandoff: Boolean,
     volumeControlMode: String,
   )
+  @JvmStatic external fun nativeSwitchVolumeControlMode(mode: String, targetDb: Double)
   @JvmStatic external fun nativeResetSignalStats()
   @JvmStatic external fun nativeParseCueFile(path: String): String
   @JvmStatic external fun nativeInspectSacdIso(path: String): String
