@@ -137,14 +137,6 @@ export const SETTINGS_INDEX: SettingEntry[] = [
     ]
   },
   {
-    "label": "Hardware volume",
-    "screen": "audio-engine",
-    "root": "audio-engine",
-    "path": [
-      "Audio Engine & USB DAC"
-    ]
-  },
-  {
     "label": "Safe volume on new DAC",
     "screen": "audio-engine",
     "root": "audio-engine",

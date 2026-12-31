@@ -5,7 +5,7 @@
      `src/i18n/context.jsonc`, and where a string shows up is read off the
      code, so both are fixed at the source and this page follows. -->
 
-Every string the app can show, under the screen it shows up on. 1626 of them.
+Every string the app can show, under the screen it shows up on. 1630 of them.
 The second column is only filled in where the English is ambiguous on its own.
 If one tripped you up and the column is empty, that is worth telling us, and
 the answer goes into `src/i18n/context.jsonc` where the next translator of the
@@ -97,8 +97,10 @@ you are actually typing into, which is easier than reading it here.
 | `BPM` | A property of the audio: beats per minute |
 | `BS2B Crossfeed` |  |
 | `Bypassed` |  |
+| `Cached (Local)` |  |
 | `Changes` | Heading in the update prompt over what a release changes |
 | `Channel balance` |  |
+| `Channel downmix` |  |
 | `Channels` | A property of the audio: mono, stereo |
 | `Checking connection…` |  |
 | `Checking…` |  |
@@ -122,6 +124,7 @@ you are actually typing into, which is easier than reading it here.
 | `Crossfade` | One song fading into the next |
 | `Custom` | Settings › Equalizer, the first option of the preset list: none of the presets below it, the bands left wherever you dragged them. Also `Custom::color`, the heading over your own accent colour in Settings › Appearance (add it to your file if the word needs another form for a colour) |
 | `DAC format` |  |
+| `DAC hardware volume` |  |
 | `DAC supports hardware volume` |  |
 | `Decoding precision` |  |
 | `Default Android Player` |  |
@@ -233,6 +236,7 @@ you are actually typing into, which is easier than reading it here.
 | `Original` | Quality option: the file exactly as it is on the server, nothing transcoded. It also appears in quotes inside two descriptions on those screens, so use the same wording in all three |
 | `Output device` |  |
 | `Output format` |  |
+| `Passive analog adapter (no USB DAC chip)` |  |
 | `Paused` | A state, not an action: the song is stopped for now. Under a person in a Jam, and after the artist on Discord |
 | `People here can join without a code` | Under "Show it on this server" |
 | `Phone speaker` |  |
@@ -337,9 +341,11 @@ you are actually typing into, which is easier than reading it here.
 | `Unpin` | Stop keeping it at the top of its list |
 | `Unpin from cache` |  |
 | `Unpinned from cache` |  |
+| `Unsupported` |  |
 | `Update` | The button that installs a newer version of Resonus Extended. A verb, not a noun: `Update it`, not `An update` |
 | `Update available` |  |
 | `URB errors` |  |
+| `USB DAC` |  |
 | `USB DAC volume mode` |  |
 | `USB Exclusive FD (usbdevfs)` |  |
 | `Using local device library. Enter any URL below to test reachability.` |  |
@@ -372,7 +378,6 @@ you are actually typing into, which is easier than reading it here.
 | `Demos` | Shelf heading: rough recordings made to be passed around rather than released. Kept as-is in Spanish and Catalan, though a language with its own word for these should use it |
 | `Discography` | Everything an artist has released, albums and singles together |
 | `DJ-mixes` | Shelf heading: recordings of several tracks blended one into the next by a DJ. Kept as-is in Spanish and Catalan, since the term travels |
-| `Downloaded` | Badge on something whose files are on the phone |
 | `EPs` | Shelf heading: records longer than a single and shorter than an album |
 | `Field recordings` | Shelf heading: records made of the world itself, nature or a city, rather than of performed music |
 | `Go to artist radio` |  |
@@ -496,7 +501,6 @@ you are actually typing into, which is easier than reading it here.
 | `Add station` | Title of the sheet for adding an internet radio station |
 | `Couldn't load folders.` | Error on the screen, with a Retry button |
 | `Couldn't load playlists.` | Error on the screen, with a Retry button |
-| `Downloaded` | Badge on something whose files are on the phone |
 | `Explore` | The tab holding everything the server has: all albums, artists, songs, genres, stations and folders |
 | `Music` | The name given to the server's folder when it does not have one of its own, browsing by folder |
 | `No playlists yet` | Empty state heading |
@@ -769,9 +773,11 @@ you are actually typing into, which is easier than reading it here.
 | `BPM` | A property of the audio: beats per minute |
 | `BS2B Crossfeed` |  |
 | `Bypassed` |  |
+| `Cached (Local)` |  |
 | `Car` | Fallback label for the car stereo the phone is playing through, beside the devices button, when the system gives no name |
 | `Catch up` | Button: jump to where the Jam is now |
 | `Channel balance` |  |
+| `Channel downmix` |  |
 | `Channels` | A property of the audio: mono, stereo |
 | `Container padded: {src}-bit source / {dac}-bit DAC` |  |
 | `Copy log` |  |
@@ -779,6 +785,7 @@ you are actually typing into, which is easier than reading it here.
 | `Crossfade` | One song fading into the next |
 | `Currently playing on` | Heading above the output the music is coming out of right now, at the top of the output sheet |
 | `DAC format` |  |
+| `DAC hardware volume` |  |
 | `Decoding precision` |  |
 | `Default Android Player` |  |
 | `Devices` | The audio output devices to cast to |
@@ -821,6 +828,7 @@ you are actually typing into, which is easier than reading it here.
 | `Output` | Title of the sheet to choose where the sound comes out: this phone, a speaker, another device |
 | `Output device` |  |
 | `Output format` |  |
+| `Passive analog adapter (no USB DAC chip)` |  |
 | `Pausing…` | In a Jam, while the pause that was asked for arrives |
 | `Phone speaker` |  |
 | `Playback speed` | How fast the audio plays, such as 1.5x |
@@ -869,8 +877,10 @@ you are actually typing into, which is easier than reading it here.
 | `Transcoded` |  |
 | `Transcoded ({rate} kbps)` |  |
 | `Truncated: {src}-bit → {dac}-bit` |  |
+| `Unsupported` |  |
 | `Up next` |  |
 | `URB errors` |  |
+| `USB DAC` |  |
 | `USB Exclusive FD (usbdevfs)` |  |
 | `View queue` | Read out by the screen reader for the button that opens the queue |
 | `Vote` | Button: vote for a song to play sooner in the Jam |
@@ -1183,6 +1193,7 @@ you are actually typing into, which is easier than reading it here.
 | `Crossfeed, Convolver, Skip Silence, Crossfade, and Speed are automatically bypassed 100% when Bit-Perfect mode is on.` |  |
 | `Custom EQ source URL` |  |
 | `Custom source saved` |  |
+| `Digital volume` |  |
 | `Digital volume attenuation temporarily disables Bit-Perfect mode. Switch to DAC Hardware or Fixed 100% for pure bit-perfect output.` |  |
 | `Disconnect USB DAC` |  |
 | `Engine playback speed` |  |
@@ -1973,6 +1984,7 @@ you are actually typing into, which is easier than reading it here.
 | `Output bit depth` |  |
 | `Output format` |  |
 | `Output sample rate` |  |
+| `Passive analog adapter detected (no USB Audio DAC chip). Falling back to Android audio output because USB Exclusive requires a USB Audio DAC.` |  |
 | `Peak hold` |  |
 | `PEQ, AutoEQ, Crossfeed, Convolver & Balance` |  |
 | `Playback stream` |  |
@@ -2231,6 +2243,7 @@ you are actually typing into, which is easier than reading it here.
 | `Download “{name}”?` | Dialog title. `{name}` is an album, artist or playlist |
 | `Download new episodes` | A show's menu: when on, the latest episodes it publishes from now on download by themselves. Never its back catalog |
 | `Download stopped` | Toast: the download was stopped part way |
+| `Downloaded` | Badge on something whose files are on the phone |
 | `Downloading…` | Toast: the download has started. The songs arrive one by one after this |
 | `Episode downloaded` | Toast when one episode finished downloading |
 | `Example lyrics` |  |

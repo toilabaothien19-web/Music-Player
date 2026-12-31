@@ -22,7 +22,14 @@ pub const USB_SUBCLASS_AUDIOSTREAMING: u8 = 0x02;
 pub const AC_HEADER: u8 = 0x01;
 pub const AC_INPUT_TERMINAL: u8 = 0x02;
 pub const AC_OUTPUT_TERMINAL: u8 = 0x03;
+pub const AC_MIXER_UNIT: u8 = 0x04;
+pub const AC_SELECTOR_UNIT: u8 = 0x05;
 pub const AC_FEATURE_UNIT: u8 = 0x06;
+pub const AC_PROCESSING_UNIT_UAC1: u8 = 0x07;
+pub const AC_EFFECT_UNIT_UAC2: u8 = 0x07;
+pub const AC_EXTENSION_UNIT_UAC1: u8 = 0x08;
+pub const AC_PROCESSING_UNIT_UAC2: u8 = 0x08;
+pub const AC_EXTENSION_UNIT_UAC2: u8 = 0x09;
 pub const AC_CLOCK_SOURCE: u8 = 0x0A;
 pub const AC_CLOCK_SELECTOR: u8 = 0x0B;
 
@@ -103,10 +110,25 @@ pub struct ClockSource {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClockSelector {
+    pub id: u8,
+    pub source_ids: Vec<u8>,
+    pub controls: u8,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IntermediateUnit {
+    pub id: u8,
+    pub subtype: u8,
+    pub source_ids: Vec<u8>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InputTerminal {
     pub id: u8,
     pub terminal_type: u16,
     pub assoc_terminal: u8,
+    pub clock_source_id: u8,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -114,6 +136,7 @@ pub struct OutputTerminal {
     pub id: u8,
     pub terminal_type: u16,
     pub source_id: u8,
+    pub clock_source_id: u8,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -198,11 +221,14 @@ pub struct UsbAudioDescriptor {
     pub version: UacVersion,
     pub ac_interface: u8,
     pub clock_sources: Vec<ClockSource>,
+    pub clock_selectors: Vec<ClockSelector>,
     pub input_terminals: Vec<InputTerminal>,
     pub output_terminals: Vec<OutputTerminal>,
+    pub intermediate_units: Vec<IntermediateUnit>,
     pub feature_units: Vec<FeatureUnit>,
     pub alt_settings: Vec<AudioStreamingAltSetting>,
     pub hardware_supported_rates: Vec<u32>,
+    pub clock_source_rates: Vec<(u8, Vec<u32>)>,
 }
 
 fn output_terminal_priority(terminal_type: u16) -> u8 {
@@ -268,6 +294,121 @@ impl UsbAudioDescriptor {
         self.clock_sources.first().map(|c| c.id)
     }
 
+    pub fn clock_entity_for_terminal(&self, terminal_link: Option<u8>) -> Option<u8> {
+        if let Some(tl) = terminal_link {
+            if let Some(it) = self.input_terminals.iter().find(|it| it.id == tl) {
+                if it.clock_source_id != 0 {
+                    return Some(it.clock_source_id);
+                }
+            }
+            for ot in &self.output_terminals {
+                if ot.terminal_type == 0x0101 || ot.clock_source_id == 0 {
+                    continue;
+                }
+                if self.unit_reaches_input_terminal(ot.source_id, tl) {
+                    return Some(ot.clock_source_id);
+                }
+            }
+        }
+        for it in &self.input_terminals {
+            if it.terminal_type == 0x0101 && it.clock_source_id != 0 {
+                return Some(it.clock_source_id);
+            }
+        }
+        self.primary_clock_source_id()
+    }
+
+    fn unit_reaches_input_terminal(&self, start_id: u8, target_it: u8) -> bool {
+        let mut stack = vec![start_id];
+        let mut visited = Vec::with_capacity(8);
+        while let Some(cur_id) = stack.pop() {
+            if cur_id == 0 || visited.contains(&cur_id) {
+                continue;
+            }
+            if cur_id == target_it {
+                return true;
+            }
+            visited.push(cur_id);
+            if let Some(fu) = self.feature_units.iter().find(|f| f.id == cur_id) {
+                stack.push(fu.source_id);
+            } else if let Some(iu) = self.intermediate_units.iter().find(|u| u.id == cur_id) {
+                for &src in &iu.source_ids {
+                    stack.push(src);
+                }
+            }
+        }
+        false
+    }
+
+    fn expand_clock_entity(&self, entity_id: u8, visited: &mut Vec<u8>, out: &mut Vec<u8>) {
+        if entity_id == 0 || visited.contains(&entity_id) {
+            return;
+        }
+        visited.push(entity_id);
+        if self.clock_sources.iter().any(|c| c.id == entity_id) {
+            if !out.contains(&entity_id) {
+                out.push(entity_id);
+            }
+            return;
+        }
+        if let Some(sel) = self.clock_selectors.iter().find(|s| s.id == entity_id) {
+            for &pin_id in &sel.source_ids {
+                self.expand_clock_entity(pin_id, visited, out);
+            }
+        }
+    }
+
+    pub fn clock_source_ids_for_terminal(&self, terminal_link: Option<u8>) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut visited = Vec::new();
+        if let Some(root) = self.clock_entity_for_terminal(terminal_link) {
+            self.expand_clock_entity(root, &mut visited, &mut out);
+        }
+        if out.is_empty() {
+            for cs in &self.clock_sources {
+                if !out.contains(&cs.id) {
+                    out.push(cs.id);
+                }
+            }
+        }
+        out
+    }
+
+    pub fn clock_selector_pin_for_source(
+        &self,
+        terminal_link: Option<u8>,
+        target_cs_id: u8,
+    ) -> Option<(u8, u8)> {
+        let find_in_selector = |sel: &ClockSelector| -> Option<(u8, u8)> {
+            for (idx, &pin_id) in sel.source_ids.iter().enumerate() {
+                if pin_id == target_cs_id {
+                    return Some((sel.id, (idx + 1) as u8));
+                }
+                let mut visited = vec![sel.id];
+                let mut expanded = Vec::new();
+                self.expand_clock_entity(pin_id, &mut visited, &mut expanded);
+                if expanded.contains(&target_cs_id) {
+                    return Some((sel.id, (idx + 1) as u8));
+                }
+            }
+            None
+        };
+
+        if let Some(root) = self.clock_entity_for_terminal(terminal_link) {
+            if let Some(sel) = self.clock_selectors.iter().find(|s| s.id == root) {
+                if let Some(found) = find_in_selector(sel) {
+                    return Some(found);
+                }
+            }
+        }
+        for sel in &self.clock_selectors {
+            if let Some(found) = find_in_selector(sel) {
+                return Some(found);
+            }
+        }
+        None
+    }
+
     fn playback_feature_unit(
         &self,
         active_terminal_link: Option<u8>,
@@ -286,42 +427,43 @@ impl UsbAudioDescriptor {
                     continue;
                 }
                 let ot_rank = output_terminal_priority(ot.terminal_type);
-                let mut cur_id = ot.source_id;
-                let mut visited = Vec::with_capacity(8);
-                let mut chain_fu: Option<&FeatureUnit> = None;
-                let mut term_match_rank: Option<u8> = None;
+                let mut stack: Vec<(u8, Option<&FeatureUnit>, Vec<u8>)> =
+                    vec![(ot.source_id, None, Vec::with_capacity(8))];
 
-                while cur_id != 0 && !visited.contains(&cur_id) {
-                    visited.push(cur_id);
-                    if let Some(it) = self.input_terminals.iter().find(|it| it.id == cur_id) {
-                        // Reject any path sourced from a microphone / capture input terminal (0x02xx).
-                        if (it.terminal_type & 0xFF00) == 0x0200 {
-                            term_match_rank = None;
-                            break;
-                        }
-                        if active_terminal_link.is_some_and(|tl| tl == it.id) {
-                            term_match_rank = Some(0);
-                        } else if it.terminal_type == 0x0101 {
-                            term_match_rank = Some(1);
-                        } else {
-                            term_match_rank = Some(2);
-                        }
-                        break;
-                    }
-                    if let Some(fu) = self.feature_units.iter().find(|f| f.id == cur_id) {
-                        if chain_fu.is_none() && matches_req(fu) {
-                            chain_fu = Some(fu);
-                        }
-                        cur_id = fu.source_id;
+                while let Some((cur_id, chain_fu, mut path)) = stack.pop() {
+                    if cur_id == 0 || path.contains(&cur_id) {
                         continue;
                     }
-                    break;
-                }
-
-                if let (Some(fu), Some(t_rank)) = (chain_fu, term_match_rank) {
-                    let key = (t_rank, ot_rank, ot.id);
-                    if best.is_none_or(|(best_key, _)| key < best_key) {
-                        best = Some((key, fu));
+                    path.push(cur_id);
+                    if let Some(it) = self.input_terminals.iter().find(|it| it.id == cur_id) {
+                        // Reject any branch sourced from a microphone / capture input terminal (0x02xx).
+                        if (it.terminal_type & 0xFF00) == 0x0200 {
+                            continue;
+                        }
+                        let t_rank = if active_terminal_link.is_some_and(|tl| tl == it.id) {
+                            0
+                        } else if it.terminal_type == 0x0101 {
+                            1
+                        } else {
+                            2
+                        };
+                        if let Some(fu) = chain_fu {
+                            let key = (t_rank, ot_rank, ot.id);
+                            if best.is_none_or(|(best_key, _)| key < best_key) {
+                                best = Some((key, fu));
+                            }
+                        }
+                        continue;
+                    }
+                    if let Some(fu) = self.feature_units.iter().find(|f| f.id == cur_id) {
+                        let next_fu = chain_fu.or_else(|| if matches_req(fu) { Some(fu) } else { None });
+                        stack.push((fu.source_id, next_fu, path));
+                        continue;
+                    }
+                    if let Some(iu) = self.intermediate_units.iter().find(|u| u.id == cur_id) {
+                        for &src_id in iu.source_ids.iter().rev() {
+                            stack.push((src_id, chain_fu, path.clone()));
+                        }
                     }
                 }
             }
@@ -376,6 +518,16 @@ impl UsbAudioDescriptor {
                 cs.id, cs.attributes, cs.controls, cs.assoc_terminal
             );
         }
+        for sel in &self.clock_selectors {
+            let pins: Vec<String> = sel.source_ids.iter().map(|id| id.to_string()).collect();
+            let _ = writeln!(
+                out,
+                "│  ├─ ClockSelector ID={} pins=[{}] ctrl=0x{:02X}",
+                sel.id,
+                pins.join(", "),
+                sel.controls
+            );
+        }
         if !self.hardware_supported_rates.is_empty() {
             let rates: Vec<String> = self
                 .hardware_supported_rates
@@ -392,15 +544,25 @@ impl UsbAudioDescriptor {
         for it in &self.input_terminals {
             let _ = writeln!(
                 out,
-                "│  ├─ InputTerminal ID={} type=0x{:04X} assoc={}",
-                it.id, it.terminal_type, it.assoc_terminal
+                "│  ├─ InputTerminal ID={} type=0x{:04X} assoc={} clk={}",
+                it.id, it.terminal_type, it.assoc_terminal, it.clock_source_id
             );
         }
         for ot in &self.output_terminals {
             let _ = writeln!(
                 out,
-                "│  ├─ OutputTerminal ID={} type=0x{:04X} src={}",
-                ot.id, ot.terminal_type, ot.source_id
+                "│  ├─ OutputTerminal ID={} type=0x{:04X} src={} clk={}",
+                ot.id, ot.terminal_type, ot.source_id, ot.clock_source_id
+            );
+        }
+        for iu in &self.intermediate_units {
+            let srcs: Vec<String> = iu.source_ids.iter().map(|id| id.to_string()).collect();
+            let _ = writeln!(
+                out,
+                "│  ├─ Unit ID={} subtype=0x{:02X} srcs=[{}]",
+                iu.id,
+                iu.subtype,
+                srcs.join(", ")
             );
         }
         for fu in &self.feature_units {
@@ -490,8 +652,10 @@ pub fn parse_usb_descriptors(raw: &[u8]) -> Result<UsbAudioDescriptor, String> {
     let mut version = UacVersion::Uac1;
     let mut ac_interface: Option<u8> = None;
     let mut clock_sources = Vec::new();
+    let mut clock_selectors = Vec::new();
     let mut input_terminals = Vec::new();
     let mut output_terminals = Vec::new();
+    let mut intermediate_units = Vec::new();
     let mut feature_units = Vec::new();
     let mut alt_settings: Vec<AudioStreamingAltSetting> = Vec::new();
 
@@ -514,8 +678,10 @@ pub fn parse_usb_descriptors(raw: &[u8]) -> Result<UsbAudioDescriptor, String> {
             if config_seen > 1
                 && (!alt_settings.is_empty()
                     || !clock_sources.is_empty()
+                    || !clock_selectors.is_empty()
                     || !input_terminals.is_empty()
                     || !output_terminals.is_empty()
+                    || !intermediate_units.is_empty()
                     || !feature_units.is_empty())
             {
                 break;
@@ -582,17 +748,29 @@ pub fn parse_usb_descriptors(raw: &[u8]) -> Result<UsbAudioDescriptor, String> {
                             }
                         }
                         AC_INPUT_TERMINAL if d.len() >= 7 => {
+                            let clock_source_id = if version == UacVersion::Uac2 && d.len() >= 8 {
+                                d[7]
+                            } else {
+                                0
+                            };
                             input_terminals.push(InputTerminal {
                                 id: d[3],
                                 terminal_type: u16::from_le_bytes([d[4], d[5]]),
                                 assoc_terminal: d[6],
+                                clock_source_id,
                             });
                         }
                         AC_OUTPUT_TERMINAL if d.len() >= 8 => {
+                            let clock_source_id = if version == UacVersion::Uac2 && d.len() >= 9 {
+                                d[8]
+                            } else {
+                                0
+                            };
                             output_terminals.push(OutputTerminal {
                                 id: d[3],
                                 terminal_type: u16::from_le_bytes([d[4], d[5]]),
                                 source_id: d[7],
+                                clock_source_id,
                             });
                         }
                         AC_CLOCK_SOURCE if d.len() >= 8 => {
@@ -601,6 +779,53 @@ pub fn parse_usb_descriptors(raw: &[u8]) -> Result<UsbAudioDescriptor, String> {
                                 attributes: d[4],
                                 controls: d[5],
                                 assoc_terminal: d[6],
+                            });
+                        }
+                        AC_CLOCK_SELECTOR if d.len() >= 6 => {
+                            let id = d[3];
+                            let nr_pins = d[4] as usize;
+                            let end = (5 + nr_pins).min(d.len());
+                            let source_ids = d[5..end].to_vec();
+                            let controls = d.get(5 + nr_pins).copied().unwrap_or(0);
+                            clock_selectors.push(ClockSelector {
+                                id,
+                                source_ids,
+                                controls,
+                            });
+                        }
+                        AC_MIXER_UNIT | AC_SELECTOR_UNIT if d.len() >= 6 => {
+                            let id = d[3];
+                            let nr_pins = d[4] as usize;
+                            let end = (5 + nr_pins).min(d.len());
+                            intermediate_units.push(IntermediateUnit {
+                                id,
+                                subtype,
+                                source_ids: d[5..end].to_vec(),
+                            });
+                        }
+                        AC_EFFECT_UNIT_UAC2 if version == UacVersion::Uac2 && d.len() >= 7 => {
+                            intermediate_units.push(IntermediateUnit {
+                                id: d[3],
+                                subtype,
+                                source_ids: vec![d[6]],
+                            });
+                        }
+                        AC_PROCESSING_UNIT_UAC1 if version == UacVersion::Uac1 && d.len() >= 8 => {
+                            let nr_pins = d[6] as usize;
+                            let end = (7 + nr_pins).min(d.len());
+                            intermediate_units.push(IntermediateUnit {
+                                id: d[3],
+                                subtype,
+                                source_ids: d[7..end].to_vec(),
+                            });
+                        }
+                        AC_PROCESSING_UNIT_UAC2 | AC_EXTENSION_UNIT_UAC2 if d.len() >= 8 => {
+                            let nr_pins = d[6] as usize;
+                            let end = (7 + nr_pins).min(d.len());
+                            intermediate_units.push(IntermediateUnit {
+                                id: d[3],
+                                subtype,
+                                source_ids: d[7..end].to_vec(),
                             });
                         }
                         AC_FEATURE_UNIT if d.len() >= 7 => {
@@ -704,14 +929,12 @@ pub fn parse_usb_descriptors(raw: &[u8]) -> Result<UsbAudioDescriptor, String> {
                                     alt.format_type = d[5];
                                     alt.format_tag = u32::from_le_bytes([d[6], d[7], d[8], d[9]]);
                                     alt.channels = d[10];
-                                    if (alt.format_tag & UAC2_FORMAT_RAW_DATA) != 0
-                                        || (alt.format_tag & UAC2_FORMAT_DSD_NATIVE_BIT) != 0
-                                        || alt.format_tag == UAC2_FORMAT_DSD_DOP_BIT
+                                    if (alt.format_tag
+                                        & (UAC2_FORMAT_RAW_DATA | UAC2_FORMAT_DSD_NATIVE_BIT))
+                                        != 0
+                                        && (alt.format_tag & UAC2_FORMAT_PCM) == 0
                                     {
-                                        // Treat explicit UAC2 raw DSD / raw data format bits as DSD
-                                        if alt.format_tag != UAC2_FORMAT_PCM {
-                                            alt.is_raw_dsd = true;
-                                        }
+                                        alt.is_raw_dsd = true;
                                     }
                                 } else if d.len() >= 7 {
                                     alt.terminal_link = d[3];
@@ -828,6 +1051,12 @@ pub fn parse_usb_descriptors(raw: &[u8]) -> Result<UsbAudioDescriptor, String> {
             dedup_clocks.push(cs);
         }
     }
+    let mut dedup_selectors: Vec<ClockSelector> = Vec::with_capacity(clock_selectors.len());
+    for sel in clock_selectors {
+        if !dedup_selectors.iter().any(|existing| existing.id == sel.id) {
+            dedup_selectors.push(sel);
+        }
+    }
     let mut dedup_inputs: Vec<InputTerminal> = Vec::with_capacity(input_terminals.len());
     for it in input_terminals {
         if !dedup_inputs.iter().any(|existing| existing.id == it.id) {
@@ -838,6 +1067,12 @@ pub fn parse_usb_descriptors(raw: &[u8]) -> Result<UsbAudioDescriptor, String> {
     for ot in output_terminals {
         if !dedup_outputs.iter().any(|existing| existing.id == ot.id) {
             dedup_outputs.push(ot);
+        }
+    }
+    let mut dedup_units: Vec<IntermediateUnit> = Vec::with_capacity(intermediate_units.len());
+    for iu in intermediate_units {
+        if !dedup_units.iter().any(|existing| existing.id == iu.id) {
+            dedup_units.push(iu);
         }
     }
     let mut dedup_fus: Vec<FeatureUnit> = Vec::with_capacity(feature_units.len());
@@ -906,11 +1141,14 @@ pub fn parse_usb_descriptors(raw: &[u8]) -> Result<UsbAudioDescriptor, String> {
         version,
         ac_interface: ac_if,
         clock_sources: dedup_clocks,
+        clock_selectors: dedup_selectors,
         input_terminals: dedup_inputs,
         output_terminals: dedup_outputs,
+        intermediate_units: dedup_units,
         feature_units: dedup_fus,
         alt_settings: dedup_alts,
         hardware_supported_rates: Vec::new(),
+        clock_source_rates: Vec::new(),
     })
 }
 
@@ -1426,5 +1664,113 @@ mod tests {
         assert!(desc.playback_volume_feature_unit(Some(1)).is_none());
         assert!(desc.playback_volume_feature_unit(None).is_none());
         assert!(!desc.has_volume_control());
+    }
+
+    #[test]
+    fn parses_uac2_clock_selector_and_terminal_clock_links() {
+        let raw = vec![
+            9, USB_DESC_CONFIG, 0x00, 0x00, 2, 1, 0, 0x80, 50,
+            9, USB_DESC_INTERFACE, 0, 0, 0, USB_CLASS_AUDIO, USB_SUBCLASS_AUDIOCONTROL, 0x20, 0,
+            9, USB_DESC_CS_INTERFACE, AC_HEADER, 0x00, 0x02, 0x08, 0x40, 0x00, 0x00,
+            // Dual crystals: CS 41 (44.1k family) and CS 42 (48k family) behind ClockSelector 40
+            8, USB_DESC_CS_INTERFACE, AC_CLOCK_SOURCE, 41, 0x01, 0x07, 0, 0,
+            8, USB_DESC_CS_INTERFACE, AC_CLOCK_SOURCE, 42, 0x01, 0x07, 0, 0,
+            8, USB_DESC_CS_INTERFACE, AC_CLOCK_SELECTOR, 40, 2, 41, 42, 0x03,
+            // UAC2 InputTerminal ID=1 linked to ClockSelector 40
+            17, USB_DESC_CS_INTERFACE, AC_INPUT_TERMINAL, 1, 0x01, 0x01, 0, 40, 2, 0x03, 0, 0, 0, 0, 0, 0, 0,
+            // UAC2 FeatureUnit ID=10 sourced from IT 1
+            18, USB_DESC_CS_INTERFACE, AC_FEATURE_UNIT, 10, 1,
+            0x0F, 0, 0, 0, 0x0F, 0, 0, 0, 0x0F, 0, 0, 0, 0,
+            // UAC2 OutputTerminal ID=3 Headphones sourced from FU 10, clocked by CSel 40
+            12, USB_DESC_CS_INTERFACE, AC_OUTPUT_TERMINAL, 3, 0x02, 0x03, 0, 10, 40, 0, 0, 0,
+            9, USB_DESC_INTERFACE, 1, 1, 1, USB_CLASS_AUDIO, USB_SUBCLASS_AUDIOSTREAMING, 0x20, 0,
+            16, USB_DESC_CS_INTERFACE, AS_GENERAL, 1, 0, 1, 0x01, 0, 0, 0, 2, 0x03, 0, 0, 0, 0,
+            6, USB_DESC_CS_INTERFACE, AS_FORMAT_TYPE, 1, 4, 24,
+            7, USB_DESC_ENDPOINT, 0x01, EP_TYPE_ISOCH | EP_SYNC_ASYNC, 0x00, 0x01, 1,
+        ];
+
+        let desc = parse_usb_descriptors(&raw).expect("uac2 clock selector parse");
+        assert_eq!(desc.clock_selectors.len(), 1);
+        assert_eq!(desc.clock_selectors[0].id, 40);
+        assert_eq!(desc.clock_selectors[0].source_ids, vec![41, 42]);
+        assert_eq!(desc.clock_entity_for_terminal(Some(1)), Some(40));
+        assert_eq!(desc.clock_source_ids_for_terminal(Some(1)), vec![41, 42]);
+        assert_eq!(desc.clock_selector_pin_for_source(Some(1), 41), Some((40, 1)));
+        assert_eq!(desc.clock_selector_pin_for_source(Some(1), 42), Some((40, 2)));
+        let tree = desc.format_descriptor_tree();
+        assert!(tree.contains("ClockSelector ID=40 pins=[41, 42]"));
+        assert!(tree.contains("clk=40"));
+    }
+
+    #[test]
+    fn uac2_dop_and_pcm_plus_raw_bits_are_not_raw_dsd() {
+        let make_uac2_with_fmt = |bm_formats: u32| -> Vec<u8> {
+            let f = bm_formats.to_le_bytes();
+            vec![
+                9, USB_DESC_CONFIG, 0x00, 0x00, 2, 1, 0, 0x80, 50,
+                9, USB_DESC_INTERFACE, 0, 0, 0, USB_CLASS_AUDIO, USB_SUBCLASS_AUDIOCONTROL, 0x20, 0,
+                9, USB_DESC_CS_INTERFACE, AC_HEADER, 0x00, 0x02, 0x08, 0x20, 0x00, 0x00,
+                8, USB_DESC_CS_INTERFACE, AC_CLOCK_SOURCE, 41, 0x01, 0x07, 0, 0,
+                9, USB_DESC_INTERFACE, 1, 1, 1, USB_CLASS_AUDIO, USB_SUBCLASS_AUDIOSTREAMING, 0x20, 0,
+                16, USB_DESC_CS_INTERFACE, AS_GENERAL, 1, 0, 1, f[0], f[1], f[2], f[3], 2, 0x03, 0, 0, 0, 0,
+                6, USB_DESC_CS_INTERFACE, AS_FORMAT_TYPE, 1, 4, 32,
+                7, USB_DESC_ENDPOINT, 0x01, EP_TYPE_ISOCH | EP_SYNC_ASYNC, 0x00, 0x01, 1,
+            ]
+        };
+
+        // DoP-only (0x10) must NOT be treated as markerless raw DSD.
+        let dop = parse_usb_descriptors(&make_uac2_with_fmt(UAC2_FORMAT_DSD_DOP_BIT)).unwrap();
+        assert!(!dop.alt_settings[0].is_raw_dsd);
+
+        // PCM | DoP (0x11) and PCM | RAW_DATA (0x8000_0001) must stay PCM.
+        let pcm_dop =
+            parse_usb_descriptors(&make_uac2_with_fmt(UAC2_FORMAT_PCM | UAC2_FORMAT_DSD_DOP_BIT))
+                .unwrap();
+        assert!(!pcm_dop.alt_settings[0].is_raw_dsd);
+
+        let pcm_raw =
+            parse_usb_descriptors(&make_uac2_with_fmt(UAC2_FORMAT_PCM | UAC2_FORMAT_RAW_DATA))
+                .unwrap();
+        assert!(!pcm_raw.alt_settings[0].is_raw_dsd);
+
+        // Pure RAW_DATA and pure DSD_NATIVE_BIT MUST be treated as raw DSD.
+        let raw_only = parse_usb_descriptors(&make_uac2_with_fmt(UAC2_FORMAT_RAW_DATA)).unwrap();
+        assert!(raw_only.alt_settings[0].is_raw_dsd);
+
+        let native_only =
+            parse_usb_descriptors(&make_uac2_with_fmt(UAC2_FORMAT_DSD_NATIVE_BIT)).unwrap();
+        assert!(native_only.alt_settings[0].is_raw_dsd);
+    }
+
+    #[test]
+    fn playback_feature_unit_traverses_mixer_and_selector_while_rejecting_mic() {
+        let raw = vec![
+            9, USB_DESC_CONFIG, 0x00, 0x00, 2, 1, 0, 0x80, 50,
+            9, USB_DESC_INTERFACE, 0, 0, 0, USB_CLASS_AUDIO, USB_SUBCLASS_AUDIOCONTROL, 0x00, 0,
+            9, USB_DESC_CS_INTERFACE, AC_HEADER, 0x00, 0x01, 0x50, 0x00, 1, 1,
+            // IT 1 = USB Streaming (playback), IT 2 = Microphone (capture)
+            12, USB_DESC_CS_INTERFACE, AC_INPUT_TERMINAL, 1, 0x01, 0x01, 0, 2, 0x03, 0x00, 0, 0,
+            12, USB_DESC_CS_INTERFACE, AC_INPUT_TERMINAL, 2, 0x01, 0x02, 0, 1, 0x01, 0x00, 0, 0,
+            // Capture-only Mic FU 5 (IT 2 -> FU 5 -> OT 8 USB Streaming)
+            9, USB_DESC_CS_INTERFACE, AC_FEATURE_UNIT, 5, 2, 1, 0x03, 0x00, 0,
+            9, USB_DESC_CS_INTERFACE, AC_OUTPUT_TERMINAL, 8, 0x01, 0x01, 0, 5, 0,
+            // Playback chain with MixerUnit 20 mixing [Mic 2, USB 1] -> SelectorUnit 21 [20] -> FU 10 -> OT 4 Headphones
+            13, USB_DESC_CS_INTERFACE, AC_MIXER_UNIT, 20, 2, 2, 1, 2, 0x03, 0x00, 0, 0, 0,
+            7, USB_DESC_CS_INTERFACE, AC_SELECTOR_UNIT, 21, 1, 20, 0,
+            9, USB_DESC_CS_INTERFACE, AC_FEATURE_UNIT, 10, 21, 1, 0x03, 0x00, 0,
+            9, USB_DESC_CS_INTERFACE, AC_OUTPUT_TERMINAL, 4, 0x02, 0x03, 0, 10, 0,
+            9, USB_DESC_INTERFACE, 1, 1, 1, USB_CLASS_AUDIO, USB_SUBCLASS_AUDIOSTREAMING, 0x00, 0,
+            7, USB_DESC_CS_INTERFACE, AS_GENERAL, 1, 0x01, 0x01, 0x00,
+            11, USB_DESC_CS_INTERFACE, AS_FORMAT_TYPE, 0x01, 2, 2, 16, 1, 0x80, 0xBB, 0x00,
+            7, USB_DESC_ENDPOINT, 0x01, EP_TYPE_ISOCH | EP_SYNC_ADAPTIVE, 0xC0, 0x00, 1,
+        ];
+
+        let desc = parse_usb_descriptors(&raw).expect("mixer/selector topology parse");
+        assert_eq!(desc.intermediate_units.len(), 2);
+        let fu = desc.playback_volume_feature_unit(Some(1)).expect("should traverse mixer+selector");
+        assert_eq!(fu.id, 10);
+        let tree = desc.format_descriptor_tree();
+        assert!(tree.contains("Unit ID=20 subtype=0x04 srcs=[2, 1]"));
+        assert!(tree.contains("Unit ID=21 subtype=0x05 srcs=[20]"));
     }
 }

@@ -14,6 +14,7 @@ import {
 import { SafeAreaView } from 'react-native-safe-area-context';
 
 import Icon from '@/components/Icon';
+import { useAudioRoute } from '@/hooks/useAudioRoute';
 import { useT } from '@/i18n';
 import { haptic } from '@/lib/haptics';
 import {
@@ -122,6 +123,7 @@ export default function UsbExclusiveScreen() {
   const openBatteryOptimizationSettings = useAudiophile((s) => s.openBatteryOptimizationSettings);
 
   const [battery, setBattery] = useState<BatteryDiagnosticsInfo>(() => getBatteryDiagnostics());
+  const audioRoute = useAudioRoute();
 
   const refreshAll = useCallback(() => {
     detectDacs();
@@ -140,6 +142,11 @@ export default function UsbExclusiveScreen() {
 
   const masterEnabled = outputMode === 'usb_exclusive';
   const usbModeAllowed = outputMode === 'usb_exclusive' || outputMode === 'auto';
+  const isPassiveAnalogAdapter =
+    outputMode === 'usb_exclusive' &&
+    connectedDac == null &&
+    detectedDacs.length === 0 &&
+    audioRoute?.kind === 'wired';
   const fixedVolume = volumeControlMode === 'fixed_100';
   const digitalVolBreaksBp =
     bitPerfect &&
@@ -308,7 +315,14 @@ export default function UsbExclusiveScreen() {
               thumbColor={colors.knob}
             />
           </View>
-          {showWarning ? (
+          {isPassiveAnalogAdapter ? (
+            <View style={styles.warningBanner}>
+              <Icon name="warning-outline" size={18} color="#F59E0B" />
+              <Text style={styles.warningText}>
+                {t('Passive analog adapter detected (no USB Audio DAC chip). Falling back to Android audio output because USB Exclusive requires a USB Audio DAC.')}
+              </Text>
+            </View>
+          ) : showWarning ? (
             <View style={styles.warningBanner}>
               <Icon name="warning-outline" size={18} color="#F59E0B" />
               <Text style={styles.warningText}>

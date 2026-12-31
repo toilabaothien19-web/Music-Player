@@ -85,6 +85,10 @@ class UsbDacManager(
                 )
                 onDacEvent(true, false, deviceToMap(device, false), "attached_passive")
               }
+            } else if (device != null) {
+              NativeAudioCore.appendDiagnosticLog(
+                "[USB] Attached non-audio USB device ${formatVidPid(device)} (${device.productName ?: "unknown"}) (no USB Audio interface)",
+              )
             }
           }
           UsbManager.ACTION_USB_DEVICE_DETACHED -> {
@@ -146,6 +150,10 @@ class UsbDacManager(
   fun activeVidPid(): String? = activeDevice?.let { formatVidPid(it) }
 
   fun activeHasVolumeControl(): Boolean = activeDevice != null && activeHasVolCtrl
+
+  fun setActiveHasVolumeControl(available: Boolean) {
+    activeHasVolCtrl = available
+  }
 
   fun listAudioDacs(): List<Map<String, Any?>> {
     val mgr = usbManager ?: return emptyList()
@@ -280,11 +288,9 @@ class UsbDacManager(
     val name = device.productName ?: device.manufacturerName ?: "USB Audio DAC"
     val vidPid = formatVidPid(device)
 
-    // Safe volume protection: first connection starts at safe attenuation (e.g. -20 dB)
-    val (initialDb, isFirst) = volumeStore.resolveInitialVolume(vidPid)
-
     var uacVersion: String? = null
     var hasVolCtrl = false
+    var probedHwDb: Float? = null
     if (NativeAudioCore.isLoaded) {
       try {
         val resJson = NativeAudioCore.nativeAttachUsbDac(conn.fileDescriptor, rawDesc, name)
@@ -296,12 +302,22 @@ class UsbDacManager(
         }
         uacVersion = obj.optString("uacVersion")
         hasVolCtrl = obj.optBoolean("hasVolumeControl", false)
+        if (obj.has("initialHardwareVolumeDb") && !obj.isNull("initialHardwareVolumeDb")) {
+          val rawInit = obj.optDouble("initialHardwareVolumeDb", Double.NaN)
+          if (!rawInit.isNaN()) {
+            probedHwDb = rawInit.toFloat()
+          }
+        }
       } catch (t: Throwable) {
         releaseClaimed(conn)
         onComplete(null, t.message ?: "Native USB attach failed")
         return
       }
     }
+
+    // Safe volume protection: first connection starts at safe attenuation (e.g. -20 dB)
+    // unless safe volume is disabled, in which case reuse the DAC's probed GET_CUR level.
+    val (initialDb, isFirst) = volumeStore.resolveInitialVolume(vidPid, probedHwDb)
 
     activeDevice = device
     activeConnection = conn

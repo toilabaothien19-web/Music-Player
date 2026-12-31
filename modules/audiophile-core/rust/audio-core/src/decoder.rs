@@ -199,6 +199,19 @@ fn classify_ureq_error(err: ureq::Error) -> PlaybackError {
     }
 }
 
+const HTTP_READ_RETRY_DELAYS_MS: [u64; 3] = [150, 400, 900];
+
+fn is_retryable_read_error(kind: std::io::ErrorKind) -> bool {
+    matches!(
+        kind,
+        std::io::ErrorKind::UnexpectedEof
+            | std::io::ErrorKind::ConnectionReset
+            | std::io::ErrorKind::BrokenPipe
+            | std::io::ErrorKind::Interrupted
+            | std::io::ErrorKind::TimedOut
+    )
+}
+
 /// Seekable/buffered HTTP/HTTPS `MediaSource` using `ureq`.
 ///
 /// Handles both:
@@ -214,6 +227,7 @@ pub struct HttpMediaSource {
     accept_ranges: bool,
     head_cache: Vec<u8>,
     body: Option<BufReader<Box<dyn Read + Send + Sync + 'static>>>,
+    retry_delays_ms: [u64; 3],
 }
 
 impl HttpMediaSource {
@@ -234,6 +248,11 @@ impl HttpMediaSource {
         req
     }
 
+    #[cfg(test)]
+    fn set_retry_delays_for_test(&mut self, delays: [u64; 3]) {
+        self.retry_delays_ms = delays;
+    }
+
     pub fn open(url: String, headers: HashMap<String, String>) -> Result<Self, PlaybackError> {
         let agent = ureq::AgentBuilder::new()
             .timeout_connect(std::time::Duration::from_secs(HTTP_CONNECT_TIMEOUT_SECS))
@@ -251,6 +270,7 @@ impl HttpMediaSource {
             accept_ranges: false,
             head_cache: Vec::new(),
             body: None,
+            retry_delays_ms: HTTP_READ_RETRY_DELAYS_MS,
         };
 
         let resp = source.build_request(0).call().map_err(classify_ureq_error)?;
@@ -324,23 +344,91 @@ impl Read for HttpMediaSource {
             self.pos += n as u64;
             return Ok(n);
         }
-        if self.body.is_none() || self.pos != self.stream_pos {
-            self.reopen_from(self.pos)?;
-        }
-        let old_pos = self.pos;
-        let n = self.body.as_mut().unwrap().read(buf)?;
-        if n > 0 {
-            if self.stream_pos == old_pos
-                && old_pos == self.head_cache.len() as u64
-                && self.head_cache.len() < HEAD_CACHE_MAX
-            {
-                let keep = n.min(HEAD_CACHE_MAX - self.head_cache.len());
-                self.head_cache.extend_from_slice(&buf[..keep]);
+
+        let mut attempt = 0usize;
+        loop {
+            if self.body.is_none() || self.pos != self.stream_pos {
+                if let Err(err) = self.reopen_from(self.pos) {
+                    if self.accept_ranges && attempt < self.retry_delays_ms.len() {
+                        let delay_ms = self.retry_delays_ms[attempt];
+                        attempt += 1;
+                        if delay_ms > 0 {
+                            thread::sleep(std::time::Duration::from_millis(delay_ms));
+                        }
+                        continue;
+                    }
+                    if self.len.is_some_and(|total| self.pos < total) {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::Other,
+                            format!("NETWORK_TRUNCATED: {err}"),
+                        ));
+                    }
+                    return Err(err);
+                }
             }
-            self.pos += n as u64;
-            self.stream_pos += n as u64;
+
+            let old_pos = self.pos;
+            match self.body.as_mut().unwrap().read(buf) {
+                Ok(n) if n > 0 => {
+                    if self.stream_pos == old_pos
+                        && old_pos == self.head_cache.len() as u64
+                        && self.head_cache.len() < HEAD_CACHE_MAX
+                    {
+                        let keep = n.min(HEAD_CACHE_MAX - self.head_cache.len());
+                        self.head_cache.extend_from_slice(&buf[..keep]);
+                    }
+                    self.pos += n as u64;
+                    self.stream_pos += n as u64;
+                    return Ok(n);
+                }
+                Ok(_) => {
+                    let truncated = self.len.is_some_and(|total| self.pos < total);
+                    if !truncated {
+                        return Ok(0);
+                    }
+                    if self.accept_ranges && attempt < self.retry_delays_ms.len() {
+                        let delay_ms = self.retry_delays_ms[attempt];
+                        attempt += 1;
+                        self.body = None;
+                        if delay_ms > 0 {
+                            thread::sleep(std::time::Duration::from_millis(delay_ms));
+                        }
+                        continue;
+                    }
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::Other,
+                        format!(
+                            "NETWORK_TRUNCATED: HTTP stream ended prematurely at {}/{} bytes",
+                            self.pos,
+                            self.len.unwrap_or(0)
+                        ),
+                    ));
+                }
+                Err(err) => {
+                    if is_retryable_read_error(err.kind())
+                        && self.accept_ranges
+                        && attempt < self.retry_delays_ms.len()
+                    {
+                        let delay_ms = self.retry_delays_ms[attempt];
+                        attempt += 1;
+                        self.body = None;
+                        if delay_ms > 0 {
+                            thread::sleep(std::time::Duration::from_millis(delay_ms));
+                        }
+                        continue;
+                    }
+                    if is_retryable_read_error(err.kind())
+                        && self.len.is_some_and(|total| self.pos < total)
+                    {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::Other,
+                            format!("NETWORK_TRUNCATED: {err}"),
+                        ));
+                    }
+                    return Err(err);
+                }
+            }
         }
-        Ok(n)
     }
 }
 
@@ -693,12 +781,23 @@ impl OpenTrack {
                 let packet = match format.next_packet() {
                     Ok(p) => p,
                     Err(SymphError::IoError(ref e))
+                        if e.to_string().contains("NETWORK_TRUNCATED") =>
+                    {
+                        return Err(e.to_string());
+                    }
+                    Err(SymphError::IoError(ref e))
                         if e.kind() == std::io::ErrorKind::UnexpectedEof =>
                     {
                         return Ok(None);
                     }
                     Err(SymphError::ResetRequired) => return Ok(None),
-                    Err(e) => return Err(format!("Packet read error: {e}")),
+                    Err(e) => {
+                        let msg = e.to_string();
+                        if msg.contains("NETWORK_TRUNCATED") {
+                            return Err(msg);
+                        }
+                        return Err(format!("Packet read error: {e}"));
+                    }
                 };
 
                 if packet.track_id() != *track_id {
@@ -1182,8 +1281,13 @@ pub fn spawn_decoder_thread(
                     }
                     Err(err) => {
                         log::error!("Decoder error: {err}");
+                        let code = if err.contains("NETWORK_TRUNCATED") {
+                            "NETWORK_TRUNCATED"
+                        } else {
+                            "DECODE_ERROR"
+                        };
                         let _ = producer.push(DecodedChunk::Error {
-                            code: "DECODE_ERROR".to_string(),
+                            code: code.to_string(),
                             message: err,
                         });
                         return;
@@ -1399,5 +1503,113 @@ mod tests {
         assert_eq!(u8_to_i32(0xFF), 0x7F00_0000);
         assert_eq!(u8_to_i32(0x00), i32::MIN);
         assert_eq!(u8_to_i32(0x80), 0);
+    }
+
+    #[test]
+    fn http_source_reconnects_on_premature_close_when_accept_ranges_supported() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let payload: Vec<u8> = (0..120_000usize).map(|i| ((i * 13) % 251) as u8).collect();
+        let payload_srv = payload.clone();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_srv = hits.clone();
+
+        let srv = thread::spawn(move || {
+            for idx in 0..2 {
+                let Ok((mut stream, _)) = listener.accept() else { break };
+                hits_srv.fetch_add(1, Ordering::SeqCst);
+                let req = read_http_request(&mut stream);
+                let start = req
+                    .lines()
+                    .find(|l| l.to_ascii_lowercase().starts_with("range:"))
+                    .and_then(|l| l.split('=').nth(1))
+                    .and_then(|r| r.split('-').next())
+                    .and_then(|n| n.trim().parse::<usize>().ok())
+                    .unwrap_or(0);
+
+                if idx == 0 {
+                    // Advertise Content-Length = full payload, then drop TCP after 40 KiB.
+                    let header = format!(
+                        "HTTP/1.1 200 OK\r\nAccept-Ranges: bytes\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        payload_srv.len()
+                    );
+                    let _ = stream.write_all(header.as_bytes());
+                    let _ = stream.write_all(&payload_srv[..40_960]);
+                    let _ = stream.flush();
+                } else {
+                    let slice = &payload_srv[start..];
+                    let header = format!(
+                        "HTTP/1.1 206 Partial Content\r\nAccept-Ranges: bytes\r\nContent-Range: bytes {start}-{}/{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        payload_srv.len() - 1,
+                        payload_srv.len(),
+                        slice.len()
+                    );
+                    let _ = stream.write_all(header.as_bytes());
+                    let _ = stream.write_all(slice);
+                    let _ = stream.flush();
+                }
+            }
+        });
+
+        let url = format!("http://{addr}/reconnect.flac");
+        let mut src = HttpMediaSource::open(url, HashMap::new()).expect("open");
+        src.set_retry_delays_for_test([1, 1, 1]);
+
+        let mut all = Vec::new();
+        src.read_to_end(&mut all).expect("should recover via Range reconnect");
+        assert_eq!(all.len(), payload.len());
+        assert_eq!(all, payload);
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
+        let _ = srv.join();
+    }
+
+    #[test]
+    fn http_source_returns_network_truncated_after_retries() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let total = 80_000usize;
+        let first_chunk = vec![0x42u8; 16_384];
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_srv = hits.clone();
+
+        let srv = thread::spawn(move || {
+            // Serve 1 initial request + 3 retry Range requests that all drop with 0 extra bytes.
+            for idx in 0..4 {
+                let Ok((mut stream, _)) = listener.accept() else { break };
+                hits_srv.fetch_add(1, Ordering::SeqCst);
+                let _ = read_http_request(&mut stream);
+                if idx == 0 {
+                    let header = format!(
+                        "HTTP/1.1 200 OK\r\nAccept-Ranges: bytes\r\nContent-Length: {total}\r\nConnection: close\r\n\r\n"
+                    );
+                    let _ = stream.write_all(header.as_bytes());
+                    let _ = stream.write_all(&first_chunk);
+                    let _ = stream.flush();
+                } else {
+                    let header = format!(
+                        "HTTP/1.1 206 Partial Content\r\nAccept-Ranges: bytes\r\nContent-Range: bytes 16384-{}/{total}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        total - 1,
+                        total - 16_384
+                    );
+                    let _ = stream.write_all(header.as_bytes());
+                    let _ = stream.flush();
+                }
+            }
+        });
+
+        let url = format!("http://{addr}/truncated.flac");
+        let mut src = HttpMediaSource::open(url, HashMap::new()).expect("open");
+        src.set_retry_delays_for_test([1, 1, 1]);
+
+        let mut all = Vec::new();
+        let err = src
+            .read_to_end(&mut all)
+            .expect_err("must return NETWORK_TRUNCATED instead of silent Ok(0)");
+        assert!(
+            err.to_string().contains("NETWORK_TRUNCATED"),
+            "expected NETWORK_TRUNCATED error, got: {err}"
+        );
+        assert_eq!(hits.load(Ordering::SeqCst), 4);
+        let _ = srv.join();
     }
 }

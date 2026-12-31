@@ -127,6 +127,20 @@ mod android {
         });
     }
 
+    pub fn emit_hardware_volume_availability(available: bool) {
+        with_bridge((), |env, cls| {
+            let local = env.new_local_ref(cls.as_obj())?;
+            let cls_obj = JClass::from(local);
+            env.call_static_method(
+                cls_obj,
+                "onNativeHardwareVolumeAvailability",
+                "(Z)V",
+                &[JValue::Bool(if available { 1 } else { 0 })],
+            )?;
+            Ok(())
+        });
+    }
+
     pub fn direct_audio_track_open(
         sample_rate: i32,
         channels: i32,

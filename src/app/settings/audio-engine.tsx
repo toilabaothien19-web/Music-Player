@@ -438,7 +438,16 @@ export default function AudioEngineSettings() {
             }}
           />
           <SliderRow
-            label={t('Hardware volume')}
+            label={
+              volumeControlMode === 'digital' ||
+              ((volumeControlMode === 'auto' || volumeControlMode === 'dac_hardware') &&
+                !signalPath.hasHardwareVolume &&
+                (!connectedDac?.hasVolumeControl ||
+                  (signalPath.formatNegotiationStatus === 'established' &&
+                    signalPath.outputMode.startsWith('USB EXCLUSIVE'))))
+                ? t('Digital volume')
+                : t('Hardware volume')
+            }
             description={fixedVolumeDesc}
             value={hardwareVolumeDb}
             min={-96}

@@ -431,7 +431,7 @@ fn sim1_bit_perfect_bit_exact_pcm_and_dop() {
             "pure integer PCM bypass must stay active at {rate}Hz/{src_bits}bit"
         );
         let blockers =
-            compute_bit_perfect_blockers(&cfg, "auto", rate, src_bits, false, Some(&neg), true);
+            compute_bit_perfect_blockers(&cfg, "auto", rate, src_bits, 2, false, Some(&neg), true);
         assert!(
             blockers.is_empty(),
             "expected zero blockers at {rate}Hz/{src_bits}bit, got {blockers:?}"

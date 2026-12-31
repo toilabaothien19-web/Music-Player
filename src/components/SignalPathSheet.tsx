@@ -16,7 +16,7 @@ import { routeLook } from '@/lib/audioRouteTypes';
 import { dbToVolumePercent, useAudiophile } from '@/store/audiophile';
 import { useAuthStore } from '@/store/auth';
 import { useNetworkType } from '@/store/networkType';
-import { activeDefaultAudioSessionId, localSourceFor, usePlayerStore } from '@/store/player';
+import { activeDefaultAudioSessionId, localSourceFor, localSourceKindFor, usePlayerStore } from '@/store/player';
 import { useSettings } from '@/store/settings';
 import { useToast } from '@/store/toast';
 import { fontSize, radius, spacing, themed } from '@/theme';
@@ -46,6 +46,7 @@ function localizeBlocker(t: TFunction, code: string): string {
     case 'Digital volume': return t('Digital volume');
     case 'Digital headroom': return t('Digital headroom');
     case 'Channel balance': return t('Channel balance');
+    case 'Channel downmix': return t('Channel downmix');
     case 'Skip silence': return t('Skip silence');
     case 'Crossfade': return t('Crossfade');
     case 'TPDF dither': return t('TPDF dither');
@@ -98,6 +99,8 @@ export function SignalPathSheet({
   const [atTop, setAtTop] = useState(true);
 
   const playbackEngine = usePlayerStore((s) => s.playbackEngine);
+  const outputMode = useAudiophile((s) => s.outputMode);
+  const detectedDacs = useAudiophile((s) => s.detectedDacs);
   const signalPath = useAudiophile((s) => s.signalPath);
   const diagnostics = useAudiophile((s) => s.diagnostics);
   const connectedDac = useAudiophile((s) => s.connectedDac);
@@ -126,9 +129,15 @@ export function SignalPathSheet({
   const isRemote = playbackEngine === 'remote';
   const bitPerfectReal = isAudiophile && signalPath.bitPerfectActive;
   const localUri = localSourceFor(song);
+  const localKind = localSourceKindFor(song);
   const target = transcodeTarget(song, maxBitRate, streamFormat, losslessOnly);
   const isTranscoded = !isAudiophile && !localUri && !song.url && target.bitRate > 0;
   const isWarning = (isAudiophile && signalPath.resampled) || isTranscoded;
+  const isPassiveAnalogAdapter =
+    outputMode === 'usb_exclusive' &&
+    connectedDac == null &&
+    detectedDacs.length === 0 &&
+    audioRoute?.kind === 'wired';
 
   const srcCodec = (
     (isAudiophile && signalPath.sourceCodec && signalPath.sourceCodec !== 'Idle'
@@ -155,10 +164,18 @@ export function SignalPathSheet({
     : srcChannels;
 
   const sourceLocation = (() => {
-    if (localUri) {
+    if (localKind === 'local' && localUri) {
       return isAudiophile && signalPath.sourcePathOrServer
         ? signalPath.sourcePathOrServer
         : localUri.replace(/^file:\/\//, '');
+    }
+    if ((localKind === 'cache' || localKind === 'download') && !song.url && auth?.serverUrl) {
+      const host = serverHostLabel(auth.serverUrl);
+      const kind = auth.serverType ? auth.serverType.toUpperCase() : 'SERVER';
+      return `${kind} (${host})`;
+    }
+    if (localUri) {
+      return localUri.replace(/^file:\/\//, '');
     }
     if (song.url) return t('Direct URL stream');
     const host = serverHostLabel(auth?.serverUrl);
@@ -166,11 +183,15 @@ export function SignalPathSheet({
     return `${kind} (${host})`;
   })();
 
-  const streamModeBadge = localUri
+  const streamModeBadge = localKind === 'local'
     ? t('Local file')
-    : isTranscoded
-      ? t('Transcoded ({rate} kbps)', { rate: target.bitRate })
-      : t('DirectPlay / Original');
+    : localKind === 'download'
+      ? t('Downloaded')
+      : localKind === 'cache'
+        ? t('Cached (Local)')
+        : isTranscoded
+          ? t('Transcoded ({rate} kbps)', { rate: target.bitRate })
+          : t('DirectPlay / Original');
 
   const isUsbExclusiveActive =
     isAudiophile && signalPath.outputMode.toUpperCase().includes('USB EXCLUSIVE');
@@ -561,6 +582,13 @@ export function SignalPathSheet({
               accent={bitPerfectReal ? 'green' : undefined}
             />
             <TimelineRow label={t('Output device')} value={outputDeviceName} />
+            {isPassiveAnalogAdapter && !isAudiophile ? (
+              <TimelineRow
+                label={t('USB DAC')}
+                value={t('Passive analog adapter (no USB DAC chip)')}
+                accent="amber"
+              />
+            ) : null}
             <TimelineRow
               label={t('System mixer')}
               value={mixerBypassed ? t('Bypassed') : t('Android mixer')}
@@ -601,10 +629,25 @@ export function SignalPathSheet({
                   }
                   accent={signalPath.feedbackStale ? 'amber' : undefined}
                 />
-                <TimelineRow
-                  label={t('Hardware volume')}
-                  value={`${volPct} / 100 · ${volDb.toFixed(1)} dB`}
-                />
+                {volMapMode === 'digital' ? (
+                  <>
+                    <TimelineRow
+                      label={t('Digital volume')}
+                      value={`${volPct} / 100 · ${volDb.toFixed(1)} dB`}
+                    />
+                    {!signalPath.hasHardwareVolume ? (
+                      <TimelineRow
+                        label={t('DAC hardware volume')}
+                        value={t('Unsupported')}
+                      />
+                    ) : null}
+                  </>
+                ) : (
+                  <TimelineRow
+                    label={t('Hardware volume')}
+                    value={`${volPct} / 100 · ${volDb.toFixed(1)} dB`}
+                  />
+                )}
                 <TimelineRow
                   label={t('URB errors')}
                   value={`${signalPath.urbErrors ?? diagnostics.urbErrors ?? 0}`}

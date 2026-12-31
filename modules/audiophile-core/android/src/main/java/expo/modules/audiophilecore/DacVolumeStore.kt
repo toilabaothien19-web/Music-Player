@@ -32,12 +32,16 @@ class DacVolumeStore(context: Context) {
   }
 
   /** Returns Pair(initialVolumeDb, isFirstConnection). */
-  fun resolveInitialVolume(vidPid: String): Pair<Float, Boolean> {
+  fun resolveInitialVolume(vidPid: String, probedHardwareDb: Float? = null): Pair<Float, Boolean> {
     val key = volumeKey(vidPid)
     return if (prefs.contains(key)) {
       prefs.getFloat(key, DEFAULT_SAFE_DB).coerceIn(-127f, 0f) to false
     } else {
-      val initial = if (safeVolumeEnabled) safeInitialDb else DEFAULT_SAFE_DB
+      val initial = if (safeVolumeEnabled) {
+        safeInitialDb
+      } else {
+        probedHardwareDb?.coerceIn(-127f, 0f) ?: DEFAULT_SAFE_DB
+      }
       prefs.edit().putFloat(key, initial).apply()
       initial to true
     }
