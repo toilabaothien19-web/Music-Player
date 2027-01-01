@@ -515,6 +515,135 @@ pub fn should_force_dsd_to_pcm(
             || should_force_dsd_to_pcm_for_volume(true, resolved_vol_mode, digital_volume_db))
 }
 
+const HTTP_MIN_RING_SLOTS: usize = 128;
+const HTTP_INITIAL_PREBUFFER_MS: u64 = 350;
+const HTTP_INITIAL_PREBUFFER_TIMEOUT: Duration = Duration::from_millis(1200);
+const HTTP_REBUFFER_TARGET_MS: u64 = 250;
+const HTTP_REBUFFER_TIMEOUT: Duration = Duration::from_millis(1500);
+
+/// Returns `true` when `uri` is an HTTP or HTTPS stream URL (case-insensitive).
+pub fn is_http_stream_uri(uri: &str) -> bool {
+    let trimmed = uri.trim_start();
+    trimmed
+        .get(..7)
+        .is_some_and(|p| p.eq_ignore_ascii_case("http://"))
+        || trimmed
+            .get(..8)
+            .is_some_and(|p| p.eq_ignore_ascii_case("https://"))
+}
+
+/// Computes the lock-free chunk ring capacity, enforcing at least 128 slots for HTTP streams.
+pub fn compute_chunk_ring_slots(bg_buffer_ms: u32, is_http_stream: bool) -> usize {
+    let base = ((bg_buffer_ms as usize) / 20).clamp(32, 256);
+    if is_http_stream {
+        base.max(HTTP_MIN_RING_SLOTS).min(256)
+    } else {
+        base
+    }
+}
+
+/// Converts a buffer duration target in milliseconds into decoded ring frames matching `buffered_ring_frames`.
+pub fn ring_frames_for_ms(
+    target_ms: u64,
+    sample_rate: u32,
+    is_dsd: bool,
+    dsd_sample_rate: u32,
+) -> u64 {
+    let rate_hz = if is_dsd && dsd_sample_rate > 0 {
+        (dsd_sample_rate / 8).max(1) as u64
+    } else {
+        sample_rate.max(1) as u64
+    };
+    (target_ms.saturating_mul(rate_hz)) / 1000
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BufferWaitOutcome {
+    Skipped,
+    Ready,
+    DecoderFinished,
+    Interrupted,
+    TimedOut,
+}
+
+/// Waits briefly for HTTP ring frames to reach `target_frames`, exiting immediately for local files
+/// or on stop / pause / seek generation change / decoder completion.
+#[allow(clippy::too_many_arguments)]
+pub fn wait_for_http_buffer(
+    is_http_stream: bool,
+    ring_frames: &AtomicU64,
+    target_frames: u64,
+    timeout: Duration,
+    stop_flag: &AtomicBool,
+    paused: &AtomicBool,
+    seek_gen: &AtomicU64,
+    seen_seek_gen: u64,
+    decoder_finished: &AtomicBool,
+) -> BufferWaitOutcome {
+    if !is_http_stream || target_frames == 0 {
+        return BufferWaitOutcome::Skipped;
+    }
+    let start = Instant::now();
+    loop {
+        if stop_flag.load(Ordering::Relaxed)
+            || paused.load(Ordering::Relaxed)
+            || seek_gen.load(Ordering::SeqCst) != seen_seek_gen
+        {
+            return BufferWaitOutcome::Interrupted;
+        }
+        if ring_frames.load(Ordering::Relaxed) >= target_frames {
+            return BufferWaitOutcome::Ready;
+        }
+        if decoder_finished.load(Ordering::Acquire) {
+            return BufferWaitOutcome::DecoderFinished;
+        }
+        if start.elapsed() >= timeout {
+            return BufferWaitOutcome::TimedOut;
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// Determines whether an empty ring during HTTP playback should enter rebuffer hysteresis.
+/// Because `UsbExclusiveSink::telemetry().buffer_waterline_ms` only updates when URBs are reaped
+/// inside `write_pcm`, `empty_elapsed >= usb_waterline_ms` detects drained USB rings while idle.
+pub fn should_trigger_http_rebuffer(
+    is_http_stream: bool,
+    is_usb_exclusive: bool,
+    usb_waterline_ms: u32,
+    empty_elapsed: Duration,
+    underrun_just_occurred: bool,
+) -> bool {
+    if !is_http_stream {
+        return false;
+    }
+    !is_usb_exclusive
+        || underrun_just_occurred
+        || usb_waterline_ms == 0
+        || empty_elapsed >= Duration::from_millis(usb_waterline_ms as u64)
+}
+
+fn subtract_chunk_frames(ring_frames: &AtomicU64, chunk: &DecodedChunk, channels: u16) {
+    let ch = channels.max(1) as usize;
+    let frames = match chunk {
+        DecodedChunk::PcmI32(v) => (v.len() / ch) as u64,
+        DecodedChunk::PcmF64(v) => (v.len() / ch) as u64,
+        DecodedChunk::DsdRaw(v) => (v.len() / ch) as u64,
+        _ => 0,
+    };
+    if frames == 0 {
+        return;
+    }
+    let mut cur = ring_frames.load(Ordering::Relaxed);
+    loop {
+        let next = cur.saturating_sub(frames);
+        match ring_frames.compare_exchange_weak(cur, next, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => break,
+            Err(actual) => cur = actual,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SignalPathSnapshot {
@@ -1267,11 +1396,16 @@ impl AudioEngine {
             );
         }
 
+        let initial_is_http = is_http_stream_uri(&info.uri);
         let ring_slots = self
             .inner
             .lock()
-            .map(|g| ((g.usb_exclusive_cfg.bg_buffer_ms as usize) / 20).clamp(32, 256))
-            .unwrap_or(64);
+            .map(|g| compute_chunk_ring_slots(g.usb_exclusive_cfg.bg_buffer_ms, initial_is_http))
+            .unwrap_or(if initial_is_http {
+                HTTP_MIN_RING_SLOTS
+            } else {
+                64
+            });
         let (producer, mut consumer) = create_chunk_ring(ring_slots);
         let stop_flag = Arc::new(AtomicBool::new(false));
         let is_playing = Arc::new(AtomicBool::new(true));
@@ -1281,6 +1415,7 @@ impl AudioEngine {
         let seek_gen = Arc::new(AtomicU64::new(0));
         let seek_target_ms = Arc::new(AtomicU64::new(0));
         let next_slot = Arc::new(Mutex::new(None));
+        let decoder_finished = Arc::new(AtomicBool::new(false));
 
         let (cf_ms, bp_flag, sig_stats_arc, waterline_arc, integer_pcm_arc, ring_frames_arc) = {
             let g = lock_or_recover(&self.inner);
@@ -1313,6 +1448,7 @@ impl AudioEngine {
             next_slot.clone(),
             cf_ms,
             bp_flag,
+            decoder_finished.clone(),
         ) {
             Ok(h) => h,
             Err(msg) => {
@@ -1333,6 +1469,7 @@ impl AudioEngine {
         let pb_pos = position_ms.clone();
         let pb_seek_gen = seek_gen.clone();
         let pb_seek_target_ms = seek_target_ms.clone();
+        let pb_decoder_finished = decoder_finished.clone();
 
         let mut sink = {
             let mut g = lock_or_recover(&self.inner);
@@ -1348,7 +1485,9 @@ impl AudioEngine {
             g.next_track = next_slot;
             g.last_error.clear();
             g.last_error_code.clear();
-            Self::build_sink(&g)
+            let built = Self::build_sink(&g);
+            g.active_sink_is_usb = built.name().starts_with("USB Exclusive");
+            built
         };
 
         let event_seq = play_seq;
@@ -1420,6 +1559,7 @@ impl AudioEngine {
                     Ok(n) => n,
                     Err(e) => {
                         if let Ok(mut g) = engine_ref.lock() {
+                            g.active_sink_is_usb = false;
                             g.last_error_code = "SINK_ERROR".to_string();
                             g.last_error = e.clone();
                             push_log(&mut g, format!("[SINK_ERROR] {e}"));
@@ -1476,6 +1616,7 @@ impl AudioEngine {
                 };
 
                 let initial_vol_transition_gen = if let Ok(mut g) = engine_ref.lock() {
+                    g.active_sink_is_usb = is_usb_exclusive;
                     g.negotiated = Some(negotiated.clone());
                     g.telemetry = sink.telemetry();
                     push_log(
@@ -1505,6 +1646,10 @@ impl AudioEngine {
                 let mut empty_wait_since: Option<Instant> = None;
                 let mut seen_seek_gen: u64 = 0;
                 let mut awaiting_seek_barrier = false;
+                let mut is_http_stream = initial_is_http;
+                let mut needs_http_prebuffer = is_http_stream;
+                let mut last_seen_underruns: u64 = 0;
+                let mut underrun_pending = false;
 
                 while !pb_stop.load(Ordering::Relaxed) {
                     let cur_seek_gen = pb_seek_gen.load(Ordering::SeqCst);
@@ -1513,12 +1658,19 @@ impl AudioEngine {
                         let target_ms = pb_seek_target_ms.load(Ordering::SeqCst);
                         let mut hit_barrier = false;
                         while let Ok(chunk) = consumer.pop() {
-                            if let DecodedChunk::SeekBarrier { .. } = chunk {
-                                hit_barrier = true;
-                                break;
+                            subtract_chunk_frames(&ring_frames_arc, &chunk, current_fmt.channels);
+                            if let DecodedChunk::SeekBarrier { seek_gen: b_gen, .. } = chunk {
+                                if b_gen == seen_seek_gen {
+                                    hit_barrier = true;
+                                    break;
+                                }
                             }
                         }
                         awaiting_seek_barrier = !hit_barrier;
+                        if hit_barrier {
+                            needs_http_prebuffer = is_http_stream;
+                        }
+                        underrun_pending = false;
                         sink.pause();
                         sink_paused = true;
                         dsp.reset();
@@ -1759,6 +1911,10 @@ impl AudioEngine {
                     let ring_frames = ring_frames_arc.load(Ordering::Relaxed);
                     let est_ring_ms = (ring_frames * 1000) / (negotiated.sample_rate.max(1) as u64);
                     let sink_tel = sink.telemetry();
+                    if sink_tel.underruns > last_seen_underruns {
+                        underrun_pending = true;
+                        last_seen_underruns = sink_tel.underruns;
+                    }
                     let combined_waterline = if is_usb_exclusive {
                         sink_tel.buffer_waterline_ms as u64
                     } else {
@@ -1852,29 +2008,32 @@ impl AudioEngine {
                         pending_hw_readback = None;
                     }
 
-                    let popped = consumer.pop().map(|chunk| {
-                        let ch = current_fmt.channels.max(1) as usize;
-                        let frames = match &chunk {
-                            DecodedChunk::PcmI32(v) => (v.len() / ch) as u64,
-                            DecodedChunk::PcmF64(v) => (v.len() / ch) as u64,
-                            DecodedChunk::DsdRaw(v) => (v.len() / ch) as u64,
-                            _ => 0,
-                        };
-                        if frames > 0 {
-                            let mut cur = ring_frames_arc.load(Ordering::Relaxed);
-                            loop {
-                                let next = cur.saturating_sub(frames);
-                                match ring_frames_arc.compare_exchange_weak(
-                                    cur,
-                                    next,
-                                    Ordering::Relaxed,
-                                    Ordering::Relaxed,
-                                ) {
-                                    Ok(_) => break,
-                                    Err(actual) => cur = actual,
-                                }
-                            }
+                    if needs_http_prebuffer && !awaiting_seek_barrier {
+                        needs_http_prebuffer = false;
+                        let target_frames = ring_frames_for_ms(
+                            HTTP_INITIAL_PREBUFFER_MS,
+                            current_fmt.sample_rate,
+                            current_fmt.kind == SourceKind::Dsd,
+                            current_fmt.dsd_sample_rate,
+                        );
+                        if wait_for_http_buffer(
+                            is_http_stream,
+                            &ring_frames_arc,
+                            target_frames,
+                            HTTP_INITIAL_PREBUFFER_TIMEOUT,
+                            &pb_stop,
+                            &pb_paused,
+                            &pb_seek_gen,
+                            seen_seek_gen,
+                            &pb_decoder_finished,
+                        ) == BufferWaitOutcome::Interrupted
+                        {
+                            continue;
                         }
+                    }
+
+                    let popped = consumer.pop().map(|chunk| {
+                        subtract_chunk_frames(&ring_frames_arc, &chunk, current_fmt.channels);
                         chunk
                     });
 
@@ -1887,6 +2046,8 @@ impl AudioEngine {
                                 continue;
                             }
                             awaiting_seek_barrier = false;
+                            needs_http_prebuffer = is_http_stream;
+                            underrun_pending = false;
                             frames_played = frames_for_position_ms(
                                 position_ms,
                                 negotiated.is_raw_dsd,
@@ -2534,6 +2695,8 @@ impl AudioEngine {
                                 }
                             }
                             current_fmt = new_format.clone();
+                            is_http_stream = is_http_stream_uri(&current_fmt.uri);
+                            underrun_pending = false;
                             let out_ch = negotiated.channels.max(1) as usize;
                             dsd_to_pcm = if current_fmt.kind == SourceKind::Dsd
                                 && !negotiated.is_raw_dsd
@@ -2671,7 +2834,8 @@ impl AudioEngine {
                         }
                         Err(_) => {
                             let since = empty_wait_since.get_or_insert_with(Instant::now);
-                            if since.elapsed() >= STALL_TIMEOUT {
+                            let elapsed = since.elapsed();
+                            if elapsed >= STALL_TIMEOUT {
                                 let msg = "Audio stream stalled for 15s (Timeout)".to_string();
                                 if let Ok(mut g) = engine_ref.lock() {
                                     g.last_error_code = "TIMEOUT".to_string();
@@ -2691,6 +2855,37 @@ impl AudioEngine {
                                     );
                                 }
                                 break;
+                            }
+                            if emitted_first_frame
+                                && !awaiting_seek_barrier
+                                && !pb_decoder_finished.load(Ordering::Acquire)
+                                && should_trigger_http_rebuffer(
+                                    is_http_stream,
+                                    is_usb_exclusive,
+                                    sink_tel.buffer_waterline_ms,
+                                    elapsed,
+                                    underrun_pending,
+                                )
+                            {
+                                underrun_pending = false;
+                                let target_frames = ring_frames_for_ms(
+                                    HTTP_REBUFFER_TARGET_MS,
+                                    current_fmt.sample_rate,
+                                    current_fmt.kind == SourceKind::Dsd,
+                                    current_fmt.dsd_sample_rate,
+                                );
+                                let _ = wait_for_http_buffer(
+                                    true,
+                                    &ring_frames_arc,
+                                    target_frames,
+                                    HTTP_REBUFFER_TIMEOUT,
+                                    &pb_stop,
+                                    &pb_paused,
+                                    &pb_seek_gen,
+                                    seen_seek_gen,
+                                    &pb_decoder_finished,
+                                );
+                                continue;
                             }
                             thread::sleep(Duration::from_millis(2));
                         }
@@ -2714,6 +2909,11 @@ impl AudioEngine {
                 }
 
                 sink.close();
+                if let Ok(mut g) = engine_ref.lock() {
+                    if Arc::ptr_eq(&g.is_playing, &pb_playing) {
+                        g.active_sink_is_usb = false;
+                    }
+                }
                 if tid_reported {
                     notify_playback_thread(0, false);
                 }
@@ -2877,6 +3077,7 @@ impl AudioEngine {
                     let mut hw_vol_limiter =
                         HardwareVolumeRateLimiter::new(-999.0, HW_VOL_MIN_INTERVAL);
                     if let Ok(mut g) = engine_ref.lock() {
+                        g.active_sink_is_usb = is_usb_exclusive;
                         hw_vol_limiter.note_applied(g.hardware_volume_db, Instant::now());
                         g.negotiated = Some(n);
                         g.telemetry = sink.telemetry();
@@ -2931,6 +3132,11 @@ impl AudioEngine {
                     }
                 }
                 sink.close();
+                if let Ok(mut g) = engine_ref.lock() {
+                    if Arc::ptr_eq(&g.is_playing, &is_playing) {
+                        g.active_sink_is_usb = false;
+                    }
+                }
                 if tid_reported {
                     notify_playback_thread(0, false);
                 }
@@ -4110,5 +4316,252 @@ mod play_seq_tests {
         assert_eq!(g.dsp_config.digital_volume_db, 0.0);
         assert_eq!(g.dsp_config.duck_gain_db, 0.0);
         assert!(!g.active_sink_is_usb);
+    }
+
+    #[test]
+    fn http_ring_slots_enforce_minimum_128_and_cap_256() {
+        assert!(is_http_stream_uri("http://192.168.1.10:8096/Audio/1/stream"));
+        assert!(is_http_stream_uri("HTTPS://example.com/track.flac"));
+        assert!(is_http_stream_uri("  http://lan/stream.flac"));
+        assert!(!is_http_stream_uri("file:///storage/emulated/0/a.flac"));
+        assert!(!is_http_stream_uri("/data/cache/song.flac"));
+
+        // Local files keep original (bg_buffer_ms / 20).clamp(32, 256).
+        assert_eq!(compute_chunk_ring_slots(500, false), 32);
+        assert_eq!(compute_chunk_ring_slots(1000, false), 50);
+        assert_eq!(compute_chunk_ring_slots(8000, false), 256);
+
+        // HTTP streams enforce at least 128 slots and stay capped at 256.
+        assert_eq!(compute_chunk_ring_slots(500, true), 128);
+        assert_eq!(compute_chunk_ring_slots(1500, true), 128);
+        assert_eq!(compute_chunk_ring_slots(3000, true), 150);
+        assert_eq!(compute_chunk_ring_slots(8000, true), 256);
+    }
+
+    #[test]
+    fn wait_for_http_buffer_skips_local_and_exits_immediately_on_interrupts() {
+        let ring = Arc::new(AtomicU64::new(0));
+        let stop = AtomicBool::new(false);
+        let paused = AtomicBool::new(false);
+        let seek_gen = AtomicU64::new(0);
+        let finished = AtomicBool::new(false);
+        let target = ring_frames_for_ms(350, 96_000, false, 0);
+        assert_eq!(target, 33_600);
+        assert_eq!(ring_frames_for_ms(250, 88_200, true, 2_822_400), 88_200);
+
+        // Local file skips immediately.
+        let t0 = Instant::now();
+        assert_eq!(
+            wait_for_http_buffer(
+                false,
+                &ring,
+                target,
+                Duration::from_millis(1200),
+                &stop,
+                &paused,
+                &seek_gen,
+                0,
+                &finished,
+            ),
+            BufferWaitOutcome::Skipped
+        );
+        assert!(t0.elapsed() < Duration::from_millis(50));
+
+        // Short track / EndOfStream exits immediately without waiting for timeout.
+        finished.store(true, Ordering::Release);
+        let t1 = Instant::now();
+        assert_eq!(
+            wait_for_http_buffer(
+                true,
+                &ring,
+                target,
+                Duration::from_millis(1200),
+                &stop,
+                &paused,
+                &seek_gen,
+                0,
+                &finished,
+            ),
+            BufferWaitOutcome::DecoderFinished
+        );
+        assert!(t1.elapsed() < Duration::from_millis(50));
+        finished.store(false, Ordering::Release);
+
+        // stop_flag exits immediately.
+        stop.store(true, Ordering::SeqCst);
+        let t2 = Instant::now();
+        assert_eq!(
+            wait_for_http_buffer(
+                true,
+                &ring,
+                target,
+                Duration::from_millis(1200),
+                &stop,
+                &paused,
+                &seek_gen,
+                0,
+                &finished,
+            ),
+            BufferWaitOutcome::Interrupted
+        );
+        assert!(t2.elapsed() < Duration::from_millis(50));
+        stop.store(false, Ordering::SeqCst);
+
+        // pause exits immediately.
+        paused.store(true, Ordering::SeqCst);
+        let t3 = Instant::now();
+        assert_eq!(
+            wait_for_http_buffer(
+                true,
+                &ring,
+                target,
+                Duration::from_millis(1200),
+                &stop,
+                &paused,
+                &seek_gen,
+                0,
+                &finished,
+            ),
+            BufferWaitOutcome::Interrupted
+        );
+        assert!(t3.elapsed() < Duration::from_millis(50));
+        paused.store(false, Ordering::SeqCst);
+
+        // seek_gen mismatch exits immediately.
+        seek_gen.store(2, Ordering::SeqCst);
+        let t4 = Instant::now();
+        assert_eq!(
+            wait_for_http_buffer(
+                true,
+                &ring,
+                target,
+                Duration::from_millis(1200),
+                &stop,
+                &paused,
+                &seek_gen,
+                1,
+                &finished,
+            ),
+            BufferWaitOutcome::Interrupted
+        );
+        assert!(t4.elapsed() < Duration::from_millis(50));
+
+        // Ready as soon as ring reaches target.
+        let ring_bg = ring.clone();
+        let feeder = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(15));
+            ring_bg.store(33_600, Ordering::Relaxed);
+        });
+        assert_eq!(
+            wait_for_http_buffer(
+                true,
+                &ring,
+                target,
+                Duration::from_millis(500),
+                &stop,
+                &paused,
+                &seek_gen,
+                2,
+                &finished,
+            ),
+            BufferWaitOutcome::Ready
+        );
+        let _ = feeder.join();
+    }
+
+    #[test]
+    fn http_rebuffer_hysteresis_respects_source_and_usb_waterline() {
+        assert!(!should_trigger_http_rebuffer(
+            false,
+            true,
+            0,
+            Duration::from_secs(1),
+            true
+        ));
+        assert!(!should_trigger_http_rebuffer(
+            true,
+            true,
+            64,
+            Duration::from_millis(20),
+            false
+        ));
+        assert!(should_trigger_http_rebuffer(
+            true,
+            true,
+            64,
+            Duration::from_millis(64),
+            false
+        ));
+        assert!(should_trigger_http_rebuffer(
+            true,
+            true,
+            64,
+            Duration::from_millis(5),
+            true
+        ));
+        assert!(should_trigger_http_rebuffer(
+            true,
+            false,
+            64,
+            Duration::from_millis(2),
+            false
+        ));
+    }
+
+    #[test]
+    fn signal_path_reports_hardware_dac_while_playing_usb_exclusive() {
+        let eng = AudioEngine::new();
+        eng.set_output_mode(OutputMode::UsbExclusive);
+        eng.set_hardware_volume_db(-5.0);
+        {
+            let mut g = eng.inner.lock().unwrap();
+            g.is_playing.store(true, Ordering::SeqCst);
+            g.active_sink_is_usb = true;
+            g.usb_exclusive_cfg.volume_control_mode = "auto".to_string();
+            g.usb_conn = Some(UsbConnectionInfo {
+                fd: -1,
+                raw_descriptors: Vec::new(),
+                device_name: "FIIO QX13".to_string(),
+                descriptor_tree: String::new(),
+                uac_version: "UAC2".to_string(),
+                has_volume_control: true,
+            });
+            g.negotiated = Some(usb_neg(96_000, 32, true));
+            g.telemetry.has_hardware_volume = true;
+        }
+
+        let sp_auto: serde_json::Value = serde_json::from_str(&eng.signal_path_json()).unwrap();
+        assert_eq!(sp_auto["volumeMappingMode"], "hardware_dac");
+        assert_eq!(sp_auto["hardwareVolumeDb"], -5.0);
+
+        {
+            let mut g = eng.inner.lock().unwrap();
+            g.usb_exclusive_cfg.volume_control_mode = "dac_hardware".to_string();
+        }
+        let sp_hw: serde_json::Value = serde_json::from_str(&eng.signal_path_json()).unwrap();
+        assert_eq!(sp_hw["volumeMappingMode"], "hardware_dac");
+
+        {
+            let mut g = eng.inner.lock().unwrap();
+            g.usb_exclusive_cfg.volume_control_mode = "digital".to_string();
+        }
+        let sp_dig: serde_json::Value = serde_json::from_str(&eng.signal_path_json()).unwrap();
+        assert_eq!(sp_dig["volumeMappingMode"], "digital");
+
+        {
+            let mut g = eng.inner.lock().unwrap();
+            g.usb_exclusive_cfg.volume_control_mode = "fixed_100".to_string();
+        }
+        let sp_fixed: serde_json::Value = serde_json::from_str(&eng.signal_path_json()).unwrap();
+        assert_eq!(sp_fixed["volumeMappingMode"], "fixed_100");
+
+        // When active sink is not USB Exclusive, signal_path_json reports digital even with USB attached.
+        {
+            let mut g = eng.inner.lock().unwrap();
+            g.usb_exclusive_cfg.volume_control_mode = "auto".to_string();
+            g.active_sink_is_usb = false;
+        }
+        let sp_non_usb: serde_json::Value = serde_json::from_str(&eng.signal_path_json()).unwrap();
+        assert_eq!(sp_non_usb["volumeMappingMode"], "digital");
     }
 }

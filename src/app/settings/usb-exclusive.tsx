@@ -20,6 +20,7 @@ import { useAudioRoute } from '@/hooks/useAudioRoute';
 import { useT } from '@/i18n';
 import {
   isDigitalVolumeBlockingBitPerfect,
+  resolveActiveUsbVolumeMode,
   stepVolumeDb,
   volumePercentToDb,
 } from '@/lib/audiophileVolume';
@@ -175,7 +176,14 @@ export default function UsbExclusiveScreen() {
     connectedDac == null &&
     detectedDacs.length === 0 &&
     audioRoute?.kind === 'wired';
-  const fixedVolume = volumeControlMode === 'fixed_100';
+  const resolvedVolumeMode = resolveActiveUsbVolumeMode(
+    volumeControlMode,
+    signalPath,
+    connectedDac,
+  );
+  const fixedVolume = resolvedVolumeMode === 'fixed_100';
+  const hasHwVol = Boolean(signalPath.hasHardwareVolume || connectedDac?.hasVolumeControl);
+  const effectiveVolDb = fixedVolume ? 0 : hardwareVolumeDb;
   const digitalVolBreaksBp = isDigitalVolumeBlockingBitPerfect({
     bitPerfect,
     connectedDac,
@@ -201,9 +209,9 @@ export default function UsbExclusiveScreen() {
     typeof signalPath.hardwareVolumeReadbackDb === 'number'
       ? signalPath.hardwareVolumeReadbackDb
       : null;
-  const actualVolPct = dbToVolumePercent(hardwareVolumeDb);
+  const actualVolPct = dbToVolumePercent(effectiveVolDb);
   const shownVolPct = draggingPct ?? actualVolPct;
-  const shownVolDb = draggingPct !== null ? volumePercentToDb(draggingPct) : hardwareVolumeDb;
+  const shownVolDb = draggingPct !== null ? volumePercentToDb(draggingPct) : effectiveVolDb;
   const peakText =
     signalPath.samplePeakDb <= -119 ? '-∞ dBFS' : `${signalPath.samplePeakDb.toFixed(1)} dBFS`;
   const uacLabel =
@@ -597,12 +605,12 @@ export default function UsbExclusiveScreen() {
               styles.readbackLine,
               hwVolumeLocked
                 ? styles.textAmber
-                : signalPath.hasHardwareVolume
+                : hasHwVol
                   ? styles.textGreen
                   : undefined,
             ]}
           >
-            {signalPath.hasHardwareVolume
+            {hasHwVol
               ? hwVolumeLocked
                 ? `${t('DAC hardware volume')} · ${t('Locked at 0.0 dB')}`
                 : readbackDb !== null

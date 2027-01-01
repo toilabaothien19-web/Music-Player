@@ -14,6 +14,7 @@ import {
   isDigitalVolumeBlockingBitPerfect,
   mergeConnectedDacInfo,
   resolveConnectedDacVolumeMode,
+  resolveActiveUsbVolumeMode,
   resolveEffectiveVolumeTarget,
   resolveReturnVolumeDbFromFixed100,
   shouldConfirmLoudVolume,
@@ -829,4 +830,52 @@ test('PR B UI polish, store sync, telemetry, and i18n contracts hold', () => {
   assert.equal(vi['Waiting for connection::usb'], 'Đang chờ kết nối USB');
   assert.equal(vi['DSD to PCM'], 'DSD sang PCM');
 });
+
+test('resolveActiveUsbVolumeMode unifies USB volume mode across stale digital signalPath defaults', () => {
+  // Stale default signalPath.volumeMappingMode === 'digital' & digitalVolumeDb === 0 must not hide HW VOL.
+  const staleDigitalPath = { hasHardwareVolume: true, volumeMappingMode: 'digital' };
+  const hwDac = { hasVolumeControl: true };
+  assert.equal(resolveActiveUsbVolumeMode('auto', staleDigitalPath, hwDac), 'hardware_dac');
+  assert.equal(
+    resolveActiveUsbVolumeMode('auto', { hasHardwareVolume: false, volumeMappingMode: 'digital' }, hwDac),
+    'hardware_dac',
+  );
+  assert.equal(
+    resolveActiveUsbVolumeMode('auto', { hasHardwareVolume: true, volumeMappingMode: 'digital' }, { hasVolumeControl: false }),
+    'hardware_dac',
+  );
+  assert.equal(
+    resolveActiveUsbVolumeMode('auto', { hasHardwareVolume: false, volumeMappingMode: 'digital' }, { hasVolumeControl: false }),
+    'digital',
+  );
+  assert.equal(resolveActiveUsbVolumeMode('dac_hardware', staleDigitalPath, hwDac), 'hardware_dac');
+  assert.equal(resolveActiveUsbVolumeMode('digital', staleDigitalPath, hwDac), 'digital');
+  assert.equal(resolveActiveUsbVolumeMode('fixed_100', staleDigitalPath, hwDac), 'fixed_100');
+});
+
+test('PR C unifies volume mode/dB across HUD, pill, SignalPathSheet, and usb-exclusive plus URB err & Zero-pad labels', () => {
+  const signalBar = readRepoFile('src/components/AudioSignalBar.tsx');
+  assert.match(signalBar, /resolveActiveUsbVolumeMode\(volumeControlMode, signalPath, connectedDac\)/);
+  assert.match(signalBar, /const dbVal = resolvedMode === 'fixed_100' \? 0 : hardwareVolumeDb;/);
+  assert.doesNotMatch(signalBar, /signalPath\.digitalVolumeDb \?\? hardwareVolumeDb/);
+
+  const hud = readRepoFile('src/components/UsbVolumeHud.tsx');
+  assert.match(hud, /resolveActiveUsbVolumeMode\(volumeControlMode, signalPath, connectedDac\)/);
+
+  const sheet = readRepoFile('src/components/SignalPathSheet.tsx');
+  assert.match(sheet, /resolveActiveUsbVolumeMode\(volumeControlMode, signalPath, connectedDac\)/);
+  assert.match(sheet, /isUsbExclusiveActive\s*\?\s*hardwareVolumeDb\s*:\s*\(signalPath\.digitalVolumeDb \?\? 0\)/);
+  assert.match(sheet, /\$\{urbErrors\} \$\{t\('URB err'\)\} \/ \$\{underruns\} underrun/);
+  assert.match(sheet, /\$\{srcBits\}-bit → \$\{outBits\}-bit \(Zero-pad\)/);
+
+  const usbScreen = readRepoFile('src/app/settings/usb-exclusive.tsx');
+  assert.match(usbScreen, /resolveActiveUsbVolumeMode\(\s*volumeControlMode,\s*signalPath,\s*connectedDac,\s*\)/);
+  assert.match(usbScreen, /const effectiveVolDb = fixedVolume \? 0 : hardwareVolumeDb;/);
+
+  const en = JSON.parse(readRepoFile('src/i18n/locales/en.json')) as Record<string, string>;
+  const vi = JSON.parse(readRepoFile('src/i18n/locales/vi.json')) as Record<string, string>;
+  assert.equal(en['URB err'], 'URB err');
+  assert.equal(vi['URB err'], 'lỗi URB');
+});
+
 

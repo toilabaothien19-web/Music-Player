@@ -16,6 +16,7 @@ import Icon from '@/components/Icon';
 import { useAudioRoute } from '@/hooks/useAudioRoute';
 import { type TFunction, useT } from '@/i18n';
 import { resolveTranscodeFormat, transcodeTarget } from '@/lib/audioQuality';
+import { resolveActiveUsbVolumeMode } from '@/lib/audiophileVolume';
 import { dbToVolumePercent, useAudiophile } from '@/store/audiophile';
 import { useAuthStore } from '@/store/auth';
 import { useNetworkType } from '@/store/networkType';
@@ -186,21 +187,9 @@ export function PlayerDacStatusPill({ onPress }: { onPress: () => void }) {
     t('USB Audio DAC')
   ).toUpperCase();
 
-  const resolvedMode =
-    volumeControlMode === 'fixed_100'
-      ? 'fixed_100'
-      : signalPath.volumeMappingMode === 'digital' ||
-          volumeControlMode === 'digital' ||
-          (!signalPath.hasHardwareVolume && !connectedDac.hasVolumeControl)
-        ? 'digital'
-        : 'hardware_dac';
+  const resolvedMode = resolveActiveUsbVolumeMode(volumeControlMode, signalPath, connectedDac);
 
-  const dbVal =
-    resolvedMode === 'fixed_100'
-      ? 0
-      : resolvedMode === 'digital'
-        ? (signalPath.digitalVolumeDb ?? hardwareVolumeDb)
-        : hardwareVolumeDb;
+  const dbVal = resolvedMode === 'fixed_100' ? 0 : hardwareVolumeDb;
   const pct = dbToVolumePercent(dbVal);
   const dbText =
     pct === 0 && resolvedMode !== 'fixed_100' ? t('Mute').toUpperCase() : `${dbVal.toFixed(1)} dB`;

@@ -90,9 +90,9 @@ test('audiophile.ts and SignalPathSheet.tsx keep digitalVolumeDb distinct from h
   );
 
   const sheet = readRel('src/components/SignalPathSheet.tsx');
-  assert.match(sheet, /volMapMode === 'digital'\s*\?\s*\(signalPath\.digitalVolumeDb \?\? 0\)/);
+  assert.match(sheet, /resolveActiveUsbVolumeMode\(volumeControlMode, signalPath, connectedDac\)/);
   assert.match(sheet, /volMapMode === 'fixed_100'\s*\?\s*0/);
-  assert.match(sheet, /signalPath\.hardwareVolumeDb \?\? hardwareVolumeDb/);
+  assert.match(sheet, /isUsbExclusiveActive\s*\?\s*hardwareVolumeDb\s*:\s*\(signalPath\.digitalVolumeDb \?\? 0\)/);
 
   // Ensure volMapMode is declared before volDb so there is no TDZ error.
   const volMapIdx = sheet.indexOf('const volMapMode =');

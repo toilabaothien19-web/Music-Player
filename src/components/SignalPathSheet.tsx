@@ -14,6 +14,7 @@ import { UsbVolumeHud } from '@/components/UsbVolumeHud';
 import { useAudioRoute } from '@/hooks/useAudioRoute';
 import { type TFunction, useT } from '@/i18n';
 import { resolveTranscodeFormat, transcodeTarget } from '@/lib/audioQuality';
+import { resolveActiveUsbVolumeMode } from '@/lib/audiophileVolume';
 import { routeLook } from '@/lib/audioRouteTypes';
 import { dbToVolumePercent, useAudiophile } from '@/store/audiophile';
 import { useAuthStore } from '@/store/auth';
@@ -158,6 +159,7 @@ export function SignalPathSheet({
   const signalPath = useAudiophile((s) => s.signalPath);
   const diagnostics = useAudiophile((s) => s.diagnostics);
   const connectedDac = useAudiophile((s) => s.connectedDac);
+  const volumeControlMode = useAudiophile((s) => s.volumeControlMode);
   const hardwareVolumeDb = useAudiophile((s) => s.hardwareVolumeDb);
   const hwVolumeLocked = useAudiophile((s) => s.hwVolumeLocked);
   const peqPreampDb = useAudiophile((s) => s.peqPreampDb);
@@ -335,16 +337,15 @@ export function SignalPathSheet({
   const feedbackHz = signalPath.feedbackRateHz > 0
     ? signalPath.feedbackRateHz
     : signalPath.feedbackHz;
-  const volMapMode =
-    signalPath.volumeMappingMode || (isUsbExclusiveActive ? 'hardware_dac' : 'digital');
+  const volMapMode = isUsbExclusiveActive
+    ? resolveActiveUsbVolumeMode(volumeControlMode, signalPath, connectedDac)
+    : 'digital';
   const volDb =
     volMapMode === 'fixed_100'
       ? 0
-      : volMapMode === 'digital'
-        ? (signalPath.digitalVolumeDb ?? 0)
-        : isUsbExclusiveActive
-          ? (signalPath.hardwareVolumeDb ?? hardwareVolumeDb)
-          : hardwareVolumeDb;
+      : isUsbExclusiveActive
+        ? hardwareVolumeDb
+        : (signalPath.digitalVolumeDb ?? 0);
   const volPct = dbToVolumePercent(volDb);
 
   const readbackDb =
@@ -384,6 +385,9 @@ export function SignalPathSheet({
       return t('Direct DSD');
     }
     if (srcBits <= 0 || outBits <= 0) return '—';
+    if (outBits > srcBits && bitPerfectReal && signalPath.decodingPrecision === 'Integer PCM') {
+      return `${srcBits}-bit → ${outBits}-bit (Zero-pad)`;
+    }
     return `${srcBits} bits → ${outBits} bits`;
   })();
   const interpolationLabel =
@@ -421,7 +425,7 @@ export function SignalPathSheet({
   const underruns = signalPath.underruns ?? diagnostics.underruns ?? 0;
   const transferStable = urbErrors === 0 && underruns === 0;
   const transferLabel = isUsbExclusiveActive
-    ? `${transferStable ? t('Stable') : t('Degraded')} · ${urbErrors} URB / ${underruns} underrun`
+    ? `${transferStable ? t('Stable') : t('Degraded')} · ${urbErrors} ${t('URB err')} / ${underruns} underrun`
     : '—';
 
   const mixerBypassed = isAudiophile && !!signalPath.systemMixerBypassed;
