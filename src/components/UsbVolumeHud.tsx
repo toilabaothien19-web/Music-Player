@@ -32,12 +32,14 @@ export function UsbVolumeHud({ inModal = false }: { inModal?: boolean }) {
   const hwVolumeLocked = useAudiophile((s) => s.hwVolumeLocked);
   const volumeControlMode = useAudiophile((s) => s.volumeControlMode);
   const signalPath = useAudiophile((s) => s.signalPath);
+  const sliderResetSeq = useAudiophile((s) => s.sliderResetSeq);
+  const pendingLoudVolumeDb = useAudiophile((s) => s.pendingLoudVolumeDb);
   const requestSliderVolumeDb = useAudiophile((s) => s.requestSliderVolumeDb);
 
   const [visible, setVisible] = useState(false);
   const [draggingPct, setDraggingPct] = useState<number | null>(null);
   const hideTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const lastSeenTrigger = useRef(0);
+  const lastSeenTrigger = useRef(triggerId);
 
   const clearTimer = () => {
     if (hideTimer.current !== null) {
@@ -57,18 +59,26 @@ export function UsbVolumeHud({ inModal = false }: { inModal?: boolean }) {
   useEffect(() => {
     if (triggerId <= 0 || triggerId === lastSeenTrigger.current) return;
     lastSeenTrigger.current = triggerId;
+    if (pendingLoudVolumeDb !== null) return;
     setVisible(true);
     if (draggingPct === null) {
       scheduleHide();
     }
     return undefined;
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [triggerId]);
+  }, [triggerId, pendingLoudVolumeDb]);
+
+  useEffect(() => {
+    if (pendingLoudVolumeDb === null) return;
+    clearTimer();
+    setDraggingPct(null);
+    setVisible(false);
+  }, [pendingLoudVolumeDb]);
 
   useEffect(() => () => clearTimer(), []);
 
   // Avoid duplicate HUD instances when SignalPathSheet's Modal renders its own overlay copy.
-  if (!visible) return null;
+  if (!visible || pendingLoudVolumeDb !== null) return null;
   if (!inModal && signalSheetVisibleCount > 0) return null;
 
   const isHwMode =
@@ -76,15 +86,15 @@ export function UsbVolumeHud({ inModal = false }: { inModal?: boolean }) {
     (volumeControlMode === 'auto' && signalPath.hasHardwareVolume);
   const modeLabel =
     volumeControlMode === 'fixed_100'
-      ? 'FIXED 100%'
+      ? t('Fixed 100%')
       : isHwMode
         ? 'DAC HW'
-        : 'Digital';
+        : t('Digital');
   const actualPct = dbToVolumePercent(hardwareVolumeDb);
   const shownPct = draggingPct ?? actualPct;
   const shownDb = draggingPct !== null ? volumePercentToDb(draggingPct) : hardwareVolumeDb;
   const dacName = connectedDac?.productName || signalPath.outputDeviceName || t('USB Audio DAC');
-  const dbLabel = shownPct === 0 ? 'Mute' : `${shownDb.toFixed(1)} dB`;
+  const dbLabel = shownPct === 0 ? t('Mute') : `${shownDb.toFixed(1)} dB`;
 
   return (
     <View
@@ -97,6 +107,9 @@ export function UsbVolumeHud({ inModal = false }: { inModal?: boolean }) {
         style={styles.pill}
         onTouchStart={clearTimer}
         onTouchEnd={() => {
+          if (draggingPct === null) scheduleHide();
+        }}
+        onTouchCancel={() => {
           if (draggingPct === null) scheduleHide();
         }}
       >
@@ -115,43 +128,46 @@ export function UsbVolumeHud({ inModal = false }: { inModal?: boolean }) {
           </Text>
         </View>
 
-        {draggingPct !== null ? (
-          <View style={styles.floatingDbWrap} pointerEvents="none">
-            <View style={styles.floatingDbBadge}>
-              <Text style={styles.floatingDbText}>{`${shownPct}% · ${dbLabel}`}</Text>
+        <View style={styles.sliderWrap}>
+          {draggingPct !== null ? (
+            <View style={styles.floatingDbWrap} pointerEvents="none">
+              <View style={styles.floatingDbBadge}>
+                <Text style={styles.floatingDbText}>{`${shownPct}% · ${dbLabel}`}</Text>
+              </View>
             </View>
-          </View>
-        ) : null}
+          ) : null}
 
-        <View style={styles.sliderRow}>
-          <Icon
-            name={shownPct === 0 ? 'volume-mute-outline' : 'volume-medium-outline'}
-            size={16}
-            color="#E5E7EB"
-          />
-          <Slider
-            style={styles.slider}
-            minimumValue={0}
-            maximumValue={100}
-            step={1}
-            value={actualPct}
-            minimumTrackTintColor={hwVolumeLocked ? '#F59E0B' : '#22C55E'}
-            maximumTrackTintColor="rgba(255,255,255,0.22)"
-            thumbTintColor="#FFFFFF"
-            onSlidingStart={() => {
-              clearTimer();
-            }}
-            onValueChange={(v) => {
-              clearTimer();
-              setDraggingPct(Math.round(v));
-            }}
-            onSlidingComplete={(v) => {
-              const rounded = Math.round(v);
-              setDraggingPct(null);
-              requestSliderVolumeDb(volumePercentToDb(rounded));
-              scheduleHide();
-            }}
-          />
+          <View style={styles.sliderRow}>
+            <Icon
+              name={shownPct === 0 ? 'volume-mute-outline' : 'volume-medium-outline'}
+              size={16}
+              color="#E5E7EB"
+            />
+            <Slider
+              key={sliderResetSeq}
+              style={styles.slider}
+              minimumValue={0}
+              maximumValue={100}
+              step={1}
+              value={actualPct}
+              minimumTrackTintColor={hwVolumeLocked ? '#F59E0B' : '#22C55E'}
+              maximumTrackTintColor="rgba(255,255,255,0.22)"
+              thumbTintColor="#FFFFFF"
+              onSlidingStart={() => {
+                clearTimer();
+              }}
+              onValueChange={(v) => {
+                clearTimer();
+                setDraggingPct(Math.round(v));
+              }}
+              onSlidingComplete={(v) => {
+                const rounded = Math.round(v);
+                setDraggingPct(null);
+                requestSliderVolumeDb(volumePercentToDb(rounded));
+                scheduleHide();
+              }}
+            />
+          </View>
         </View>
 
         {hwVolumeLocked ? (
@@ -258,18 +274,24 @@ const styles = themed(() => ({
     fontWeight: '600',
     fontVariant: ['tabular-nums'],
   },
+  sliderWrap: {
+    position: 'relative',
+  },
   floatingDbWrap: {
+    position: 'absolute',
+    top: -28,
+    left: 0,
+    right: 0,
     alignItems: 'center',
-    marginTop: 4,
-    marginBottom: -2,
+    zIndex: 10,
   },
   floatingDbBadge: {
     paddingHorizontal: 8,
     paddingVertical: 2,
     borderRadius: radius.pill,
-    backgroundColor: 'rgba(34,197,94,0.22)',
-    borderWidth: 0.5,
-    borderColor: 'rgba(34,197,94,0.55)',
+    backgroundColor: 'rgba(18,20,24,0.94)',
+    borderWidth: 0.75,
+    borderColor: 'rgba(34,197,94,0.65)',
   },
   floatingDbText: {
     color: '#4ADE80',

@@ -18,6 +18,7 @@ import {
   resolveReturnVolumeDbFromFixed100,
   shouldConfirmLoudVolume,
   shouldShowForegroundVolumeHud,
+  stepVolumeDb,
   VOLUME_MUTE_DB,
   volumePercentToDb,
 } from '@/lib/audiophileVolume';
@@ -743,3 +744,89 @@ test('PR A Android Kotlin audio core safety contracts hold', () => {
   assert.match(keepAlive, /val wantAdpf =\s*keepAliveEnabledFlag &&/);
   assert.match(keepAlive, /catch \(_: Throwable\) \{\s*try \{\s*track\?\.release\(\)/);
 });
+
+test('stepVolumeDb transitions cleanly across the mute (-96 dB) <-> -60 dB boundary', () => {
+  // Stepping up from mute lands cleanly at -60 dB (1%).
+  assert.equal(stepVolumeDb(-96, 1, 2), -60);
+  assert.equal(stepVolumeDb(-60.5, 1, 2), -60);
+  // Stepping down from -60 dB (or anything <= -60 dB) snaps straight to mute (-96 dB).
+  assert.equal(stepVolumeDb(-60, -1, 2), VOLUME_MUTE_DB);
+  assert.equal(stepVolumeDb(-59, -1, 2), -60);
+  assert.equal(stepVolumeDb(-96, -1, 2), VOLUME_MUTE_DB);
+  // Normal steps inside (-60, 0].
+  assert.equal(stepVolumeDb(-20, 1, 2), -18);
+  assert.equal(stepVolumeDb(-20, -1, 2), -22);
+  // Upper clamp at 0 dB.
+  assert.equal(stepVolumeDb(-1, 1, 2), 0);
+  assert.equal(stepVolumeDb(0, 1, 2), 0);
+});
+
+test('PR B UI polish, store sync, telemetry, and i18n contracts hold', () => {
+  const signalBar = readRepoFile('src/components/AudioSignalBar.tsx');
+  assert.match(signalBar, /useIsFocused\(\)/);
+  assert.match(signalBar, /AppState\.addEventListener\('change'/);
+  assert.doesNotMatch(signalBar, /chevron-forward/);
+  // PlayerDacStatusPill hides completely when no USB DAC is connected.
+  assert.match(signalBar, /if \(connectedDac == null\) return null;/);
+  // Status dot supports green, amber, and red (#EF4444).
+  assert.match(signalBar, /#EF4444/);
+  // Pure text spaced with 3 spaces, no middot separator in AudioSignalBar/PlayerDacStatusPill.
+  assert.doesNotMatch(signalBar, /' · '/);
+
+  const player = readRepoFile('src/app/player.tsx');
+  assert.doesNotMatch(player, /AudioQualityBadge/);
+  assert.match(player, /<AudioSignalBar song=\{song\} onPress=\{\(\) => setSignalPathOpen\(true\)\} \/>/);
+  assert.match(player, /<PlayerDacStatusPill onPress=\{\(\) => pushOnce\('\/settings\/usb-exclusive'\)\} \/>/);
+
+  const store = readRepoFile('src/store/audiophile.ts');
+  assert.match(
+    store,
+    /if \(e\.reason === 'attached_secondary' \|\| e\.reason === 'detached_secondary'\)/,
+  );
+  assert.match(store, /sliderResetSeq:\s*s\.sliderResetSeq \+ 1/);
+  assert.match(
+    store,
+    /cancelPendingLoudVolume:\s*\(\) => \{\s*set\(\(s\) => \(\{ pendingLoudVolumeDb: null, sliderResetSeq: s\.sliderResetSeq \+ 1 \}\)\);/,
+  );
+  assert.doesNotMatch(
+    store,
+    /else \{\s*get\(\)\.setVolumeButtonControl\(false\);\s*get\(\)\.setVolumeControlMode\('fixed_100'\);/,
+  );
+  assert.match(store, /isSignalPathEqual\(cur\.signalPath, signalPath\)/);
+  assert.match(store, /isDiagnosticsEqual\(cur\.diagnostics, diagnostics\)/);
+
+  const hud = readRepoFile('src/components/UsbVolumeHud.tsx');
+  assert.match(hud, /useRef\(triggerId\)/);
+  assert.match(hud, /onTouchCancel=/);
+  assert.match(hud, /pendingLoudVolumeDb !== null/);
+  assert.match(hud, /key=\{sliderResetSeq\}/);
+  assert.match(hud, /position:\s*'absolute'/);
+
+  const sheet = readRepoFile('src/components/SignalPathSheet.tsx');
+  assert.match(sheet, /useThemeMode\(\)/);
+  assert.match(sheet, /const playerIsPlaying = usePlayerStore\(\(s\) => s\.isPlaying\);/);
+  assert.match(sheet, /const effectivePlaying = isAudiophile \? signalPath\.isPlaying : playerIsPlaying;/);
+  assert.match(sheet, /case 'DSD to PCM': return t\('DSD to PCM'\);/);
+  assert.match(sheet, /AppState\.addEventListener\('change'/);
+
+  const usbScreen = readRepoFile('src/app/settings/usb-exclusive.tsx');
+  assert.match(usbScreen, /useIsFocused\(\)/);
+  assert.match(usbScreen, /AppState\.addEventListener\('change'/);
+  assert.match(usbScreen, /key=\{sliderResetSeq\}/);
+  assert.match(usbScreen, /stepVolumeDb\(hardwareVolumeDb, -1, 2\)/);
+  assert.match(usbScreen, /stepVolumeDb\(hardwareVolumeDb, 1, 2\)/);
+  assert.match(usbScreen, /t\('Waiting for connection::usb'\)/);
+  assert.match(usbScreen, /position:\s*'absolute'/);
+
+  const audioEngine = readRepoFile('src/app/settings/audio-engine.tsx');
+  assert.match(audioEngine, /useIsFocused\(\)/);
+  assert.match(audioEngine, /AppState\.addEventListener\('change'/);
+  assert.match(audioEngine, /sliderKey=\{sliderResetSeq\}/);
+
+  const vi = JSON.parse(readRepoFile('src/i18n/locales/vi.json')) as Record<string, string>;
+  assert.equal(vi['Inactive'], 'Không hoạt động');
+  assert.equal(vi['Waiting for connection'], 'Đang chờ kết nối mạng');
+  assert.equal(vi['Waiting for connection::usb'], 'Đang chờ kết nối USB');
+  assert.equal(vi['DSD to PCM'], 'DSD sang PCM');
+});
+

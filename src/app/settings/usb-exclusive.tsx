@@ -3,9 +3,10 @@
  * two-way synced with `audiophile-core` (Rust + Android `usbdevfs`).
  */
 import Slider from '@react-native-community/slider';
-import { useRouter } from 'expo-router';
+import { useIsFocused, useRouter } from 'expo-router';
 import { useCallback, useEffect, useState } from 'react';
 import {
+  AppState,
   Pressable,
   ScrollView,
   Switch,
@@ -19,6 +20,7 @@ import { useAudioRoute } from '@/hooks/useAudioRoute';
 import { useT } from '@/i18n';
 import {
   isDigitalVolumeBlockingBitPerfect,
+  stepVolumeDb,
   volumePercentToDb,
 } from '@/lib/audiophileVolume';
 import { haptic } from '@/lib/haptics';
@@ -95,6 +97,7 @@ export default function UsbExclusiveScreen() {
   const outputBitDepthPref = useAudiophile((s) => s.outputBitDepthPref);
   const setOutputBitDepthPref = useAudiophile((s) => s.setOutputBitDepthPref);
   const hardwareVolumeDb = useAudiophile((s) => s.hardwareVolumeDb);
+  const sliderResetSeq = useAudiophile((s) => s.sliderResetSeq);
   const hwVolumeLocked = useAudiophile((s) => s.hwVolumeLocked);
   const requestSliderVolumeDb = useAudiophile((s) => s.requestSliderVolumeDb);
   const confirmLoudVolume = useAudiophile((s) => s.confirmLoudVolume);
@@ -136,6 +139,8 @@ export default function UsbExclusiveScreen() {
   const getBatteryDiagnostics = useAudiophile((s) => s.getBatteryDiagnostics);
   const openBatteryOptimizationSettings = useAudiophile((s) => s.openBatteryOptimizationSettings);
 
+  const isFocused = useIsFocused();
+  const [appActive, setAppActive] = useState(() => AppState.currentState === 'active');
   const [battery, setBattery] = useState<BatteryDiagnosticsInfo>(() => getBatteryDiagnostics());
   const [draggingPct, setDraggingPct] = useState<number | null>(null);
   const audioRoute = useAudioRoute();
@@ -147,13 +152,21 @@ export default function UsbExclusiveScreen() {
   }, [detectDacs, refreshTelemetry, getBatteryDiagnostics]);
 
   useEffect(() => {
+    const sub = AppState.addEventListener('change', (state) => {
+      setAppActive(state === 'active');
+    });
+    return () => sub.remove();
+  }, []);
+
+  useEffect(() => {
+    if (!isFocused || !appActive) return;
     refreshAll();
     const timer = setInterval(() => {
       refreshTelemetry();
       setBattery(getBatteryDiagnostics());
     }, 1000);
     return () => clearInterval(timer);
-  }, [refreshAll, refreshTelemetry, getBatteryDiagnostics]);
+  }, [isFocused, appActive, refreshAll, refreshTelemetry, getBatteryDiagnostics]);
 
   const masterEnabled = outputMode === 'usb_exclusive';
   const usbModeAllowed = outputMode === 'usb_exclusive' || outputMode === 'auto';
@@ -242,7 +255,7 @@ export default function UsbExclusiveScreen() {
                   ? usbRouted && signalPath.isPlaying
                     ? t('Running')
                     : t('Connected')
-                  : t('Waiting for connection')}
+                  : t('Waiting for connection::usb')}
               </Text>
             </View>
           </View>
@@ -252,7 +265,7 @@ export default function UsbExclusiveScreen() {
           </Text>
 
           <View style={styles.linkRow}>
-            <Text style={styles.linkLabel}>OUTPUT LINK</Text>
+            <Text style={styles.linkLabel}>{t('Output link')}</Text>
             <Text style={[styles.linkValue, usbRouted && styles.textGreen]}>
               {usbRouted
                 ? `${t('Active')} (${uacLabel})`
@@ -264,17 +277,17 @@ export default function UsbExclusiveScreen() {
 
           <View style={styles.statsGrid}>
             <View style={styles.statCell}>
-              <Text style={styles.statLabel}>FORMAT</Text>
+              <Text style={styles.statLabel}>{t('Format')}</Text>
               <Text style={styles.statValue}>{fmtRateKhz(signalPath.outputSampleRate)}</Text>
             </View>
             <View style={styles.statCell}>
-              <Text style={styles.statLabel}>DEPTH</Text>
+              <Text style={styles.statLabel}>{t('Depth')}</Text>
               <Text style={styles.statValue}>
                 {signalPath.outputBitDepth > 0 ? `${signalPath.outputBitDepth}-bit` : '—'}
               </Text>
             </View>
             <View style={styles.statCell}>
-              <Text style={styles.statLabel}>USB ID</Text>
+              <Text style={styles.statLabel}>{t('USB ID')}</Text>
               <Text style={styles.statValue} numberOfLines={1}>
                 {vidPid}
               </Text>
@@ -503,50 +516,53 @@ export default function UsbExclusiveScreen() {
           <View style={styles.rowBetween}>
             <Text style={styles.cardTitle}>{t('Volume')}</Text>
             <Text style={styles.metricInline}>
-              {shownVolPct}% · {shownVolPct === 0 ? 'Mute' : `${shownVolDb.toFixed(1)} dB`}
+              {shownVolPct}% · {shownVolPct === 0 ? t('Mute') : `${shownVolDb.toFixed(1)} dB`}
             </Text>
           </View>
-          {draggingPct !== null ? (
-            <View style={styles.floatingDbWrap} pointerEvents="none">
-              <View style={styles.floatingDbBadge}>
-                <Text style={styles.floatingDbText}>
-                  {shownVolPct}% · {shownVolPct === 0 ? 'Mute' : `${shownVolDb.toFixed(1)} dB`}
-                </Text>
+          <View style={styles.volSliderWrap}>
+            {draggingPct !== null ? (
+              <View style={styles.floatingDbWrap} pointerEvents="none">
+                <View style={styles.floatingDbBadge}>
+                  <Text style={styles.floatingDbText}>
+                    {shownVolPct}% · {shownVolPct === 0 ? t('Mute') : `${shownVolDb.toFixed(1)} dB`}
+                  </Text>
+                </View>
               </View>
+            ) : null}
+            <View style={[styles.stepperRow, fixedVolume && { opacity: 0.5 }]}>
+              <Pressable
+                style={styles.stepBtn}
+                disabled={fixedVolume}
+                onPress={() => requestSliderVolumeDb(stepVolumeDb(hardwareVolumeDb, -1, 2))}
+              >
+                <Icon name="remove" size={18} color={colors.text} />
+              </Pressable>
+              <Slider
+                key={sliderResetSeq}
+                style={styles.volSlider}
+                minimumValue={0}
+                maximumValue={100}
+                step={1}
+                value={actualVolPct}
+                disabled={fixedVolume}
+                minimumTrackTintColor={hwVolumeLocked ? '#F59E0B' : colors.accent}
+                maximumTrackTintColor={colors.surfaceHighlight}
+                thumbTintColor={colors.text}
+                onValueChange={(v) => setDraggingPct(Math.round(v))}
+                onSlidingComplete={(v) => {
+                  const rounded = Math.round(v);
+                  setDraggingPct(null);
+                  requestSliderVolumeDb(volumePercentToDb(rounded));
+                }}
+              />
+              <Pressable
+                style={styles.stepBtn}
+                disabled={fixedVolume}
+                onPress={() => requestSliderVolumeDb(stepVolumeDb(hardwareVolumeDb, 1, 2))}
+              >
+                <Icon name="add" size={18} color={colors.text} />
+              </Pressable>
             </View>
-          ) : null}
-          <View style={[styles.stepperRow, fixedVolume && { opacity: 0.5 }]}>
-            <Pressable
-              style={styles.stepBtn}
-              disabled={fixedVolume}
-              onPress={() => requestSliderVolumeDb(hardwareVolumeDb - 2)}
-            >
-              <Icon name="remove" size={18} color={colors.text} />
-            </Pressable>
-            <Slider
-              style={styles.volSlider}
-              minimumValue={0}
-              maximumValue={100}
-              step={1}
-              value={actualVolPct}
-              disabled={fixedVolume}
-              minimumTrackTintColor={hwVolumeLocked ? '#F59E0B' : colors.accent}
-              maximumTrackTintColor={colors.surfaceHighlight}
-              thumbTintColor={colors.text}
-              onValueChange={(v) => setDraggingPct(Math.round(v))}
-              onSlidingComplete={(v) => {
-                const rounded = Math.round(v);
-                setDraggingPct(null);
-                requestSliderVolumeDb(volumePercentToDb(rounded));
-              }}
-            />
-            <Pressable
-              style={styles.stepBtn}
-              disabled={fixedVolume}
-              onPress={() => requestSliderVolumeDb(hardwareVolumeDb + 2)}
-            >
-              <Icon name="add" size={18} color={colors.text} />
-            </Pressable>
           </View>
           {fixedVolume ? (
             <Text style={styles.subtle}>{t('Locked at 0.0 dB (Fixed 100%)')}</Text>
@@ -562,7 +578,15 @@ export default function UsbExclusiveScreen() {
                   onPress={() => setVolumeControlMode(m.value)}
                   style={[styles.chip, active && styles.chipActive]}
                 >
-                  <Text style={[styles.chipText, active && styles.chipTextActive]}>{m.label}</Text>
+                  <Text style={[styles.chipText, active && styles.chipTextActive]}>
+                    {m.value === 'auto'
+                      ? t('Auto')
+                      : m.value === 'dac_hardware'
+                        ? t('DAC Hardware')
+                        : m.value === 'digital'
+                          ? t('Digital')
+                          : t('Fixed 100%')}
+                  </Text>
                 </Pressable>
               );
             })}
@@ -1008,364 +1032,377 @@ export default function UsbExclusiveScreen() {
   );
 }
 
-const styles = themed((c) => ({
-  safe: { flex: 1, backgroundColor: c.background },
-  topBar: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-    paddingHorizontal: spacing.lg,
-    paddingVertical: spacing.md,
-    gap: spacing.md,
-  },
-  circleBtn: {
-    width: 40,
-    height: 40,
-    borderRadius: 20,
-    alignItems: 'center',
-    justifyContent: 'center',
-    backgroundColor: c.surfaceHighlight,
-  },
-  topTitle: {
-    flex: 1,
-    textAlign: 'center',
-    color: c.text,
-    fontSize: fontSize.lg,
-    fontWeight: '700',
-  },
-  scroll: {
-    paddingHorizontal: spacing.lg,
-    paddingBottom: spacing.xl * 2,
-    gap: spacing.md,
-  },
-  card: {
-    backgroundColor: c.surface,
-    borderRadius: 18,
-    padding: spacing.lg,
-    borderWidth: 1,
-    borderColor: c.border,
-    gap: spacing.sm,
-  },
-  heroCardConnected: {
-    borderColor: 'rgba(29,185,84,0.45)',
-  },
-  rowBetween: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-    gap: spacing.sm,
-  },
-  flex1: { flex: 1 },
-  kicker: {
-    color: c.textSecondary,
-    fontSize: fontSize.xs,
-    fontWeight: '700',
-    letterSpacing: 1.2,
-  },
-  cardTitle: {
-    color: c.text,
-    fontSize: fontSize.md,
-    fontWeight: '700',
-  },
-  heroDevice: {
-    color: c.text,
-    fontSize: fontSize.xl,
-    fontWeight: '700',
-    marginTop: 2,
-  },
-  linkRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: spacing.sm,
-  },
-  linkLabel: {
-    color: c.textMuted,
-    fontSize: fontSize.xs,
-    fontWeight: '700',
-    letterSpacing: 0.8,
-  },
-  linkValue: {
-    color: c.textSecondary,
-    fontSize: fontSize.sm,
-    fontWeight: '600',
-  },
-  statusPill: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 6,
-    paddingHorizontal: 10,
-    paddingVertical: 4,
-    borderRadius: radius.pill,
-  },
-  pillGreen: { backgroundColor: 'rgba(34,197,94,0.16)' },
-  pillAmber: { backgroundColor: 'rgba(245,158,11,0.16)' },
-  pillNeutral: { backgroundColor: c.surfaceHighlight },
-  dot: { width: 7, height: 7, borderRadius: 4 },
-  dotGreen: { backgroundColor: '#22C55E' },
-  dotAmber: { backgroundColor: '#F59E0B' },
-  pillText: { color: c.textSecondary, fontSize: fontSize.xs, fontWeight: '600' },
-  textGreen: { color: '#22C55E' },
-  textAmber: { color: '#F59E0B' },
-  statsGrid: {
-    flexDirection: 'row',
-    gap: spacing.sm,
-    marginTop: spacing.xs,
-  },
-  statCell: {
-    flex: 1,
-    backgroundColor: c.surfaceHighlight,
-    borderRadius: 12,
-    padding: spacing.sm,
-    gap: 2,
-  },
-  statLabel: {
-    color: c.textMuted,
-    fontSize: 10,
-    fontWeight: '700',
-    letterSpacing: 0.7,
-  },
-  statValue: {
-    color: c.text,
-    fontSize: fontSize.sm,
-    fontWeight: '700',
-    fontVariant: ['tabular-nums'],
-  },
-  transferRow: {
-    flexDirection: 'row',
-    alignItems: 'flex-end',
-    justifyContent: 'space-between',
-    gap: spacing.md,
-  },
-  bigMetric: {
-    color: c.text,
-    fontSize: 30,
-    fontWeight: '700',
-    fontVariant: ['tabular-nums'],
-  },
-  isoBadge: {
-    alignItems: 'flex-end',
-  },
-  isoText: {
-    color: c.text,
-    fontSize: fontSize.sm,
-    fontWeight: '700',
-    fontVariant: ['tabular-nums'],
-  },
-  progressTrack: {
-    position: 'relative',
-    height: 8,
-    borderRadius: radius.pill,
-    backgroundColor: c.surfaceHighlight,
-    overflow: 'hidden',
-    marginTop: 4,
-  },
-  progressFill: {
-    height: '100%',
-    borderRadius: radius.pill,
-    backgroundColor: c.accent,
-  },
-  minMarker: {
-    position: 'absolute',
-    top: 0,
-    bottom: 0,
-    width: 2,
-    backgroundColor: 'rgba(255,255,255,0.65)',
-  },
-  warningBanner: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: spacing.sm,
-    backgroundColor: 'rgba(245,158,11,0.14)',
-    borderRadius: 12,
-    padding: spacing.sm,
-    borderWidth: 1,
-    borderColor: 'rgba(245,158,11,0.35)',
-  },
-  warningText: {
-    flex: 1,
-    color: '#FCD34D',
-    fontSize: fontSize.xs,
-    lineHeight: 16,
-  },
-  fieldLabel: {
-    color: c.textSecondary,
-    fontSize: fontSize.xs,
-    fontWeight: '600',
-  },
-  chipRow: {
-    gap: spacing.xs,
-    paddingVertical: 2,
-  },
-  wrapRow: {
-    flexDirection: 'row',
-    flexWrap: 'wrap',
-    gap: spacing.xs,
-  },
-  chip: {
-    paddingVertical: 7,
-    paddingHorizontal: 13,
-    borderRadius: radius.pill,
-    backgroundColor: c.surfaceHighlight,
-  },
-  chipActive: {
-    backgroundColor: c.accent,
-  },
-  chipText: {
-    color: c.text,
-    fontSize: fontSize.xs,
-    fontWeight: '600',
-  },
-  chipTextActive: {
-    color: c.onAccent,
-  },
-  kvList: { gap: spacing.xs },
-  kvRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-    gap: spacing.md,
-  },
-  kvKey: { color: c.textSecondary, fontSize: fontSize.sm },
-  kvVal: {
-    color: c.text,
-    fontSize: fontSize.sm,
-    fontWeight: '600',
-    flexShrink: 1,
-    textAlign: 'right',
-  },
-  footnote: {
-    color: c.textMuted,
-    fontSize: fontSize.xs,
-    marginTop: 2,
-  },
-  subtle: { color: c.textSecondary, fontSize: fontSize.xs },
-  metricInline: {
-    color: c.accent,
-    fontSize: fontSize.sm,
-    fontWeight: '700',
-    fontVariant: ['tabular-nums'],
-  },
-  floatingDbWrap: {
-    alignItems: 'center',
-    marginBottom: -2,
-  },
-  floatingDbBadge: {
-    paddingHorizontal: 10,
-    paddingVertical: 3,
-    borderRadius: radius.pill,
-    backgroundColor: 'rgba(34,197,94,0.2)',
-    borderWidth: 0.5,
-    borderColor: 'rgba(34,197,94,0.55)',
-  },
-  floatingDbText: {
-    color: '#4ADE80',
-    fontSize: fontSize.xs,
-    fontWeight: '700',
-    fontVariant: ['tabular-nums'],
-  },
-  readbackLine: {
-    color: c.textSecondary,
-    fontSize: fontSize.xs,
-    fontWeight: '600',
-    fontVariant: ['tabular-nums'],
-    marginTop: 2,
-  },
-  stepperRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: spacing.sm,
-  },
-  stepBtn: {
-    width: 36,
-    height: 36,
-    borderRadius: 18,
-    alignItems: 'center',
-    justifyContent: 'center',
-    backgroundColor: c.surfaceHighlight,
-  },
-  volSlider: {
-    flex: 1,
-    height: 36,
-  },
-  volTrack: {
-    flex: 1,
-    height: 10,
-    borderRadius: radius.pill,
-    backgroundColor: c.surfaceHighlight,
-    overflow: 'hidden',
-  },
-  volFill: {
-    height: '100%',
-    borderRadius: radius.pill,
-    backgroundColor: c.accent,
-  },
-  toggleRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-    gap: spacing.md,
-    paddingVertical: 4,
-  },
-  rowLabel: {
-    color: c.text,
-    fontSize: fontSize.sm,
-    fontWeight: '600',
-  },
-  navLinkRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-    paddingVertical: spacing.sm,
-    paddingHorizontal: spacing.md,
-    borderRadius: 12,
-    backgroundColor: c.surfaceHighlight,
-    marginTop: 4,
-  },
-  navLinkText: {
-    color: c.text,
-    fontSize: fontSize.sm,
-    fontWeight: '600',
-  },
-  primaryBtn: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'center',
-    gap: spacing.xs,
-    backgroundColor: c.accent,
-    borderRadius: radius.pill,
-    paddingVertical: 11,
-    paddingHorizontal: spacing.md,
-    marginTop: spacing.xs,
-  },
-  secondaryBtn: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'center',
-    gap: spacing.xs,
-    backgroundColor: c.surfaceHighlight,
-    borderRadius: radius.pill,
-    paddingVertical: 10,
-    paddingHorizontal: spacing.md,
-  },
-  primaryBtnText: {
-    color: c.onAccent,
-    fontSize: fontSize.sm,
-    fontWeight: '700',
-  },
-  smallBtn: {
-    paddingVertical: 5,
-    paddingHorizontal: 11,
-    borderRadius: radius.pill,
-    backgroundColor: c.surfaceHighlight,
-  },
-  smallBtnText: {
-    color: c.text,
-    fontSize: fontSize.xs,
-    fontWeight: '600',
-  },
-  supportRow: {
-    flexDirection: 'row',
-    gap: spacing.sm,
-    marginTop: 4,
-  },
-}));
+const styles = themed((c) => {
+  const isLight = c.onInverse === '#FFFFFF';
+  return {
+    safe: { flex: 1, backgroundColor: c.background },
+    topBar: {
+      flexDirection: 'row',
+      alignItems: 'center',
+      justifyContent: 'space-between',
+      paddingHorizontal: spacing.lg,
+      paddingVertical: spacing.md,
+      gap: spacing.md,
+    },
+    circleBtn: {
+      width: 40,
+      height: 40,
+      borderRadius: 20,
+      alignItems: 'center',
+      justifyContent: 'center',
+      backgroundColor: c.surfaceHighlight,
+    },
+    topTitle: {
+      flex: 1,
+      textAlign: 'center',
+      color: c.text,
+      fontSize: fontSize.lg,
+      fontWeight: '700',
+    },
+    scroll: {
+      paddingHorizontal: spacing.lg,
+      paddingBottom: spacing.xl * 2,
+      gap: spacing.md,
+    },
+    card: {
+      backgroundColor: c.surface,
+      borderRadius: 18,
+      padding: spacing.lg,
+      borderWidth: 1,
+      borderColor: c.border,
+      gap: spacing.sm,
+    },
+    heroCardConnected: {
+      borderColor: isLight ? 'rgba(21,128,61,0.45)' : 'rgba(29,185,84,0.45)',
+    },
+    rowBetween: {
+      flexDirection: 'row',
+      alignItems: 'center',
+      justifyContent: 'space-between',
+      gap: spacing.sm,
+    },
+    flex1: { flex: 1 },
+    kicker: {
+      color: c.textSecondary,
+      fontSize: fontSize.xs,
+      fontWeight: '700',
+      letterSpacing: 1.2,
+      textTransform: 'uppercase',
+    },
+    cardTitle: {
+      color: c.text,
+      fontSize: fontSize.md,
+      fontWeight: '700',
+    },
+    heroDevice: {
+      color: c.text,
+      fontSize: fontSize.xl,
+      fontWeight: '700',
+      marginTop: 2,
+    },
+    linkRow: {
+      flexDirection: 'row',
+      alignItems: 'center',
+      gap: spacing.sm,
+    },
+    linkLabel: {
+      color: c.textMuted,
+      fontSize: fontSize.xs,
+      fontWeight: '700',
+      letterSpacing: 0.8,
+      textTransform: 'uppercase',
+    },
+    linkValue: {
+      color: c.textSecondary,
+      fontSize: fontSize.sm,
+      fontWeight: '600',
+    },
+    statusPill: {
+      flexDirection: 'row',
+      alignItems: 'center',
+      gap: 6,
+      paddingHorizontal: 10,
+      paddingVertical: 4,
+      borderRadius: radius.pill,
+    },
+    pillGreen: { backgroundColor: isLight ? 'rgba(21,128,61,0.12)' : 'rgba(34,197,94,0.16)' },
+    pillAmber: { backgroundColor: isLight ? 'rgba(180,83,9,0.12)' : 'rgba(245,158,11,0.16)' },
+    pillNeutral: { backgroundColor: c.surfaceHighlight },
+    dot: { width: 7, height: 7, borderRadius: 4 },
+    dotGreen: { backgroundColor: isLight ? '#15803D' : '#22C55E' },
+    dotAmber: { backgroundColor: isLight ? '#B45309' : '#F59E0B' },
+    pillText: { color: c.textSecondary, fontSize: fontSize.xs, fontWeight: '600' },
+    textGreen: { color: isLight ? '#15803D' : '#22C55E' },
+    textAmber: { color: isLight ? '#B45309' : '#F59E0B' },
+    statsGrid: {
+      flexDirection: 'row',
+      gap: spacing.sm,
+      marginTop: spacing.xs,
+    },
+    statCell: {
+      flex: 1,
+      backgroundColor: c.surfaceHighlight,
+      borderRadius: 12,
+      padding: spacing.sm,
+      gap: 2,
+    },
+    statLabel: {
+      color: c.textMuted,
+      fontSize: 10,
+      fontWeight: '700',
+      letterSpacing: 0.7,
+      textTransform: 'uppercase',
+    },
+    statValue: {
+      color: c.text,
+      fontSize: fontSize.sm,
+      fontWeight: '700',
+      fontVariant: ['tabular-nums'],
+    },
+    transferRow: {
+      flexDirection: 'row',
+      alignItems: 'flex-end',
+      justifyContent: 'space-between',
+      gap: spacing.md,
+    },
+    bigMetric: {
+      color: c.text,
+      fontSize: 30,
+      fontWeight: '700',
+      fontVariant: ['tabular-nums'],
+    },
+    isoBadge: {
+      alignItems: 'flex-end',
+    },
+    isoText: {
+      color: c.text,
+      fontSize: fontSize.sm,
+      fontWeight: '700',
+      fontVariant: ['tabular-nums'],
+    },
+    progressTrack: {
+      position: 'relative',
+      height: 8,
+      borderRadius: radius.pill,
+      backgroundColor: c.surfaceHighlight,
+      overflow: 'hidden',
+      marginTop: 4,
+    },
+    progressFill: {
+      height: '100%',
+      borderRadius: radius.pill,
+      backgroundColor: c.accent,
+    },
+    minMarker: {
+      position: 'absolute',
+      top: 0,
+      bottom: 0,
+      width: 2,
+      backgroundColor: isLight ? 'rgba(15,23,42,0.45)' : 'rgba(255,255,255,0.65)',
+    },
+    warningBanner: {
+      flexDirection: 'row',
+      alignItems: 'center',
+      gap: spacing.sm,
+      backgroundColor: isLight ? 'rgba(180,83,9,0.1)' : 'rgba(245,158,11,0.14)',
+      borderRadius: 12,
+      padding: spacing.sm,
+      borderWidth: 1,
+      borderColor: isLight ? 'rgba(180,83,9,0.3)' : 'rgba(245,158,11,0.35)',
+    },
+    warningText: {
+      flex: 1,
+      color: isLight ? '#92400E' : '#FCD34D',
+      fontSize: fontSize.xs,
+      lineHeight: 16,
+    },
+    fieldLabel: {
+      color: c.textSecondary,
+      fontSize: fontSize.xs,
+      fontWeight: '600',
+    },
+    chipRow: {
+      gap: spacing.xs,
+      paddingVertical: 2,
+    },
+    wrapRow: {
+      flexDirection: 'row',
+      flexWrap: 'wrap',
+      gap: spacing.xs,
+    },
+    chip: {
+      paddingVertical: 7,
+      paddingHorizontal: 13,
+      borderRadius: radius.pill,
+      backgroundColor: c.surfaceHighlight,
+    },
+    chipActive: {
+      backgroundColor: c.accent,
+    },
+    chipText: {
+      color: c.text,
+      fontSize: fontSize.xs,
+      fontWeight: '600',
+    },
+    chipTextActive: {
+      color: c.onAccent,
+    },
+    kvList: { gap: spacing.xs },
+    kvRow: {
+      flexDirection: 'row',
+      alignItems: 'center',
+      justifyContent: 'space-between',
+      gap: spacing.md,
+    },
+    kvKey: { color: c.textSecondary, fontSize: fontSize.sm },
+    kvVal: {
+      color: c.text,
+      fontSize: fontSize.sm,
+      fontWeight: '600',
+      flexShrink: 1,
+      textAlign: 'right',
+    },
+    footnote: {
+      color: c.textMuted,
+      fontSize: fontSize.xs,
+      marginTop: 2,
+    },
+    subtle: { color: c.textSecondary, fontSize: fontSize.xs },
+    metricInline: {
+      color: c.accent,
+      fontSize: fontSize.sm,
+      fontWeight: '700',
+      fontVariant: ['tabular-nums'],
+    },
+    volSliderWrap: {
+      position: 'relative',
+    },
+    floatingDbWrap: {
+      position: 'absolute',
+      top: -26,
+      left: 0,
+      right: 0,
+      alignItems: 'center',
+      zIndex: 10,
+    },
+    floatingDbBadge: {
+      paddingHorizontal: 10,
+      paddingVertical: 3,
+      borderRadius: radius.pill,
+      backgroundColor: isLight ? 'rgba(21,128,61,0.14)' : 'rgba(34,197,94,0.2)',
+      borderWidth: 0.5,
+      borderColor: isLight ? 'rgba(21,128,61,0.45)' : 'rgba(34,197,94,0.55)',
+    },
+    floatingDbText: {
+      color: isLight ? '#15803D' : '#4ADE80',
+      fontSize: fontSize.xs,
+      fontWeight: '700',
+      fontVariant: ['tabular-nums'],
+    },
+    readbackLine: {
+      color: c.textSecondary,
+      fontSize: fontSize.xs,
+      fontWeight: '600',
+      fontVariant: ['tabular-nums'],
+      marginTop: 2,
+    },
+    stepperRow: {
+      flexDirection: 'row',
+      alignItems: 'center',
+      gap: spacing.sm,
+    },
+    stepBtn: {
+      width: 36,
+      height: 36,
+      borderRadius: 18,
+      alignItems: 'center',
+      justifyContent: 'center',
+      backgroundColor: c.surfaceHighlight,
+    },
+    volSlider: {
+      flex: 1,
+      height: 36,
+    },
+    volTrack: {
+      flex: 1,
+      height: 10,
+      borderRadius: radius.pill,
+      backgroundColor: c.surfaceHighlight,
+      overflow: 'hidden',
+    },
+    volFill: {
+      height: '100%',
+      borderRadius: radius.pill,
+      backgroundColor: c.accent,
+    },
+    toggleRow: {
+      flexDirection: 'row',
+      alignItems: 'center',
+      justifyContent: 'space-between',
+      gap: spacing.md,
+      paddingVertical: 4,
+    },
+    rowLabel: {
+      color: c.text,
+      fontSize: fontSize.sm,
+      fontWeight: '600',
+    },
+    navLinkRow: {
+      flexDirection: 'row',
+      alignItems: 'center',
+      justifyContent: 'space-between',
+      paddingVertical: spacing.sm,
+      paddingHorizontal: spacing.md,
+      borderRadius: 12,
+      backgroundColor: c.surfaceHighlight,
+      marginTop: 4,
+    },
+    navLinkText: {
+      color: c.text,
+      fontSize: fontSize.sm,
+      fontWeight: '600',
+    },
+    primaryBtn: {
+      flexDirection: 'row',
+      alignItems: 'center',
+      justifyContent: 'center',
+      gap: spacing.xs,
+      backgroundColor: c.accent,
+      borderRadius: radius.pill,
+      paddingVertical: 11,
+      paddingHorizontal: spacing.md,
+      marginTop: spacing.xs,
+    },
+    secondaryBtn: {
+      flexDirection: 'row',
+      alignItems: 'center',
+      justifyContent: 'center',
+      gap: spacing.xs,
+      backgroundColor: c.surfaceHighlight,
+      borderRadius: radius.pill,
+      paddingVertical: 10,
+      paddingHorizontal: spacing.md,
+    },
+    primaryBtnText: {
+      color: c.onAccent,
+      fontSize: fontSize.sm,
+      fontWeight: '700',
+    },
+    smallBtn: {
+      paddingVertical: 5,
+      paddingHorizontal: 11,
+      borderRadius: radius.pill,
+      backgroundColor: c.surfaceHighlight,
+    },
+    smallBtnText: {
+      color: c.text,
+      fontSize: fontSize.xs,
+      fontWeight: '600',
+    },
+    supportRow: {
+      flexDirection: 'row',
+      gap: spacing.sm,
+      marginTop: 4,
+    },
+  };
+});

@@ -9,10 +9,11 @@
  */
 import * as DocumentPicker from 'expo-document-picker';
 import * as FileSystem from 'expo-file-system/legacy';
-import { router } from 'expo-router';
+import { router, useIsFocused } from 'expo-router';
 import { useEffect, useMemo, useState } from 'react';
 import {
   ActivityIndicator,
+  AppState,
   FlatList,
   Linking,
   Modal,
@@ -159,6 +160,7 @@ export default function AudioEngineSettings() {
   const detectedDacs = useAudiophile((s) => s.detectedDacs);
   const connectedDac = useAudiophile((s) => s.connectedDac);
   const hardwareVolumeDb = useAudiophile((s) => s.hardwareVolumeDb);
+  const sliderResetSeq = useAudiophile((s) => s.sliderResetSeq);
   const testToneEnabled = useAudiophile((s) => s.testToneEnabled);
   const signalPath = useAudiophile((s) => s.signalPath);
   const diagnostics = useAudiophile((s) => s.diagnostics);
@@ -198,6 +200,8 @@ export default function AudioEngineSettings() {
   const restoreDefaults = useAudiophile((s) => s.restoreDefaults);
   const applyPrefsSnapshot = useAudiophile((s) => s.applyPrefsSnapshot);
 
+  const isFocused = useIsFocused();
+  const [appActive, setAppActive] = useState(() => AppState.currentState === 'active');
   const [importOpen, setImportOpen] = useState(false);
   const [presetText, setPresetText] = useState('');
   const [browseOpen, setBrowseOpen] = useState(false);
@@ -211,14 +215,27 @@ export default function AudioEngineSettings() {
   const [jsLogs, setJsLogs] = useState<string[]>(() => getPlaybackLogs());
 
   useEffect(() => {
-    refreshTelemetry();
-    const timer = setInterval(refreshTelemetry, 1000);
+    const sub = AppState.addEventListener('change', (state) => {
+      setAppActive(state === 'active');
+    });
+    return () => sub.remove();
+  }, []);
+
+  useEffect(() => {
     const unsub = subscribePlaybackLogs(() => setJsLogs(getPlaybackLogs()));
     return () => {
-      clearInterval(timer);
       unsub();
     };
-  }, [refreshTelemetry]);
+  }, []);
+
+  useEffect(() => {
+    if (!isFocused || !appActive) return;
+    refreshTelemetry();
+    const timer = setInterval(refreshTelemetry, 1000);
+    return () => {
+      clearInterval(timer);
+    };
+  }, [isFocused, appActive, refreshTelemetry]);
 
   const recentLogs = mergeSanitizedLogs(jsLogs, diagnostics.recentLogs ?? []);
 
@@ -443,6 +460,7 @@ export default function AudioEngineSettings() {
             }}
           />
           <SliderRow
+            sliderKey={sliderResetSeq}
             label={
               volumeControlMode === 'digital' ||
               ((volumeControlMode === 'auto' || volumeControlMode === 'dac_hardware') &&

@@ -552,6 +552,7 @@ export function SliderRow({
   formatValue,
   fineTune,
   disabled = false,
+  sliderKey,
   onChange,
 }: {
   label: string;
@@ -563,6 +564,8 @@ export function SliderRow({
   /** Greys the row out and stops it moving, for a setting that another one
    *  above it has turned off. Same as `SelectList`'s. */
   disabled?: boolean;
+  /** Changing this remounts the underlying Slider so native SeekBar snaps back. */
+  sliderKey?: number;
   /** Text for the current value (already translated by the caller). */
   formatValue: (value: number) => string;
   /**
@@ -618,6 +621,7 @@ export function SliderRow({
         />
       ) : null}
       <Slider
+        key={sliderKey}
         style={settingsStyles.slider}
         disabled={disabled}
         minimumValue={min}

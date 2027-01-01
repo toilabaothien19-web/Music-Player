@@ -498,6 +498,7 @@ interface AudiophileState extends StoredPrefs {
   volumeHudTriggerId: number;
   signalSheetVisibleCount: number;
   pendingLoudVolumeDb: number | null;
+  sliderResetSeq: number;
   testToneEnabled: boolean;
   signalSheetOpen: boolean;
   signalPath: SignalPathInfo;
@@ -660,6 +661,55 @@ function syncAllToNative(s: StoredPrefs) {
   }
 }
 
+function arraysEqual(a: readonly string[] | undefined, b: readonly string[] | undefined): boolean {
+  if (a === b) return true;
+  if (!a || !b || a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    if (a[i] !== b[i]) return false;
+  }
+  return true;
+}
+
+function isSignalPathEqual(a: SignalPathInfo, b: SignalPathInfo): boolean {
+  if (a === b) return true;
+  const aObj = a as unknown as Record<string, unknown>;
+  const bObj = b as unknown as Record<string, unknown>;
+  const keys = Object.keys(bObj);
+  if (keys.length !== Object.keys(aObj).length) return false;
+  for (let i = 0; i < keys.length; i++) {
+    const k = keys[i];
+    const av = aObj[k];
+    const bv = bObj[k];
+    if (av === bv) continue;
+    if (Array.isArray(av) && Array.isArray(bv)) {
+      if (!arraysEqual(av as string[], bv as string[])) return false;
+      continue;
+    }
+    return false;
+  }
+  return true;
+}
+
+function isDiagnosticsEqual(a: DiagnosticsInfo, b: DiagnosticsInfo): boolean {
+  if (a === b) return true;
+  const aObj = a as unknown as Record<string, unknown>;
+  const bObj = b as unknown as Record<string, unknown>;
+  const keys = Object.keys(bObj);
+  if (keys.length !== Object.keys(aObj).length) return false;
+  for (let i = 0; i < keys.length; i++) {
+    const k = keys[i];
+    const av = aObj[k];
+    const bv = bObj[k];
+    if (av === bv) continue;
+    if (Array.isArray(av) && Array.isArray(bv)) {
+      if (!arraysEqual(av as string[], bv as string[])) return false;
+      continue;
+    }
+    return false;
+  }
+  return true;
+}
+
 export const useAudiophile = create<AudiophileState>((set, get) => ({
   hydrated: false,
   nativeAvailable: false,
@@ -674,6 +724,7 @@ export const useAudiophile = create<AudiophileState>((set, get) => ({
   volumeHudTriggerId: 0,
   signalSheetVisibleCount: 0,
   pendingLoudVolumeDb: null,
+  sliderResetSeq: 0,
   testToneEnabled: false,
   signalSheetOpen: false,
   signalPath: EMPTY_SIGNAL_PATH,
@@ -844,6 +895,10 @@ export const useAudiophile = create<AudiophileState>((set, get) => ({
           },
         );
         audiophileNative.addListener<DacStateEvent>('onDacStateChange', (e) => {
+          if (e.reason === 'attached_secondary' || e.reason === 'detached_secondary') {
+            get().detectDacs();
+            return;
+          }
           if (e.connected && e.dac) {
             const curMode = get().outputMode;
             const prevMode = get().volumeControlMode;
@@ -885,6 +940,8 @@ export const useAudiophile = create<AudiophileState>((set, get) => ({
             set((s) => ({
               connectedDac: null,
               usbVolumePromptDac: null,
+              pendingLoudVolumeDb: null,
+              sliderResetSeq: s.sliderResetSeq + 1,
               hwVolumeLocked: false,
               signalPath: {
                 ...s.signalPath,
@@ -911,22 +968,31 @@ export const useAudiophile = create<AudiophileState>((set, get) => ({
               // ignore if toast store not ready
             }
             get().refreshTelemetry();
-          } else if (
-            e.reason === 'attached' &&
-            e.attached &&
-            !e.connected &&
-            get().autoSwitchUsbDac &&
-            get().outputMode === 'usb_exclusive' &&
-            e.dac
-          ) {
-            void get().connectDac(e.dac.vidPid);
-          } else if (e.reason === 'attached_passive') {
-            get().detectDacs();
-            get().syncActiveOutputDevice(false);
-            get().refreshTelemetry();
+          } else if (e.reason === 'attached' || e.reason === 'attached_passive') {
+            const activeDac = get().connectedDac;
+            if (activeDac != null && (!e.dac || e.dac.vidPid !== activeDac.vidPid)) {
+              get().detectDacs();
+              return;
+            }
+            if (
+              e.reason === 'attached' &&
+              e.attached &&
+              !e.connected &&
+              get().autoSwitchUsbDac &&
+              get().outputMode === 'usb_exclusive' &&
+              e.dac
+            ) {
+              void get().connectDac(e.dac.vidPid);
+            } else {
+              get().detectDacs();
+              get().syncActiveOutputDevice(false);
+              get().refreshTelemetry();
+            }
           } else {
             set((s) => ({
               connectedDac: null,
+              pendingLoudVolumeDb: null,
+              sliderResetSeq: s.sliderResetSeq + 1,
               hwVolumeLocked: false,
               signalPath: {
                 ...s.signalPath,
@@ -978,6 +1044,8 @@ export const useAudiophile = create<AudiophileState>((set, get) => ({
         outputMode: mode,
         connectedDac: null,
         usbVolumePromptDac: null,
+        pendingLoudVolumeDb: null,
+        sliderResetSeq: s.sliderResetSeq + 1,
         hwVolumeLocked: false,
         signalPath: {
           ...s.signalPath,
@@ -1142,7 +1210,7 @@ export const useAudiophile = create<AudiophileState>((set, get) => ({
   },
 
   cancelPendingLoudVolume: () => {
-    set({ pendingLoudVolumeDb: null });
+    set((s) => ({ pendingLoudVolumeDb: null, sliderResetSeq: s.sliderResetSeq + 1 }));
   },
 
   setSignalSheetOpen: (open) => {
@@ -1357,6 +1425,8 @@ export const useAudiophile = create<AudiophileState>((set, get) => ({
     }
     set((s) => ({
       volumeControlMode: mode,
+      pendingLoudVolumeDb: null,
+      sliderResetSeq: s.sliderResetSeq + 1,
       hwVolumeLocked: false,
       signalPath: {
         ...s.signalPath,
@@ -1506,7 +1576,6 @@ export const useAudiophile = create<AudiophileState>((set, get) => ({
       get().setVolumeButtonControl(true);
       get().setVolumeControlMode('digital');
     } else {
-      get().setVolumeButtonControl(false);
       get().setVolumeControlMode('fixed_100');
       get().setBitPerfect(true);
     }
@@ -1694,6 +1763,8 @@ export const useAudiophile = create<AudiophileState>((set, get) => ({
     set((s) => ({
       connectedDac: null,
       usbVolumePromptDac: null,
+      pendingLoudVolumeDb: null,
+      sliderResetSeq: s.sliderResetSeq + 1,
       hwVolumeLocked: false,
       signalPath: {
         ...s.signalPath,
@@ -1733,10 +1804,20 @@ export const useAudiophile = create<AudiophileState>((set, get) => ({
         signalPath.formatNegotiationStatus === 'established' &&
         signalPath.outputMode.startsWith('USB EXCLUSIVE') &&
         !signalPath.hasHardwareVolume;
+      const nextLocked = Boolean(signalPath.hwVolumeLocked);
+      if (
+        isSignalPathEqual(cur.signalPath, signalPath) &&
+        isDiagnosticsEqual(cur.diagnostics, diagnostics) &&
+        nextLocked === cur.hwVolumeLocked &&
+        !clearErr &&
+        !hwVolLost
+      ) {
+        return;
+      }
       set({
         signalPath,
         diagnostics,
-        hwVolumeLocked: Boolean(signalPath.hwVolumeLocked),
+        hwVolumeLocked: nextLocked,
         ...(clearErr ? { lastError: '' } : {}),
         ...(hwVolLost && cur.connectedDac
           ? { connectedDac: { ...cur.connectedDac, hasVolumeControl: false } }
