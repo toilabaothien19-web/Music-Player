@@ -576,6 +576,15 @@ mod android {
     }
 
     #[no_mangle]
+    pub extern "system" fn Java_expo_modules_audiophilecore_NativeAudioCore_nativeSetDuckGainDb(
+        _env: JNIEnv,
+        _class: JClass,
+        db: jdouble,
+    ) {
+        engine().set_duck_gain_db(db);
+    }
+
+    #[no_mangle]
     pub extern "system" fn Java_expo_modules_audiophilecore_NativeAudioCore_nativeSetCrossfeed(
         mut env: JNIEnv,
         _class: JClass,

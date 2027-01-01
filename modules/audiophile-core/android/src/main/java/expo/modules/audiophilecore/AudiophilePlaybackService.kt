@@ -221,6 +221,13 @@ class AudiophilePlaybackService : Service() {
         clearDuckingIfNeeded()
         activeVolumeProvider = null
         updateVolumeProvider(null)
+        if (NativeAudioCore.isLoaded) {
+          try {
+            NativeAudioCore.nativePause()
+          } catch (_: Throwable) {
+            // ignore
+          }
+        }
         emitTransport("pause", null)
         playing = false
         notifyPlaybackPaused()
@@ -283,18 +290,18 @@ class AudiophilePlaybackService : Service() {
   }
 
   override fun onDestroy() {
+    isServiceRunning = false
+    if (instance === this) {
+      instance = null
+      activeVolumeProvider = null
+    }
     mainHandler.removeCallbacksAndMessages(null)
     unregisterBecomingNoisyReceiver()
     abandonAudioFocus()
-    if (instance === this) {
-      activeVolumeProvider = null
-    }
     releaseLocks()
     releaseSession()
     notifyServiceStopped()
     artExecutor.shutdownNow()
-    isServiceRunning = false
-    if (instance === this) instance = null
     super.onDestroy()
   }
 
@@ -326,6 +333,7 @@ class AudiophilePlaybackService : Service() {
       mainHandler.post { noteProgress(isPlaying, posMs, durMs) }
       return
     }
+    if (!isServiceRunning || instance !== this) return
     val clampedPos = posMs.coerceAtLeast(0L)
     val buttonChanged = isPlaying != playing
     val durationChanged = durMs > 0L && durMs != durationMs
@@ -643,6 +651,7 @@ class AudiophilePlaybackService : Service() {
   }
 
   private fun handleAudioFocusChange(focusChange: Int) {
+    if (!isServiceRunning || instance !== this) return
     when (focusChange) {
       AudioManager.AUDIOFOCUS_LOSS -> {
         hasAudioFocus = false
@@ -818,6 +827,21 @@ class AudiophilePlaybackService : Service() {
     override fun onPause() {
       resumeOnFocusGain = false
       clearDuckingIfNeeded()
+      activeVolumeProvider = null
+      updateVolumeProvider(null)
+      if (NativeAudioCore.isLoaded) {
+        try {
+          NativeAudioCore.nativePause()
+        } catch (_: Throwable) {
+          // ignore
+        }
+      }
+      playing = false
+      notifyPlaybackPaused()
+      applyPlaybackState()
+      renotify()
+      releaseLocks()
+      unregisterBecomingNoisyReceiver()
       emitTransport("pause", null)
     }
 
@@ -840,6 +864,13 @@ class AudiophilePlaybackService : Service() {
       clearDuckingIfNeeded()
       abandonAudioFocus()
       activeVolumeProvider = null
+      if (NativeAudioCore.isLoaded) {
+        try {
+          NativeAudioCore.nativeStop()
+        } catch (_: Throwable) {
+          // ignore
+        }
+      }
       emitTransport("stop", null)
       releaseLocks()
       releaseSession()
@@ -930,6 +961,10 @@ class AudiophilePlaybackService : Service() {
 
     fun refreshNotification() {
       instance?.refreshNotificationNow()
+    }
+
+    fun clearDuckFlag() {
+      instance?.isDucked = false
     }
 
     fun onAudioFocusSettingChanged(enabled: Boolean) {

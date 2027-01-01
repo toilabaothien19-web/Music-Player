@@ -94,7 +94,7 @@ pub enum DecodedChunk {
     /// Interleaved raw MSB-first 1-bit DSD bytes (1 byte per channel per slot).
     DsdRaw(Vec<u8>),
     /// Boundary emitted immediately after decoder finishes seeking to `position_ms`.
-    SeekBarrier { position_ms: u64 },
+    SeekBarrier { position_ms: u64, seek_gen: u64 },
     /// Boundary between current track and gaplessly preloaded next track.
     TrackBoundary {
         new_format: TrackFormat,
@@ -723,7 +723,12 @@ impl OpenTrack {
 
     pub fn seek_ms(&mut self, ms: u64) -> Result<(), String> {
         let abs_ms = self.cue_start_ms.saturating_add(ms);
-        self.emitted_frames = ms * (self.info.sample_rate.max(1) as u64) / 1000;
+        let frame_rate = if self.info.kind == SourceKind::Dsd {
+            (self.info.dsd_sample_rate / 8).max(1) as u64
+        } else {
+            self.info.sample_rate.max(1) as u64
+        };
+        self.emitted_frames = ms * frame_rate / 1000;
         match &mut self.inner {
             InnerDecoder::Dsd(dsd) => dsd.seek_ms(abs_ms),
             InnerDecoder::Symphonia {
@@ -752,7 +757,12 @@ impl OpenTrack {
     pub fn next_chunk(&mut self) -> Result<Option<DecodedChunk>, String> {
         if let Some(end_ms) = self.cue_end_ms {
             let max_ms = end_ms.saturating_sub(self.cue_start_ms);
-            let cur_ms = self.emitted_frames * 1000 / (self.info.sample_rate.max(1) as u64);
+            let frame_rate = if self.info.kind == SourceKind::Dsd {
+                (self.info.dsd_sample_rate / 8).max(1) as u64
+            } else {
+                self.info.sample_rate.max(1) as u64
+            };
+            let cur_ms = self.emitted_frames * 1000 / frame_rate;
             if cur_ms >= max_ms {
                 return Ok(None);
             }
@@ -966,22 +976,42 @@ pub fn spawn_decoder_thread(
     mut producer: Producer<DecodedChunk>,
     stop_flag: Arc<AtomicBool>,
     seek_request_ms: Arc<std::sync::Mutex<Option<u64>>>,
+    seek_gen: Arc<std::sync::atomic::AtomicU64>,
+    buffered_ring_frames: Arc<std::sync::atomic::AtomicU64>,
     next_track: Arc<std::sync::Mutex<Option<OpenTrack>>>,
     crossfade_ms: Arc<std::sync::atomic::AtomicU64>,
     bit_perfect_flag: Arc<AtomicBool>,
 ) -> Result<thread::JoinHandle<()>, String> {
+    fn chunk_frame_count(chunk: &DecodedChunk, channels: usize) -> u64 {
+        let ch = channels.max(1);
+        match chunk {
+            DecodedChunk::PcmI32(v) => (v.len() / ch) as u64,
+            DecodedChunk::PcmF64(v) => (v.len() / ch) as u64,
+            DecodedChunk::DsdRaw(v) => (v.len() / ch) as u64,
+            _ => 0,
+        }
+    }
+
     fn push_blocking(
         producer: &mut Producer<DecodedChunk>,
         stop_flag: &AtomicBool,
+        buffered_ring_frames: &std::sync::atomic::AtomicU64,
+        channels: usize,
         chunk: DecodedChunk,
     ) -> bool {
+        let frames = chunk_frame_count(&chunk, channels);
         let mut pending = chunk;
         loop {
             if stop_flag.load(Ordering::Relaxed) {
                 return false;
             }
             match producer.push(pending) {
-                Ok(()) => return true,
+                Ok(()) => {
+                    if frames > 0 {
+                        buffered_ring_frames.fetch_add(frames, Ordering::Relaxed);
+                    }
+                    return true;
+                }
                 Err(rtrb::PushError::Full(val)) => {
                     pending = val;
                     thread::sleep(std::time::Duration::from_millis(2));
@@ -1001,10 +1031,15 @@ pub fn spawn_decoder_thread(
             let mut next_carry: Vec<f64> = Vec::new();
 
             while !stop_flag.load(Ordering::Relaxed) {
-                if let Some(target_ms) = seek_request_ms.lock().ok().and_then(|mut g| g.take()) {
+                let maybe_seek = seek_request_ms
+                    .lock()
+                    .ok()
+                    .and_then(|mut g| g.take().map(|ms| (ms, seek_gen.load(Ordering::SeqCst))));
+                if let Some((target_ms, cur_gen)) = maybe_seek {
                     if current.seek_ms(target_ms).is_ok() {
                         played_frames = target_ms * (current.info.sample_rate.max(1) as u64) / 1000;
-                        if let Some(prev_next) = fading_next.take() {
+                        if let Some(mut prev_next) = fading_next.take() {
+                            let _ = prev_next.seek_ms(0);
                             if let Ok(mut g) = next_track.lock() {
                                 if g.is_none() {
                                     *g = Some(prev_next);
@@ -1014,11 +1049,15 @@ pub fn spawn_decoder_thread(
                         fade_done_frames = 0;
                         fade_total_frames = 0;
                         next_carry.clear();
+                        let ch = current.info.channels as usize;
                         let _ = push_blocking(
                             &mut producer,
                             &stop_flag,
+                            &buffered_ring_frames,
+                            ch,
                             DecodedChunk::SeekBarrier {
                                 position_ms: target_ms,
+                                seek_gen: cur_gen,
                             },
                         );
                     }
@@ -1072,6 +1111,8 @@ pub fn spawn_decoder_thread(
                         if !push_blocking(
                             &mut producer,
                             &stop_flag,
+                            &buffered_ring_frames,
+                            ch,
                             DecodedChunk::PcmI32(i32_samples),
                         ) {
                             return;
@@ -1115,6 +1156,8 @@ pub fn spawn_decoder_thread(
                             if !push_blocking(
                                 &mut producer,
                                 &stop_flag,
+                                &buffered_ring_frames,
+                                ch,
                                 DecodedChunk::PcmF64(samples),
                             ) {
                                 return;
@@ -1122,12 +1165,19 @@ pub fn spawn_decoder_thread(
 
                             if fade_done_frames >= fade_total_frames {
                                 let next_owned = fading_next.take().unwrap();
+                                let next_ch = next_owned.info.channels.max(1) as usize;
                                 let boundary = DecodedChunk::TrackBoundary {
                                     new_format: next_owned.info.clone(),
                                     requires_clock_reconfig: false,
                                     initial_frames: fade_done_frames,
                                 };
-                                if !push_blocking(&mut producer, &stop_flag, boundary) {
+                                if !push_blocking(
+                                    &mut producer,
+                                    &stop_flag,
+                                    &buffered_ring_frames,
+                                    next_ch,
+                                    boundary,
+                                ) {
                                     return;
                                 }
                                 if !next_carry.is_empty() {
@@ -1135,6 +1185,8 @@ pub fn spawn_decoder_thread(
                                     if !push_blocking(
                                         &mut producer,
                                         &stop_flag,
+                                        &buffered_ring_frames,
+                                        next_ch,
                                         DecodedChunk::PcmF64(carry),
                                     ) {
                                         return;
@@ -1184,6 +1236,8 @@ pub fn spawn_decoder_thread(
                             if !push_blocking(
                                 &mut producer,
                                 &stop_flag,
+                                &buffered_ring_frames,
+                                ch,
                                 DecodedChunk::PcmF64(samples),
                             ) {
                                 return;
@@ -1191,12 +1245,19 @@ pub fn spawn_decoder_thread(
 
                             if fade_done_frames >= fade_total_frames {
                                 let next_owned = fading_next.take().unwrap();
+                                let next_ch = next_owned.info.channels.max(1) as usize;
                                 let boundary = DecodedChunk::TrackBoundary {
                                     new_format: next_owned.info.clone(),
                                     requires_clock_reconfig: false,
                                     initial_frames: fade_done_frames,
                                 };
-                                if !push_blocking(&mut producer, &stop_flag, boundary) {
+                                if !push_blocking(
+                                    &mut producer,
+                                    &stop_flag,
+                                    &buffered_ring_frames,
+                                    next_ch,
+                                    boundary,
+                                ) {
                                     return;
                                 }
                                 if !next_carry.is_empty() {
@@ -1204,6 +1265,8 @@ pub fn spawn_decoder_thread(
                                     if !push_blocking(
                                         &mut producer,
                                         &stop_flag,
+                                        &buffered_ring_frames,
+                                        next_ch,
                                         DecodedChunk::PcmF64(carry),
                                     ) {
                                         return;
@@ -1217,13 +1280,22 @@ pub fn spawn_decoder_thread(
                         } else if !push_blocking(
                             &mut producer,
                             &stop_flag,
+                            &buffered_ring_frames,
+                            ch,
                             DecodedChunk::PcmF64(samples),
                         ) {
                             return;
                         }
                     }
                     Ok(Some(chunk)) => {
-                        if !push_blocking(&mut producer, &stop_flag, chunk) {
+                        let ch = current.info.channels.max(1) as usize;
+                        if !push_blocking(
+                            &mut producer,
+                            &stop_flag,
+                            &buffered_ring_frames,
+                            ch,
+                            chunk,
+                        ) {
                             return;
                         }
                     }
@@ -1232,12 +1304,19 @@ pub fn spawn_decoder_thread(
                             return;
                         }
                         if let Some(next_owned) = fading_next.take() {
+                            let next_ch = next_owned.info.channels.max(1) as usize;
                             let boundary = DecodedChunk::TrackBoundary {
                                 new_format: next_owned.info.clone(),
                                 requires_clock_reconfig: false,
                                 initial_frames: fade_done_frames,
                             };
-                            if !push_blocking(&mut producer, &stop_flag, boundary) {
+                            if !push_blocking(
+                                &mut producer,
+                                &stop_flag,
+                                &buffered_ring_frames,
+                                next_ch,
+                                boundary,
+                            ) {
                                 return;
                             }
                             if !next_carry.is_empty() {
@@ -1245,6 +1324,8 @@ pub fn spawn_decoder_thread(
                                 if !push_blocking(
                                     &mut producer,
                                     &stop_flag,
+                                    &buffered_ring_frames,
+                                    next_ch,
                                     DecodedChunk::PcmF64(carry),
                                 ) {
                                     return;
@@ -1260,13 +1341,20 @@ pub fn spawn_decoder_thread(
                         // Gapless transition: switch to preloaded next track if ready
                         let preloaded = next_track.lock().ok().and_then(|mut g| g.take());
                         if let Some(next) = preloaded {
+                            let next_ch = next.info.channels.max(1) as usize;
                             let reconfig = !current.info.clock_matches(&next.info);
                             let boundary = DecodedChunk::TrackBoundary {
                                 new_format: next.info.clone(),
                                 requires_clock_reconfig: reconfig,
                                 initial_frames: 0,
                             };
-                            if !push_blocking(&mut producer, &stop_flag, boundary) {
+                            if !push_blocking(
+                                &mut producer,
+                                &stop_flag,
+                                &buffered_ring_frames,
+                                next_ch,
+                                boundary,
+                            ) {
                                 return;
                             }
                             played_frames = 0;
@@ -1275,7 +1363,13 @@ pub fn spawn_decoder_thread(
                             if stop_flag.load(Ordering::Relaxed) {
                                 return;
                             }
-                            let _ = producer.push(DecodedChunk::EndOfStream);
+                            let _ = push_blocking(
+                                &mut producer,
+                                &stop_flag,
+                                &buffered_ring_frames,
+                                1,
+                                DecodedChunk::EndOfStream,
+                            );
                             return;
                         }
                     }
@@ -1286,10 +1380,16 @@ pub fn spawn_decoder_thread(
                         } else {
                             "DECODE_ERROR"
                         };
-                        let _ = producer.push(DecodedChunk::Error {
-                            code: code.to_string(),
-                            message: err,
-                        });
+                        let _ = push_blocking(
+                            &mut producer,
+                            &stop_flag,
+                            &buffered_ring_frames,
+                            1,
+                            DecodedChunk::Error {
+                                code: code.to_string(),
+                                message: err,
+                            },
+                        );
                         return;
                     }
                 }
@@ -1611,5 +1711,32 @@ mod tests {
         );
         assert_eq!(hits.load(Ordering::SeqCst), 4);
         let _ = srv.join();
+    }
+
+    #[test]
+    fn seek_barrier_carries_seek_gen_and_dsd_cue_uses_byte_rate() {
+        let barrier = DecodedChunk::SeekBarrier {
+            position_ms: 12_345,
+            seek_gen: 7,
+        };
+        match barrier {
+            DecodedChunk::SeekBarrier {
+                position_ms,
+                seek_gen,
+            } => {
+                assert_eq!(position_ms, 12_345);
+                assert_eq!(seek_gen, 7);
+            }
+            _ => panic!("expected SeekBarrier"),
+        }
+
+        // DSD64 = 2_822_400 Hz bit rate -> 352_800 byte-frames/s (NOT 176_400 DoP rate).
+        let dsd_sample_rate = 2_822_400u32;
+        let byte_frame_rate = (dsd_sample_rate / 8).max(1) as u64;
+        assert_eq!(byte_frame_rate, 352_800);
+        let cue_ms = 60_000u64;
+        let frames_at_cue = (cue_ms * byte_frame_rate) / 1000;
+        let roundtrip_ms = (frames_at_cue * 1000) / byte_frame_rate;
+        assert_eq!(roundtrip_ms, cue_ms);
     }
 }

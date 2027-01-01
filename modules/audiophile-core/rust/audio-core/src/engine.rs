@@ -70,6 +70,37 @@ fn classify_hw_volume_readback(
     }
 }
 
+/// Evaluates a hardware `GET_CUR` readback under lock against the live target.
+/// Returns `(actual_db, locked, update_target, emit_event)`.
+fn evaluate_hw_volume_readback_sync(
+    requested_target_db: f32,
+    current_target_db: f32,
+    prev_locked: bool,
+    rb: HardwareVolumeReadback,
+) -> (f32, bool, bool, bool) {
+    // Discard stale readback if the user changed target volume while GET_CUR was in flight.
+    if (current_target_db - requested_target_db).abs() > 0.05 {
+        return (rb.actual_db, prev_locked, false, false);
+    }
+    let min_db = rb.min_db.min(rb.max_db);
+    let max_db = rb.max_db;
+    let clamped_target = requested_target_db.clamp(min_db, max_db);
+    match classify_hw_volume_readback(requested_target_db, rb) {
+        HardwareVolumeReadbackOutcome::Matched { actual_db } => {
+            (actual_db, false, false, prev_locked)
+        }
+        HardwareVolumeReadbackOutcome::Quantized { actual_db } => {
+            // Preserve accumulated target within one DAC quantization step (wRES) so
+            // repeated fine volume key presses advance instead of snapping back forever.
+            let quant_tol = rb.res_db.max(1.0) + 0.25;
+            let update_target = (actual_db - clamped_target).abs() > quant_tol;
+            let emit_event = update_target || prev_locked;
+            (actual_db, false, update_target, emit_event)
+        }
+        HardwareVolumeReadbackOutcome::Locked { actual_db } => (actual_db, true, true, true),
+    }
+}
+
 /// Coalesces rapid `USBDEVFS_CONTROL` hardware volume updates while ensuring
 /// the final resting value is always sent once `min_interval` elapses.
 struct HardwareVolumeRateLimiter {
@@ -207,7 +238,13 @@ pub fn compute_bit_perfect_blockers(
         blockers.push("Resampling".to_string());
     }
 
-    if !is_dsd && source_channels > 0 && out_channels > 0 && source_channels != out_channels {
+    let dsd_to_pcm_fallback =
+        is_dsd && neg.is_some_and(|n| !n.is_raw_dsd && !n.is_dop);
+    if dsd_to_pcm_fallback {
+        blockers.push("DSD to PCM".to_string());
+    }
+
+    if source_channels > 0 && out_channels > 0 && source_channels != out_channels {
         blockers.push("Channel downmix".to_string());
     }
 
@@ -235,6 +272,7 @@ pub fn can_use_pure_integer_pcm(
 ) -> bool {
     !is_dsd
         && cfg.bit_perfect
+        && cfg.duck_gain_db >= -0.05
         && !(vol_mode == "digital" && cfg.digital_volume_db < -0.05)
         && source_rate > 0
         && source_rate == neg.sample_rate
@@ -272,6 +310,21 @@ pub fn remap_pcm_i32_channels(src: &[i32], src_ch: usize, dst_ch: usize) -> Vec<
         for &m in &src[..frames] {
             out.push(m);
             out.push(m);
+        }
+        return out;
+    }
+    if src_ch == 4 && dst_ch == 2 {
+        const SQRT1_2: f64 = std::f64::consts::FRAC_1_SQRT_2;
+        const NORM: f64 = 1.0 / (1.0 + SQRT1_2);
+        for frame in src.chunks_exact(4) {
+            let l = ((frame[0] as f64 + frame[2] as f64 * SQRT1_2) * NORM)
+                .clamp(i32::MIN as f64, i32::MAX as f64)
+                .round() as i32;
+            let r = ((frame[1] as f64 + frame[3] as f64 * SQRT1_2) * NORM)
+                .clamp(i32::MIN as f64, i32::MAX as f64)
+                .round() as i32;
+            out.push(l);
+            out.push(r);
         }
         return out;
     }
@@ -331,6 +384,15 @@ pub fn remap_pcm_f64_channels(src: &[f64], src_ch: usize, dst_ch: usize) -> Vec<
         for &m in &src[..frames] {
             out.push(m);
             out.push(m);
+        }
+        return out;
+    }
+    if src_ch == 4 && dst_ch == 2 {
+        const SQRT1_2: f64 = std::f64::consts::FRAC_1_SQRT_2;
+        const NORM: f64 = 1.0 / (1.0 + SQRT1_2);
+        for frame in src.chunks_exact(4) {
+            out.push(((frame[0] + frame[2] * SQRT1_2) * NORM).clamp(-1.0, 1.0));
+            out.push(((frame[1] + frame[3] * SQRT1_2) * NORM).clamp(-1.0, 1.0));
         }
         return out;
     }
@@ -431,6 +493,26 @@ pub fn should_force_dsd_to_pcm_for_volume(
     digital_volume_db: f64,
 ) -> bool {
     is_dsd && resolved_vol_mode == "digital" && digital_volume_db < -0.05
+}
+
+/// Returns `true` when a DSD stream must be converted to PCM for safety or DSP:
+/// - Non-Bit-Perfect DSP active (PEQ, Crossfeed, Convolver, Speed, Headroom, etc.)
+/// - Multichannel DSD (> 2 ch) that would corrupt 2-channel USB DoP/Raw DSD alt settings
+/// - Software digital volume attenuation in `digital` mode
+/// - Active Audio Focus ducking gain below 0 dB
+pub fn should_force_dsd_to_pcm(
+    is_dsd: bool,
+    bit_perfect: bool,
+    channels: u16,
+    resolved_vol_mode: &str,
+    digital_volume_db: f64,
+    duck_gain_db: f64,
+) -> bool {
+    is_dsd
+        && (!bit_perfect
+            || channels > 2
+            || duck_gain_db < -0.05
+            || should_force_dsd_to_pcm_for_volume(true, resolved_vol_mode, digital_volume_db))
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -548,8 +630,10 @@ struct EngineInner {
     crossfade_ms: Arc<AtomicU64>,
     bit_perfect_flag: Arc<AtomicBool>,
     using_integer_pcm: Arc<AtomicBool>,
+    active_sink_is_usb: bool,
     signal_stats: Arc<Mutex<SignalStats>>,
     buffer_waterline_ms: Arc<AtomicU64>,
+    buffered_ring_frames: Arc<AtomicU64>,
     telemetry: SinkTelemetry,
     /// Monotonic id of the play request JS/Kotlin currently considers current.
     play_seq: Arc<AtomicU64>,
@@ -704,8 +788,10 @@ impl AudioEngine {
                 crossfade_ms: Arc::new(AtomicU64::new(0)),
                 bit_perfect_flag: Arc::new(AtomicBool::new(true)),
                 using_integer_pcm: Arc::new(AtomicBool::new(false)),
+                active_sink_is_usb: false,
                 signal_stats: Arc::new(Mutex::new(SignalStats::default())),
                 buffer_waterline_ms: Arc::new(AtomicU64::new(0)),
+                buffered_ring_frames: Arc::new(AtomicU64::new(0)),
                 telemetry: SinkTelemetry::default(),
                 play_seq: Arc::new(AtomicU64::new(0)),
                 next_seq: Arc::new(AtomicU64::new(0)),
@@ -720,6 +806,8 @@ impl AudioEngine {
         if let Ok(mut g) = self.inner.lock() {
             g.output_mode = mode;
             if !matches!(mode, OutputMode::Auto | OutputMode::UsbExclusive) {
+                g.dsp_config.digital_volume_db = 0.0;
+                g.dsp_config.duck_gain_db = 0.0;
                 g.hardware_volume_readback_db = None;
                 g.hw_volume_locked = false;
             }
@@ -737,6 +825,17 @@ impl AudioEngine {
         if let Ok(mut g) = self.inner.lock() {
             let clamped = db.clamp(-96.0, 0.0);
             g.dsp_config.digital_volume_db = if clamped > -0.01 { 0.0 } else { clamped };
+        }
+    }
+
+    pub fn set_duck_gain_db(&self, db: f64) {
+        if let Ok(mut g) = self.inner.lock() {
+            let clamped = if db.is_finite() {
+                db.clamp(-96.0, 0.0)
+            } else {
+                0.0
+            };
+            g.dsp_config.duck_gain_db = if clamped > -0.01 { 0.0 } else { clamped };
         }
     }
 
@@ -1007,6 +1106,10 @@ impl AudioEngine {
         if let Ok(mut g) = self.inner.lock() {
             g.usb_conn = None;
             g.negotiated = None;
+            g.active_sink_is_usb = false;
+            g.dsp_config.digital_volume_db = 0.0;
+            g.dsp_config.duck_gain_db = 0.0;
+            g.pending_volume_transition = None;
             g.hardware_volume_readback_db = None;
             g.hw_volume_locked = false;
             g.is_playing.store(false, Ordering::SeqCst);
@@ -1018,6 +1121,7 @@ impl AudioEngine {
             g.telemetry.buffer_waterline_ms = 0;
             g.telemetry.has_hardware_volume = false;
             g.buffer_waterline_ms.store(0, Ordering::Relaxed);
+            g.buffered_ring_frames.store(0, Ordering::Relaxed);
         }
     }
 
@@ -1178,11 +1282,12 @@ impl AudioEngine {
         let seek_target_ms = Arc::new(AtomicU64::new(0));
         let next_slot = Arc::new(Mutex::new(None));
 
-        let (cf_ms, bp_flag, sig_stats_arc, waterline_arc, integer_pcm_arc) = {
+        let (cf_ms, bp_flag, sig_stats_arc, waterline_arc, integer_pcm_arc, ring_frames_arc) = {
             let g = lock_or_recover(&self.inner);
             g.bit_perfect_flag
                 .store(g.dsp_config.bit_perfect, Ordering::Relaxed);
             g.using_integer_pcm.store(false, Ordering::Relaxed);
+            g.buffered_ring_frames.store(0, Ordering::Relaxed);
             g.crossfade_ms.store(
                 (g.dsp_config.crossfade_sec.clamp(0.0, 12.0) * 1000.0).round() as u64,
                 Ordering::Relaxed,
@@ -1194,6 +1299,7 @@ impl AudioEngine {
                 g.signal_stats.clone(),
                 g.buffer_waterline_ms.clone(),
                 g.using_integer_pcm.clone(),
+                g.buffered_ring_frames.clone(),
             )
         };
 
@@ -1202,6 +1308,8 @@ impl AudioEngine {
             producer,
             stop_flag.clone(),
             seek_req.clone(),
+            seek_gen.clone(),
+            ring_frames_arc.clone(),
             next_slot.clone(),
             cf_ms,
             bp_flag,
@@ -1266,11 +1374,6 @@ impl AudioEngine {
 
                 let (target_rate, force_dsd_pcm) = {
                     let g = lock_or_recover(&engine_ref);
-                    let rate = if !g.dsp_config.bit_perfect && g.target_sample_rate > 0 {
-                        g.target_sample_rate
-                    } else {
-                        current_fmt.sample_rate
-                    };
                     let init_has_hw = is_usb_exclusive
                         && g.usb_conn
                             .as_ref()
@@ -1281,11 +1384,23 @@ impl AudioEngine {
                         init_has_hw,
                         is_usb_exclusive,
                     );
-                    let force = should_force_dsd_to_pcm_for_volume(
+                    let force = should_force_dsd_to_pcm(
                         current_fmt.kind == SourceKind::Dsd,
+                        g.dsp_config.bit_perfect,
+                        current_fmt.channels,
                         init_vol_mode,
                         g.dsp_config.digital_volume_db,
+                        g.dsp_config.duck_gain_db,
                     );
+                    let is_native_dsd = current_fmt.kind == SourceKind::Dsd && !force;
+                    let rate = if !is_native_dsd
+                        && !g.dsp_config.bit_perfect
+                        && g.target_sample_rate > 0
+                    {
+                        g.target_sample_rate
+                    } else {
+                        current_fmt.sample_rate
+                    };
                     (rate, force)
                 };
 
@@ -1573,6 +1688,14 @@ impl AudioEngine {
                                     && !prev_mode.is_empty()
                                     && prev_db < -0.05
                                 {
+                                    if cur_dsp_cfg.digital_volume_db >= -0.05 {
+                                        cur_dsp_cfg.digital_volume_db = prev_db as f64;
+                                        dsp.update_config(cur_dsp_cfg.clone());
+                                        dsp.snap_digital_gain();
+                                        if let Ok(mut g) = engine_ref.lock() {
+                                            g.dsp_config.digital_volume_db = prev_db as f64;
+                                        }
+                                    }
                                     let _ = sink.transition_volume_mode(&prev_mode, "digital", cur_hw_vol_db);
                                 } else {
                                     sink.set_volume_control_mode("digital");
@@ -1633,10 +1756,14 @@ impl AudioEngine {
                         }
                     }
 
-                    let ring_slots = consumer.slots() as u64;
-                    let est_ring_ms = (ring_slots * 1024 * 1000) / (negotiated.sample_rate.max(1) as u64);
+                    let ring_frames = ring_frames_arc.load(Ordering::Relaxed);
+                    let est_ring_ms = (ring_frames * 1000) / (negotiated.sample_rate.max(1) as u64);
                     let sink_tel = sink.telemetry();
-                    let combined_waterline = sink_tel.buffer_waterline_ms as u64 + est_ring_ms.min(500);
+                    let combined_waterline = if is_usb_exclusive {
+                        sink_tel.buffer_waterline_ms as u64
+                    } else {
+                        est_ring_ms.min(500)
+                    };
                     waterline_arc.store(combined_waterline, Ordering::Relaxed);
                     let has_hw_vol = if is_usb_exclusive {
                         sink_tel.has_hardware_volume
@@ -1686,32 +1813,37 @@ impl AudioEngine {
                             if Instant::now() >= due_at {
                                 pending_hw_readback = None;
                                 if let Some(rb) = sink.read_hardware_volume_readback() {
-                                    let outcome = classify_hw_volume_readback(target_db, rb);
-                                    let (actual_db, locked, sync_ui) = match outcome {
-                                        HardwareVolumeReadbackOutcome::Matched { actual_db } => {
-                                            (actual_db, false, false)
-                                        }
-                                        HardwareVolumeReadbackOutcome::Quantized { actual_db } => {
-                                            (actual_db, false, true)
-                                        }
-                                        HardwareVolumeReadbackOutcome::Locked { actual_db } => {
-                                            (actual_db, true, true)
+                                    let (actual_db, locked, update_target, emit_event) = {
+                                        if let Ok(mut g) = engine_ref.lock() {
+                                            let res = evaluate_hw_volume_readback_sync(
+                                                target_db,
+                                                g.hardware_volume_db,
+                                                g.hw_volume_locked,
+                                                rb,
+                                            );
+                                            if (g.hardware_volume_db - target_db).abs() <= 0.05 {
+                                                g.hardware_volume_readback_db = Some(res.0);
+                                                g.hw_volume_locked = res.1;
+                                                if res.2 {
+                                                    g.hardware_volume_db = res.0;
+                                                }
+                                            }
+                                            res
+                                        } else {
+                                            (rb.actual_db, false, false, false)
                                         }
                                     };
-                                    if let Ok(mut g) = engine_ref.lock() {
-                                        g.hardware_volume_readback_db = Some(actual_db);
-                                        g.hw_volume_locked = locked;
-                                        if sync_ui {
-                                            g.hardware_volume_db = actual_db;
-                                        }
-                                    }
-                                    if sync_ui {
+                                    if update_target {
                                         last_vol_db = actual_db;
                                         hw_vol_limiter.note_applied(actual_db, Instant::now());
+                                    }
+                                    if emit_event {
                                         #[cfg(target_os = "android")]
                                         crate::jni_bridge::emit_hardware_volume_readback(
                                             actual_db, locked,
                                         );
+                                        #[cfg(not(target_os = "android"))]
+                                        let _ = locked;
                                     }
                                 }
                             }
@@ -1720,8 +1852,40 @@ impl AudioEngine {
                         pending_hw_readback = None;
                     }
 
-                    match consumer.pop() {
-                        Ok(DecodedChunk::SeekBarrier { position_ms }) => {
+                    let popped = consumer.pop().map(|chunk| {
+                        let ch = current_fmt.channels.max(1) as usize;
+                        let frames = match &chunk {
+                            DecodedChunk::PcmI32(v) => (v.len() / ch) as u64,
+                            DecodedChunk::PcmF64(v) => (v.len() / ch) as u64,
+                            DecodedChunk::DsdRaw(v) => (v.len() / ch) as u64,
+                            _ => 0,
+                        };
+                        if frames > 0 {
+                            let mut cur = ring_frames_arc.load(Ordering::Relaxed);
+                            loop {
+                                let next = cur.saturating_sub(frames);
+                                match ring_frames_arc.compare_exchange_weak(
+                                    cur,
+                                    next,
+                                    Ordering::Relaxed,
+                                    Ordering::Relaxed,
+                                ) {
+                                    Ok(_) => break,
+                                    Err(actual) => cur = actual,
+                                }
+                            }
+                        }
+                        chunk
+                    });
+
+                    match popped {
+                        Ok(DecodedChunk::SeekBarrier {
+                            position_ms,
+                            seek_gen: b_gen,
+                        }) => {
+                            if b_gen != seen_seek_gen {
+                                continue;
+                            }
                             awaiting_seek_barrier = false;
                             frames_played = frames_for_position_ms(
                                 position_ms,
@@ -1751,7 +1915,8 @@ impl AudioEngine {
                                 current_fmt.channels,
                                 false,
                                 &negotiated,
-                            ) && resampler.is_none();
+                            ) && resampler.is_none()
+                                && !dsp.has_pending_gain_or_seek_ramp();
 
                             let ch = negotiated.channels.max(1) as usize;
                             let write_res = if pure_bypass {
@@ -1783,8 +1948,10 @@ impl AudioEngine {
                                 let mut local_stats = SignalStats::default();
                                 let defer_dither = resampler.is_some();
                                 if cur_dsp_cfg.bit_perfect {
-                                    if resolved_vol_mode == "digital"
-                                        && cur_dsp_cfg.digital_volume_db < -0.05
+                                    if (resolved_vol_mode == "digital"
+                                        && cur_dsp_cfg.digital_volume_db < -0.05)
+                                        || cur_dsp_cfg.duck_gain_db < -0.05
+                                        || dsp.has_pending_gain_or_seek_ramp()
                                     {
                                         dsp.apply_digital_volume_only(&mut samples);
                                     }
@@ -2024,10 +2191,13 @@ impl AudioEngine {
                             empty_wait_since = None;
                             integer_pcm_arc.store(false, Ordering::Relaxed);
                             if (negotiated.is_raw_dsd || negotiated.is_dop)
-                                && should_force_dsd_to_pcm_for_volume(
+                                && should_force_dsd_to_pcm(
                                     true,
+                                    cur_dsp_cfg.bit_perfect,
+                                    current_fmt.channels,
                                     resolved_vol_mode,
                                     cur_dsp_cfg.digital_volume_db,
+                                    cur_dsp_cfg.duck_gain_db,
                                 )
                             {
                                 let pcm_cfg = StreamConfig {
@@ -2040,8 +2210,26 @@ impl AudioEngine {
                                 match sink.open(&pcm_cfg) {
                                     Ok(n) => {
                                         negotiated = n;
-                                        dsd_to_pcm = None;
-                                        resampler = None;
+                                        dsd_to_pcm = Some(DsdToPcmDecoder::new(
+                                            current_fmt.dsd_sample_rate,
+                                            current_fmt.channels as usize,
+                                            negotiated.sample_rate,
+                                        ));
+                                        let dsp_in_rate = dsd_to_pcm
+                                            .as_ref()
+                                            .map(|d| d.output_sample_rate())
+                                            .unwrap_or(current_fmt.sample_rate);
+                                        dsp.set_format(dsp_in_rate, negotiated.channels.max(1) as usize);
+                                        resampler = if dsp_in_rate != negotiated.sample_rate {
+                                            HighQualityResampler::new(
+                                                dsp_in_rate,
+                                                negotiated.sample_rate,
+                                                negotiated.channels.max(1) as usize,
+                                            )
+                                            .ok()
+                                        } else {
+                                            None
+                                        };
                                         frames_played = frames_for_position_ms(
                                             pb_pos.load(Ordering::Relaxed),
                                             false,
@@ -2053,7 +2241,7 @@ impl AudioEngine {
                                             g.telemetry = sink.telemetry();
                                             push_log(
                                                 &mut g,
-                                                "DSD switched to DSD-to-PCM for safe digital volume attenuation",
+                                                "DSD switched to DSD-to-PCM for safe DSP/volume attenuation",
                                             );
                                         }
                                     }
@@ -2592,6 +2780,13 @@ impl AudioEngine {
         if let Ok(mut g) = self.inner.lock() {
             g.is_paused.store(false, Ordering::SeqCst);
             g.is_playing.store(false, Ordering::SeqCst);
+            g.using_integer_pcm.store(false, Ordering::Relaxed);
+            g.buffer_waterline_ms.store(0, Ordering::Relaxed);
+            g.buffered_ring_frames.store(0, Ordering::Relaxed);
+            g.dsp_config.duck_gain_db = 0.0;
+            g.active_sink_is_usb = false;
+            g.telemetry.iso_in_flight = 0;
+            g.telemetry.buffer_waterline_ms = 0;
             g.active_track = None;
             g.negotiated = None;
             push_log(&mut g, "Playback stopped");
@@ -2777,8 +2972,12 @@ impl AudioEngine {
         let is_dop = neg.map(|n| n.is_dop).unwrap_or(false);
         let is_raw_dsd = neg.map(|n| n.is_raw_dsd).unwrap_or(false);
 
-        let is_usb_exclusive = g.usb_conn.is_some()
-            && matches!(g.output_mode, OutputMode::Auto | OutputMode::UsbExclusive);
+        let is_usb_exclusive = if g.is_playing.load(Ordering::Relaxed) && neg.is_some() {
+            g.active_sink_is_usb
+        } else {
+            g.usb_conn.is_some()
+                && matches!(g.output_mode, OutputMode::Auto | OutputMode::UsbExclusive)
+        };
         let system_mixer_bypassed = is_usb_exclusive
             || g.telemetry
                 .system_mixer_bypassed
@@ -3794,5 +3993,122 @@ mod play_seq_tests {
         let sp3: serde_json::Value = serde_json::from_str(&eng.signal_path_json()).unwrap();
         assert!(sp3["hardwareVolumeReadbackDb"].is_null());
         assert_eq!(sp3["hwVolumeLocked"], false);
+    }
+
+    #[test]
+    fn should_force_dsd_to_pcm_covers_multichannel_dsp_duck_and_digital_vol() {
+        assert!(!should_force_dsd_to_pcm(true, true, 2, "hardware_dac", 0.0, 0.0));
+        assert!(should_force_dsd_to_pcm(true, false, 2, "hardware_dac", 0.0, 0.0));
+        assert!(should_force_dsd_to_pcm(true, true, 6, "hardware_dac", 0.0, 0.0));
+        assert!(should_force_dsd_to_pcm(true, true, 2, "hardware_dac", 0.0, -12.0));
+        assert!(should_force_dsd_to_pcm(true, true, 2, "digital", -6.0, 0.0));
+        assert!(!should_force_dsd_to_pcm(false, false, 6, "digital", -12.0, -12.0));
+    }
+
+    #[test]
+    fn bit_perfect_blockers_include_dsd_to_pcm_and_channel_downmix() {
+        let cfg = DspConfig::default();
+        let pcm_neg = NegotiatedFormat {
+            sample_rate: 176_400,
+            bit_depth: 24,
+            channels: 2,
+            is_dop: false,
+            is_raw_dsd: false,
+            is_bit_perfect: false,
+            system_mixer_bypassed: true,
+            backend_label: "USB Exclusive".to_string(),
+            device_name: Some("TestDAC".to_string()),
+        };
+        let blockers = compute_bit_perfect_blockers(
+            &cfg,
+            "hardware_dac",
+            176_400,
+            1,
+            6,
+            true,
+            Some(&pcm_neg),
+            true,
+        );
+        assert!(blockers.iter().any(|b| b == "DSD to PCM"), "got {blockers:?}");
+        assert!(
+            blockers.iter().any(|b| b == "Channel downmix"),
+            "got {blockers:?}"
+        );
+    }
+
+    #[test]
+    fn evaluate_hw_volume_readback_sync_handles_coarse_step_toctou_and_unlock() {
+        let coarse_rb = HardwareVolumeReadback {
+            actual_db: -21.0,
+            min_db: -60.0,
+            max_db: 0.0,
+            res_db: 3.0,
+        };
+        // Within one wRES step -> keep target so repeated fine presses accumulate.
+        assert_eq!(
+            evaluate_hw_volume_readback_sync(-20.0, -20.0, false, coarse_rb),
+            (-21.0, false, false, false)
+        );
+        // Stale TOCTOU target -> discard without updating or emitting.
+        assert_eq!(
+            evaluate_hw_volume_readback_sync(-20.0, -18.0, false, coarse_rb),
+            (-21.0, false, false, false)
+        );
+        // Locked DAC stuck at 0 dB -> snap target back, mark locked, emit.
+        let locked_rb = HardwareVolumeReadback {
+            actual_db: 0.0,
+            min_db: -60.0,
+            max_db: 0.0,
+            res_db: 0.5,
+        };
+        assert_eq!(
+            evaluate_hw_volume_readback_sync(-20.0, -20.0, false, locked_rb),
+            (0.0, true, true, true)
+        );
+        // Matched after previous lock -> clear lock and emit unlock event.
+        let matched_rb = HardwareVolumeReadback {
+            actual_db: -20.0,
+            min_db: -60.0,
+            max_db: 0.0,
+            res_db: 0.5,
+        };
+        assert_eq!(
+            evaluate_hw_volume_readback_sync(-20.0, -20.0, true, matched_rb),
+            (-20.0, false, false, true)
+        );
+    }
+
+    #[test]
+    fn quadraphonic_downmix_preserves_lr_separation() {
+        // Pure FL + RL frame should land strongly on L and stay silent on R.
+        let src_f64 = vec![1.0, 0.0, 0.5, 0.0];
+        let out_f64 = remap_pcm_f64_channels(&src_f64, 4, 2);
+        assert_eq!(out_f64.len(), 2);
+        assert!(out_f64[0] > 0.7, "expected strong L signal, got {}", out_f64[0]);
+        assert!(out_f64[1].abs() < 1e-6, "expected silent R, got {}", out_f64[1]);
+
+        let half = i32::MAX / 2;
+        let src_i32 = vec![0, half, 0, half / 2];
+        let out_i32 = remap_pcm_i32_channels(&src_i32, 4, 2);
+        assert_eq!(out_i32.len(), 2);
+        assert_eq!(out_i32[0], 0, "expected silent L, got {}", out_i32[0]);
+        assert!(out_i32[1] > half / 2, "expected strong R signal, got {}", out_i32[1]);
+    }
+
+    #[test]
+    fn detach_and_non_usb_mode_reset_digital_volume_to_zero() {
+        let eng = AudioEngine::new();
+        eng.set_digital_volume_db(-18.0);
+        assert!((eng.inner.lock().unwrap().dsp_config.digital_volume_db - (-18.0)).abs() < 0.01);
+        eng.set_output_mode(OutputMode::AndroidDirect);
+        assert_eq!(eng.inner.lock().unwrap().dsp_config.digital_volume_db, 0.0);
+
+        eng.set_digital_volume_db(-12.0);
+        eng.set_duck_gain_db(-12.0);
+        eng.detach_usb_dac();
+        let g = eng.inner.lock().unwrap();
+        assert_eq!(g.dsp_config.digital_volume_db, 0.0);
+        assert_eq!(g.dsp_config.duck_gain_db, 0.0);
+        assert!(!g.active_sink_is_usb);
     }
 }

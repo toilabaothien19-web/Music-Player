@@ -24,6 +24,10 @@ export interface AutoEqImportResult {
   error?: string;
 }
 
+export type VolumeControlMode = 'auto' | 'dac_hardware' | 'digital' | 'fixed_100';
+
+export type TransientFocusLossMode = 'duck' | 'pause' | 'ignore';
+
 export interface UsbDacInfo {
   deviceId: number;
   vendorId: number;
@@ -37,6 +41,8 @@ export interface UsbDacInfo {
   hasVolumeControl?: boolean;
   initialVolumeDb?: number;
   isFirstConnection?: boolean;
+  effectiveVolumeControlMode?: VolumeControlMode;
+  hasSavedVolumeMode?: boolean;
 }
 
 export interface SignalPathInfo {
@@ -71,6 +77,7 @@ export interface SignalPathInfo {
   feedbackRateHz: number;
   feedbackStale?: boolean;
   hardwareVolumeDb: number;
+  digitalVolumeDb?: number;
   urbErrors: number;
   underruns: number;
   audioSessionId: number;
@@ -118,15 +125,18 @@ export interface PlaybackStateEvent {
   positionMs: number;
   durationMs: number;
   ended: boolean;
+  playSeq?: number;
 }
 
 export interface TrackTransitionEvent {
   uri: string;
+  playSeq?: number;
 }
 
 export interface PlaybackErrorEvent {
   code: string;
   message: string;
+  playSeq?: number;
 }
 
 export interface DacStateEvent {
@@ -139,6 +149,14 @@ export interface DacStateEvent {
 export interface HardwareVolumeChangeEvent {
   volumeDb: number;
   isHardware: boolean;
+  source?: string;
+  hwVolumeLocked?: boolean;
+  readbackDb?: number;
+}
+
+export interface TransportCommandEvent {
+  action: string;
+  value?: number;
 }
 
 export interface CueTrackInfo {
@@ -192,6 +210,7 @@ export interface AudioTagsInfo {
 export interface EngineErrorEvent {
   code?: string;
   message: string;
+  playSeq?: number;
 }
 
 type AudiophileEvents = {
@@ -201,6 +220,7 @@ type AudiophileEvents = {
   onDacStateChange: (event: DacStateEvent) => void;
   onHardwareVolumeChange: (event: HardwareVolumeChangeEvent) => void;
   onError: (event: EngineErrorEvent) => void;
+  onTransportCommand: (event: TransportCommandEvent) => void;
 };
 
 interface NativeAudiophileCore {
@@ -209,8 +229,19 @@ interface NativeAudiophileCore {
   connectDac: (vidPid?: string | null) => Promise<UsbDacInfo | null>;
   disconnectDac: () => Promise<void>;
   setOutputMode: (mode: OutputMode) => void;
-  play: (uri: string, headers?: Record<string, string>) => Promise<{ ok: boolean; code?: string; error?: string }>;
-  prepareNext: (uri: string, headers?: Record<string, string>) => Promise<{ ok: boolean; code?: string; error?: string }>;
+  play: (
+    uri: string,
+    headers?: Record<string, string>,
+    playSeq?: number,
+  ) => Promise<{ ok: boolean; code?: string; error?: string }>;
+  prepareNext: (
+    uri: string,
+    headers?: Record<string, string>,
+    playSeq?: number,
+  ) => Promise<{ ok: boolean; code?: string; error?: string }>;
+  notePlaySeq?: (playSeq: number) => void;
+  noteNextSeq?: (nextSeq: number) => void;
+  clearNextTrack?: () => void;
   stop: () => void;
   pause: () => void;
   resume: () => void;
@@ -231,6 +262,11 @@ interface NativeAudiophileCore {
   setPlaybackSpeed: (speed: number) => void;
   setDigitalHeadroomDb: (db: number) => void;
   setTpdfDither: (enabled: boolean) => void;
+  getSavedDacVolume?: (vidPid?: string | null) => number | null;
+  switchVolumeControlMode?: (
+    mode: VolumeControlMode,
+    targetDb: number,
+  ) => { mode: VolumeControlMode; appliedDb: number; isHardware: boolean };
   setUsbExclusiveOptions: (
     outputBitDepth: number,
     fgBufferMs: number,
@@ -242,6 +278,8 @@ interface NativeAudiophileCore {
     volumeControlMode: string,
   ) => void;
   setOneUiKeepAliveEnabled?: (enabled: boolean) => void;
+  setAudioFocusOptions?: (enabled: boolean, mode: TransientFocusLossMode) => void;
+  setNotificationOptions?: (showCloseButton: boolean, terminateOnTaskRemoved: boolean) => void;
   resetSignalStats: () => void;
   getBatteryDiagnostics: () => BatteryDiagnosticsInfo;
   openBatteryOptimizationSettings: () => boolean;
@@ -275,6 +313,15 @@ interface NativeAudiophileCore {
   saveLocalLrc: (audioPath: string, lrcText: string) => Promise<{ ok: boolean; path?: string; error?: string }>;
   copyToClipboard: (text: string) => void;
   updateNotificationMetadata: (title: string, artist: string, isPlaying: boolean) => void;
+  updateMediaMetadata?: (meta: {
+    title?: string;
+    artist?: string;
+    album?: string;
+    isPlaying?: boolean;
+    durationMs?: number;
+    positionMs?: number;
+    artworkUrl?: string;
+  }) => void;
   addListener: <K extends keyof AudiophileEvents>(
     eventName: K,
     listener: AudiophileEvents[K],

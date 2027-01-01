@@ -66,6 +66,12 @@ class DacVolumeStore(context: Context) {
   }
 
   fun saveVolume(vidPid: String, db: Float) {
+    synchronized(pendingLock) {
+      if (pendingVidPid?.equals(vidPid, ignoreCase = true) == true) {
+        pendingVidPid = null
+        saveHandler.removeCallbacks(flushRunnable)
+      }
+    }
     prefs.edit().putFloat(volumeKey(vidPid), db.coerceIn(-127f, 0f)).apply()
   }
 

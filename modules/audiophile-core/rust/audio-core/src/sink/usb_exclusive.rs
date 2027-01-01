@@ -102,7 +102,7 @@ pub fn is_fatal_usb_errno(errno: Option<i32>) -> bool {
 }
 
 pub fn is_retryable_submit_errno(errno: Option<i32>) -> bool {
-    matches!(errno, Some(e) if e == libc::EBUSY || e == libc::EAGAIN)
+    matches!(errno, Some(e) if e == libc::EBUSY || e == libc::EAGAIN || e == libc::EPIPE)
 }
 
 /// Compacts a pending sample/byte buffer once enough prefix elements have been consumed
@@ -319,9 +319,10 @@ fn negotiated_from(
     alt: &AudioStreamingAltSetting,
     negotiated_rate: u32,
 ) -> NegotiatedFormat {
-    let is_raw_dsd = cfg.is_dsd && alt.is_raw_dsd;
+    let is_raw_dsd = cfg.is_dsd && alt.is_raw_dsd && alt.channels as u16 == cfg.channels;
     let is_dop = cfg.is_dsd
         && !alt.is_raw_dsd
+        && alt.channels as u16 == cfg.channels
         && negotiated_rate == cfg.sample_rate
         && alt.effective_bits() >= 24;
     NegotiatedFormat {
@@ -468,6 +469,8 @@ pub struct UsbExclusiveSink {
     hw_vol_initial_cur_db: Option<f32>,
     hw_vol_active_ch: Option<u8>,
     hw_vol_get_cur_unsupported: bool,
+    active_clock_rate: u32,
+    out_urb_duration_ms: f64,
 }
 
 unsafe impl Send for UsbExclusiveSink {}
@@ -527,6 +530,8 @@ impl UsbExclusiveSink {
             },
             active_alt: None,
             active_rate: 0,
+            active_clock_rate: 0,
+            out_urb_duration_ms: 0.0,
             feedback_tracker: None,
             out_urbs: Vec::new(),
             fb_urbs: Vec::new(),
@@ -850,6 +855,8 @@ impl UsbExclusiveSink {
             config: UsbExclusiveConfig::default(),
             active_alt: None,
             active_rate: 0,
+            active_clock_rate: 0,
+            out_urb_duration_ms: 0.0,
             feedback_tracker: None,
             out_urbs: Vec::new(),
             fb_urbs: Vec::new(),
@@ -1528,7 +1535,36 @@ impl UsbExclusiveSink {
         self.draining = prev;
     }
 
-    /// Submits an already-packed OUT URB slot, handling transient `EBUSY`/`EAGAIN`
+    /// Waits for in-flight ISO OUT URBs to finish naturally on EOF or gapless clock switches.
+    /// Exits early on non-blocking mock transports that do not reap URBs.
+    fn wait_drain_out_urbs(&mut self, max_wait_ms: u64) {
+        let start = std::time::Instant::now();
+        let limit = std::time::Duration::from_millis(max_wait_ms);
+        let mut stale_polls = 0u8;
+        while !self.detached && !self.usb_dead && start.elapsed() < limit {
+            let before = self.out_urbs.iter().filter(|u| u.in_flight).count();
+            if before == 0 {
+                break;
+            }
+            let t0 = std::time::Instant::now();
+            let _ = self.poll_usb(10);
+            self.reap_completed_urbs();
+            let after = self.out_urbs.iter().filter(|u| u.in_flight).count();
+            if after == 0 {
+                break;
+            }
+            if after == before && t0.elapsed() < std::time::Duration::from_millis(2) {
+                stale_polls = stale_polls.saturating_add(1);
+                if stale_polls >= 3 {
+                    break;
+                }
+            } else {
+                stale_polls = 0;
+            }
+        }
+    }
+
+    /// Submits an already-packed OUT URB slot, handling transient `EBUSY`/`EAGAIN`/`EPIPE`
     /// caused by Samsung One UI background throttling or xHCI ISO ring contention.
     ///
     /// Retries up to 6 times after reaping/short-polling, then runs a single
@@ -1611,12 +1647,18 @@ impl UsbExclusiveSink {
                 return Err("USB DAC detached".to_string());
             }
             let _ = self.set_interface(alt.interface_num, 0);
+            if self.descriptor.version == UacVersion::Uac2 && self.active_clock_rate > 0 {
+                let _ = self.set_sample_rate(&alt, self.active_clock_rate);
+            }
             if let Err(e) = self.set_interface(alt.interface_num, alt.alt_setting) {
                 if muted_for_recovery {
                     let _ = self.try_set_mute(false);
                 }
                 self.urb_errors += 1;
                 return Err(format!("USB soft-recovery set_interface failed: {e}"));
+            }
+            if self.descriptor.version == UacVersion::Uac1 && self.active_clock_rate > 0 {
+                let _ = self.set_sample_rate(&alt, self.active_clock_rate);
             }
             if let Some((in_if, in_alt)) = alt.implicit_feedback_interface {
                 self.implicit_fb_ready = self.set_interface(in_if, in_alt).is_ok();
@@ -1907,9 +1949,14 @@ impl AudioSink for UsbExclusiveSink {
         let reuse = self.same_stream(cfg, &alt, negotiated_rate);
 
         // Cancel, then reap, before any buffer is replaced. DISCARDURB is async.
-        self.draining = true;
-        self.discard_all_urbs();
-        self.draining = false;
+        if !reuse
+            || self.out_urbs.iter().any(|u| u.in_flight)
+            || self.fb_urbs.iter().any(|u| u.in_flight)
+        {
+            self.draining = true;
+            self.discard_all_urbs();
+            self.draining = false;
+        }
         self.clear_pending_buffers();
         if self.detached || self.usb_dead {
             return Err("USB DAC is detached".to_string());
@@ -1930,6 +1977,7 @@ impl AudioSink for UsbExclusiveSink {
             };
             (tr, pps)
         };
+        let out_urb_duration_ms = (packets as f64 / packets_per_sec.max(1.0)) * 1000.0;
 
         // Same clock and alt as the track that just finished: keep the URBs.
         // set_interface / SET_CUR on every song is what races the kernel and
@@ -1943,6 +1991,8 @@ impl AudioSink for UsbExclusiveSink {
             self.stream_started_instant = None;
             self.last_feedback_instant = None;
             self.active_rate = negotiated_rate;
+            self.active_clock_rate = tracker_rate;
+            self.out_urb_duration_ms = out_urb_duration_ms;
             self.active_is_dsd = cfg.is_dsd;
             self.feedback_tracker = Some(FeedbackTracker::new(tracker_rate, packets_per_sec));
             self.submit_feedback_urbs(&alt);
@@ -1958,14 +2008,46 @@ impl AudioSink for UsbExclusiveSink {
         // Idle the stream, program the clock, then select the target alt.
         // UAC1 sends the rate to the OUT endpoint of the alt that is active,
         // so it still selects the alt first.
-        let negotiated_rate = if self.descriptor.version == UacVersion::Uac2 {
+        let requested_clock_rate = tracker_rate;
+        let actual_clock_rate = if self.descriptor.version == UacVersion::Uac2 {
             let _ = self.set_interface(alt.interface_num, 0);
-            let actual = self.set_sample_rate(&alt, negotiated_rate)?;
-            self.set_interface(alt.interface_num, alt.alt_setting)?;
+            let actual = match self.set_sample_rate(&alt, requested_clock_rate) {
+                Ok(r) => r,
+                Err(e) => {
+                    if self.config.smooth_volume_handoff {
+                        let _ = self.set_mute(false);
+                    }
+                    return Err(e);
+                }
+            };
+            if let Err(e) = self.set_interface(alt.interface_num, alt.alt_setting) {
+                if self.config.smooth_volume_handoff {
+                    let _ = self.set_mute(false);
+                }
+                return Err(e);
+            }
             actual
         } else {
-            self.set_interface(alt.interface_num, alt.alt_setting)?;
-            self.set_sample_rate(&alt, negotiated_rate)?
+            if let Err(e) = self.set_interface(alt.interface_num, alt.alt_setting) {
+                if self.config.smooth_volume_handoff {
+                    let _ = self.set_mute(false);
+                }
+                return Err(e);
+            }
+            match self.set_sample_rate(&alt, requested_clock_rate) {
+                Ok(r) => r,
+                Err(e) => {
+                    if self.config.smooth_volume_handoff {
+                        let _ = self.set_mute(false);
+                    }
+                    return Err(e);
+                }
+            }
+        };
+        let negotiated_rate = if cfg.is_dsd && alt.is_raw_dsd {
+            ((actual_clock_rate as u64 * (alt.subslot_size.max(1) as u64)) / 2).max(1) as u32
+        } else {
+            actual_clock_rate
         };
         self.implicit_fb_ready = match alt.implicit_feedback_interface {
             Some((in_if, in_alt)) => self.set_interface(in_if, in_alt).is_ok(),
@@ -1975,12 +2057,7 @@ impl AudioSink for UsbExclusiveSink {
             std::thread::sleep(std::time::Duration::from_millis(120));
         }
 
-        let tracker_rate = if cfg.is_dsd && alt.is_raw_dsd {
-            ((negotiated_rate as u64 * 2) / (alt.subslot_size.max(1) as u64)).max(1) as u32
-        } else {
-            negotiated_rate
-        };
-        self.feedback_tracker = Some(FeedbackTracker::new(tracker_rate, packets_per_sec));
+        self.feedback_tracker = Some(FeedbackTracker::new(actual_clock_rate, packets_per_sec));
 
         let mps = (out_ep.max_packet_size as usize).max(64);
         self.packets_per_urb = packets;
@@ -2001,6 +2078,8 @@ impl AudioSink for UsbExclusiveSink {
         };
 
         self.active_rate = negotiated_rate;
+        self.active_clock_rate = actual_clock_rate;
+        self.out_urb_duration_ms = out_urb_duration_ms;
         self.active_is_dsd = cfg.is_dsd;
         self.stream_started = false;
         self.stream_started_instant = None;
@@ -2469,12 +2548,14 @@ impl AudioSink for UsbExclusiveSink {
                 }
             }
             self.clear_pending_buffers();
+            self.wait_drain_out_urbs(260);
             return;
         }
         let ch = alt.channels.max(1) as usize;
         let avail_frames = self.pending_pcm.len().saturating_sub(self.pending_read_off) / ch;
         if avail_frames == 0 {
             self.clear_pending_buffers();
+            self.wait_drain_out_urbs(260);
             return;
         }
         let subslot = alt.subslot_size.max(2);
@@ -2497,6 +2578,7 @@ impl AudioSink for UsbExclusiveSink {
         }
         if needed_frames == 0 || needed_frames > buf_cap_frames {
             self.clear_pending_buffers();
+            self.wait_drain_out_urbs(260);
             return;
         }
         if avail_frames < needed_frames {
@@ -2552,6 +2634,7 @@ impl AudioSink for UsbExclusiveSink {
             }
         }
         self.clear_pending_buffers();
+        self.wait_drain_out_urbs(260);
     }
 
     fn set_hardware_volume_db(&mut self, db: f32) -> Result<(), String> {
@@ -2623,7 +2706,7 @@ impl AudioSink for UsbExclusiveSink {
                 }
             }
         }
-        if fu.master_has_volume {
+        if fu.master_has_volume && (fu.channel_volume_mask == 0 || ch_ok == 0) {
             tried_explicit = true;
             let master_val = (UAC_FU_VOLUME_CONTROL as u16) << 8;
             match self.control_transfer(
@@ -2807,9 +2890,8 @@ impl AudioSink for UsbExclusiveSink {
     fn telemetry(&self) -> SinkTelemetry {
         let iso_in_flight = self.out_urbs.iter().filter(|u| u.in_flight).count() as u32;
         let iso_total_urbs = self.out_urbs.len() as u32;
-        let buffer_waterline_ms = if iso_total_urbs > 0 {
-            ((iso_in_flight as f64 / iso_total_urbs as f64) * self.config.fg_buffer_ms as f64)
-                .round() as u32
+        let buffer_waterline_ms = if iso_total_urbs > 0 && self.out_urb_duration_ms > 0.0 {
+            (iso_in_flight as f64 * self.out_urb_duration_ms).round() as u32
         } else {
             0
         };
@@ -4312,5 +4394,208 @@ mod tests {
         let before = state.lock().unwrap().events.len();
         assert!(sink.read_hardware_volume_readback().is_none());
         assert_eq!(state.lock().unwrap().events.len(), before);
+    }
+
+    #[test]
+    fn raw_dsd_32bit_sends_half_clock_rate_and_reports_dop_rate() {
+        use crate::usb_uac::{
+            AC_CLOCK_SOURCE, AC_HEADER, AC_INPUT_TERMINAL, AC_OUTPUT_TERMINAL, AS_FORMAT_TYPE,
+            AS_GENERAL, EP_SYNC_ASYNC, EP_TYPE_ISOCH, UAC2_FORMAT_RAW_DATA, USB_CLASS_AUDIO,
+            USB_DESC_CONFIG, USB_DESC_CS_INTERFACE, USB_DESC_ENDPOINT, USB_DESC_INTERFACE,
+            USB_SUBCLASS_AUDIOCONTROL, USB_SUBCLASS_AUDIOSTREAMING,
+        };
+        #[derive(Default)]
+        struct ClockLogState {
+            set_rates: Vec<u32>,
+        }
+        struct ClockLogTransport {
+            state: std::sync::Arc<std::sync::Mutex<ClockLogState>>,
+        }
+        impl UsbIoctlTransport for ClockLogTransport {
+            fn ioctl(&mut self, req: u64, arg: *mut c_void) -> Result<i32, (Option<i32>, String)> {
+                let mut st = self.state.lock().unwrap();
+                match req {
+                    USBDEVFS_CONTROL => {
+                        let xfer = unsafe { &*(arg as *const UsbDevFsCtrlTransfer) };
+                        let cs = (xfer.w_value >> 8) as u8;
+                        if cs == UAC2_CS_SAM_FREQ_CONTROL
+                            && xfer.b_request_type == USB_REQ_TYPE_CLASS_IF_OUT
+                            && xfer.b_request == UAC2_CS_CUR
+                            && xfer.w_length == 4
+                            && !xfer.data.is_null()
+                        {
+                            let mut b = [0u8; 4];
+                            unsafe {
+                                std::ptr::copy_nonoverlapping(xfer.data as *const u8, b.as_mut_ptr(), 4);
+                            }
+                            st.set_rates.push(u32::from_le_bytes(b));
+                        } else if cs == UAC2_CS_SAM_FREQ_CONTROL
+                            && xfer.b_request_type == USB_REQ_TYPE_CLASS_IF_IN
+                            && xfer.b_request == UAC2_CS_CUR
+                            && xfer.w_length == 4
+                            && !xfer.data.is_null()
+                        {
+                            let last = st.set_rates.last().copied().unwrap_or(88_200);
+                            let raw = last.to_le_bytes();
+                            unsafe {
+                                std::ptr::copy_nonoverlapping(raw.as_ptr(), xfer.data as *mut u8, 4);
+                            }
+                        }
+                        Ok(xfer.w_length as i32)
+                    }
+                    _ => Ok(0),
+                }
+            }
+            fn poll_out(&mut self, _timeout_ms: i32) -> Result<(), (Option<i32>, String)> {
+                Ok(())
+            }
+        }
+
+        let f = UAC2_FORMAT_RAW_DATA.to_le_bytes();
+        let raw = vec![
+            9, USB_DESC_CONFIG, 0x00, 0x00, 2, 1, 0, 0x80, 50,
+            9, USB_DESC_INTERFACE, 0, 0, 0, USB_CLASS_AUDIO, USB_SUBCLASS_AUDIOCONTROL, 0x20, 0,
+            9, USB_DESC_CS_INTERFACE, AC_HEADER, 0x00, 0x02, 0x08, 0x20, 0x00, 0x00,
+            8, USB_DESC_CS_INTERFACE, AC_CLOCK_SOURCE, 41, 0x01, 0x07, 0, 0,
+            17, USB_DESC_CS_INTERFACE, AC_INPUT_TERMINAL, 1, 0x01, 0x01, 0, 41, 2, 0x03, 0, 0, 0, 0, 0, 0, 0,
+            12, USB_DESC_CS_INTERFACE, AC_OUTPUT_TERMINAL, 4, 0x02, 0x03, 0, 1, 41, 0, 0, 0,
+            9, USB_DESC_INTERFACE, 1, 1, 1, USB_CLASS_AUDIO, USB_SUBCLASS_AUDIOSTREAMING, 0x20, 0,
+            16, USB_DESC_CS_INTERFACE, AS_GENERAL, 1, 0, 1, f[0], f[1], f[2], f[3], 2, 0x03, 0, 0, 0, 0,
+            6, USB_DESC_CS_INTERFACE, AS_FORMAT_TYPE, 1, 4, 32,
+            7, USB_DESC_ENDPOINT, 0x01, EP_TYPE_ISOCH | EP_SYNC_ASYNC, 0x00, 0x01, 1,
+        ];
+        let state = std::sync::Arc::new(std::sync::Mutex::new(ClockLogState::default()));
+        let mut sink = UsbExclusiveSink::with_mock_transport(
+            &raw,
+            "RawDsd32DAC".to_string(),
+            UsbExclusiveConfig {
+                volume_control_mode: "fixed_100".to_string(),
+                ..UsbExclusiveConfig::default()
+            },
+            Box::new(ClockLogTransport { state: state.clone() }),
+        )
+        .expect("sink init");
+
+        // DSD64 arrives at DoP rate 176_400; with subslot=4 (32-bit), USB clock MUST be 88_200.
+        let neg = sink
+            .open(&StreamConfig {
+                sample_rate: 176_400,
+                bit_depth: 1,
+                channels: 2,
+                is_dsd: true,
+                bit_perfect: true,
+            })
+            .expect("open raw dsd32");
+        assert!(neg.is_raw_dsd);
+        assert_eq!(neg.sample_rate, 176_400);
+        assert_eq!(sink.active_clock_rate, 88_200);
+        assert_eq!(state.lock().unwrap().set_rates.first().copied(), Some(88_200));
+
+        // Multichannel DSD (> 2 ch) must NOT advertise is_raw_dsd or is_dop on a 2-ch alt setting.
+        let mc_cfg = StreamConfig {
+            sample_rate: 176_400,
+            bit_depth: 1,
+            channels: 6,
+            is_dsd: true,
+            bit_perfect: true,
+        };
+        let alt = sink.active_alt.clone().unwrap();
+        let mc_neg = negotiated_from(&sink, &mc_cfg, &alt, 176_400);
+        assert!(!mc_neg.is_raw_dsd);
+        assert!(!mc_neg.is_dop);
+    }
+
+    #[test]
+    fn set_hardware_volume_skips_master_when_per_channel_succeeds() {
+        use crate::usb_uac::{
+            AC_FEATURE_UNIT, AC_HEADER, AC_INPUT_TERMINAL, AC_OUTPUT_TERMINAL, AS_FORMAT_TYPE,
+            AS_GENERAL, EP_SYNC_ADAPTIVE, EP_TYPE_ISOCH, USB_CLASS_AUDIO, USB_DESC_CONFIG,
+            USB_DESC_CS_INTERFACE, USB_DESC_ENDPOINT, USB_DESC_INTERFACE,
+            USB_SUBCLASS_AUDIOCONTROL, USB_SUBCLASS_AUDIOSTREAMING,
+        };
+        // UAC1 Feature Unit advertising BOTH Master (0x02) AND Ch1/Ch2 (0x02, 0x02) volume.
+        let raw = vec![
+            9, USB_DESC_CONFIG, 0x00, 0x00, 2, 1, 0, 0x80, 50,
+            9, USB_DESC_INTERFACE, 0, 0, 0, USB_CLASS_AUDIO, USB_SUBCLASS_AUDIOCONTROL, 0x00, 0,
+            9, USB_DESC_CS_INTERFACE, AC_HEADER, 0x00, 0x01, 0x40, 0x00, 1, 1,
+            12, USB_DESC_CS_INTERFACE, AC_INPUT_TERMINAL, 1, 0x01, 0x01, 0, 2, 0x03, 0x00, 0, 0,
+            10, USB_DESC_CS_INTERFACE, AC_FEATURE_UNIT, 10, 1, 1, 0x03, 0x02, 0x02, 0,
+            9, USB_DESC_CS_INTERFACE, AC_OUTPUT_TERMINAL, 4, 0x02, 0x03, 0, 10, 0,
+            9, USB_DESC_INTERFACE, 1, 1, 1, USB_CLASS_AUDIO, USB_SUBCLASS_AUDIOSTREAMING, 0x00, 0,
+            7, USB_DESC_CS_INTERFACE, AS_GENERAL, 1, 0x01, 0x01, 0x00,
+            11, USB_DESC_CS_INTERFACE, AS_FORMAT_TYPE, 0x01, 2, 2, 16, 1, 0x80, 0xBB, 0x00,
+            7, USB_DESC_ENDPOINT, 0x01, EP_TYPE_ISOCH | EP_SYNC_ADAPTIVE, 0xC0, 0x00, 1,
+        ];
+        let state = std::sync::Arc::new(std::sync::Mutex::new(SafetyAuditState::default()));
+        let mut sink = UsbExclusiveSink::with_mock_transport(
+            &raw,
+            "DualVolDAC".to_string(),
+            UsbExclusiveConfig {
+                volume_control_mode: "dac_hardware".to_string(),
+                smooth_volume_handoff: false,
+                ..UsbExclusiveConfig::default()
+            },
+            Box::new(SafetyAuditTransport { state: state.clone() }),
+        )
+        .expect("sink init");
+
+        sink.open(&StreamConfig {
+            sample_rate: 48_000,
+            bit_depth: 16,
+            channels: 2,
+            is_dsd: false,
+            bit_perfect: true,
+        })
+        .expect("open");
+        state.lock().unwrap().events.clear();
+        sink.set_hardware_volume_db(-15.0).expect("set volume");
+        let events = state.lock().unwrap().events.clone();
+        assert!(events.iter().any(|e| e.starts_with("vol:ch1:")), "got {events:?}");
+        assert!(events.iter().any(|e| e.starts_with("vol:ch2:")), "got {events:?}");
+        assert!(
+            !events.iter().any(|e| e.starts_with("vol:ch0:")),
+            "must NOT send Master vol:ch0 when per-channel succeeded: {events:?}"
+        );
+    }
+
+    #[test]
+    fn waterline_uses_real_urb_duration_and_flush_drains_in_flight_urbs() {
+        let raw = build_uac1_per_ch_vol_descriptor();
+        let state = std::sync::Arc::new(std::sync::Mutex::new(SafetyAuditState::default()));
+        let mut sink = UsbExclusiveSink::with_mock_transport(
+            &raw,
+            "WaterlineDAC".to_string(),
+            UsbExclusiveConfig {
+                volume_control_mode: "fixed_100".to_string(),
+                fg_buffer_ms: 200,
+                ..UsbExclusiveConfig::default()
+            },
+            Box::new(SafetyAuditTransport { state: state.clone() }),
+        )
+        .expect("sink init");
+
+        sink.open(&StreamConfig {
+            sample_rate: 48_000,
+            bit_depth: 16,
+            channels: 2,
+            is_dsd: false,
+            bit_perfect: true,
+        })
+        .expect("open");
+        assert!(sink.out_urb_duration_ms > 0.0);
+        // Submit 3 real URBs and verify waterline matches iso_in_flight * out_urb_duration_ms.
+        for i in 0..3 {
+            sink.out_urbs[i].urb_mut().usercontext = i as *mut c_void;
+            sink.submit_out_urb(i).expect("submit urb");
+            sink.out_urbs[i].in_flight = true;
+        }
+        let expected_ms = (3.0 * sink.out_urb_duration_ms).round() as u32;
+        assert_eq!(sink.telemetry().iso_in_flight, 3);
+        assert_eq!(sink.telemetry().buffer_waterline_ms, expected_ms);
+
+        // flush() must invoke wait_drain_out_urbs and reap completed URBs from mock transport.
+        sink.flush();
+        assert_eq!(sink.telemetry().iso_in_flight, 0);
+        assert_eq!(sink.telemetry().buffer_waterline_ms, 0);
     }
 }

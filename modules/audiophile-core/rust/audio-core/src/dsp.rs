@@ -1176,6 +1176,7 @@ pub struct DspConfig {
     pub replay_gain_db: f64,
     pub replay_gain_preamp_db: f64,
     pub digital_volume_db: f64,
+    pub duck_gain_db: f64,
     pub digital_headroom_db: f64,
     pub tpdf_dither_enabled: bool,
     pub output_bit_depth: u8,
@@ -1205,6 +1206,7 @@ impl Default for DspConfig {
             replay_gain_db: 0.0,
             replay_gain_preamp_db: 0.0,
             digital_volume_db: 0.0,
+            duck_gain_db: 0.0,
             digital_headroom_db: 0.0,
             tpdf_dither_enabled: false,
             output_bit_depth: 24,
@@ -1244,6 +1246,8 @@ pub struct DspPipeline {
     skip_silence: SkipSilenceProcessor,
     speed_proc: PlaybackSpeedProcessor,
     smoothed_digital_gain: f64,
+    duck_gain_linear: f64,
+    smoothed_duck_gain: f64,
     reset_fade_pos: usize,
     reset_fade_total: usize,
 }
@@ -1258,8 +1262,16 @@ impl DspPipeline {
         let dig_vol_db = finite_or(config.digital_volume_db, 0.0).clamp(-96.0, 0.0);
         let init_dig_gain = if dig_vol_db <= -95.5 {
             0.0
-        } else if dig_vol_db < -0.01 {
+        } else if dig_vol_db < -0.05 {
             db_to_linear(dig_vol_db)
+        } else {
+            1.0
+        };
+        let duck_db = finite_or(config.duck_gain_db, 0.0).clamp(-96.0, 0.0);
+        let init_duck_gain = if duck_db <= -95.5 {
+            0.0
+        } else if duck_db < -0.05 {
+            db_to_linear(duck_db)
         } else {
             1.0
         };
@@ -1289,6 +1301,8 @@ impl DspPipeline {
             rg_linear: 1.0,
             digital_vol_linear: init_dig_gain,
             smoothed_digital_gain: init_dig_gain,
+            duck_gain_linear: init_duck_gain,
+            smoothed_duck_gain: init_duck_gain,
             headroom_linear: 1.0,
             dither: TpdfDither::default(),
             gain_left: 1.0,
@@ -1317,6 +1331,18 @@ impl DspPipeline {
     /// so atomic volume-mode handoffs and runtime fallbacks never spike during a ramp.
     pub fn snap_digital_gain(&mut self) {
         self.smoothed_digital_gain = self.digital_vol_linear;
+    }
+
+    /// Snaps the smoothed Audio Focus ducking gain immediately to its target level.
+    pub fn snap_duck_gain(&mut self) {
+        self.smoothed_duck_gain = self.duck_gain_linear;
+    }
+
+    /// Returns true when a gain ramp back to unity or a 9 ms seek fade is still running.
+    pub fn has_pending_gain_or_seek_ramp(&self) -> bool {
+        (self.smoothed_digital_gain - 1.0).abs() >= 1e-6
+            || (self.smoothed_duck_gain - 1.0).abs() >= 1e-6
+            || self.reset_fade_pos < self.reset_fade_total
     }
 
     pub fn set_format(&mut self, sample_rate: u32, channels: usize) {
@@ -1369,6 +1395,18 @@ impl DspPipeline {
         self.smoothed_digital_gain
     }
 
+    #[inline]
+    fn step_smoothed_duck_gain(&mut self, alpha: f64) -> f64 {
+        let target = self.duck_gain_linear;
+        let diff = target - self.smoothed_duck_gain;
+        if diff.abs() < 1e-6 {
+            self.smoothed_duck_gain = target;
+        } else {
+            self.smoothed_duck_gain += diff * alpha;
+        }
+        self.smoothed_duck_gain
+    }
+
     fn rebuild(&mut self, rebuild_biquads: bool) {
         if rebuild_biquads {
             self.biquads.clear();
@@ -1397,8 +1435,16 @@ impl DspPipeline {
         let dig_vol_db = finite_or(self.config.digital_volume_db, 0.0).clamp(-96.0, 0.0);
         self.digital_vol_linear = if dig_vol_db <= -95.5 {
             0.0
-        } else if dig_vol_db < -0.01 {
+        } else if dig_vol_db < -0.05 {
             db_to_linear(dig_vol_db)
+        } else {
+            1.0
+        };
+        let duck_db = finite_or(self.config.duck_gain_db, 0.0).clamp(-96.0, 0.0);
+        self.duck_gain_linear = if duck_db <= -95.5 {
+            0.0
+        } else if duck_db < -0.05 {
+            db_to_linear(duck_db)
         } else {
             1.0
         };
@@ -1468,7 +1514,10 @@ impl DspPipeline {
         }
         self.skip_silence.reset();
         self.speed_proc.reset();
-        if !self.config.bit_perfect {
+        if !self.config.bit_perfect
+            || self.config.digital_volume_db < -0.05
+            || self.config.duck_gain_db < -0.05
+        {
             self.arm_reset_fade();
         }
     }
@@ -1519,7 +1568,8 @@ impl DspPipeline {
                 1.0
             };
             let dig_gain = self.step_smoothed_digital_gain(dig_alpha);
-            let frame_gain = base_gain * dig_gain * ramp;
+            let duck_gain = self.step_smoothed_duck_gain(dig_alpha);
+            let frame_gain = base_gain * dig_gain * duck_gain * ramp;
             for (ch, s) in frame.iter_mut().enumerate() {
                 let mut v = *s * frame_gain;
                 if self.config.peq_enabled {
@@ -1617,18 +1667,31 @@ impl DspPipeline {
         self.speed_proc.process_chunk(after_silence)
     }
 
-    /// Applies only smoothed digital volume attenuation (~6 ms ramp, used when
-    /// `bit_perfect == true` but the user selected software digital volume below 0 dB).
+    /// Applies only smoothed digital volume attenuation, independent Audio Focus
+    /// ducking, and the 9 ms seek fade ramp (used when `bit_perfect == true` with
+    /// software digital volume or ducking below 0 dB).
     pub fn apply_digital_volume_only(&mut self, samples: &mut [f64]) {
-        if self.config.digital_volume_db >= -0.05 && (self.smoothed_digital_gain - 1.0).abs() < 1e-6
+        if self.config.digital_volume_db >= -0.05
+            && self.config.duck_gain_db >= -0.05
+            && !self.has_pending_gain_or_seek_ramp()
         {
             self.smoothed_digital_gain = 1.0;
+            self.smoothed_duck_gain = 1.0;
             return;
         }
         let ch_count = self.channels.max(1);
         let alpha = self.digital_gain_alpha();
         for frame in samples.chunks_exact_mut(ch_count) {
-            let gain = self.step_smoothed_digital_gain(alpha);
+            let ramp = if self.reset_fade_pos < self.reset_fade_total {
+                let r = self.reset_fade_pos as f64 / self.reset_fade_total as f64;
+                self.reset_fade_pos += 1;
+                r
+            } else {
+                1.0
+            };
+            let dig_gain = self.step_smoothed_digital_gain(alpha);
+            let duck_gain = self.step_smoothed_duck_gain(alpha);
+            let gain = dig_gain * duck_gain * ramp;
             for s in frame.iter_mut() {
                 *s = (*s * gain).clamp(-1.0, 1.0);
             }
@@ -2289,5 +2352,88 @@ mod tests {
             "IR DC gain drifted after resampling: orig={orig_dc}, new={new_dc}"
         );
         let _conv = FirConvolver::from_ir_for_sample_rate(&ir, 96_000);
+    }
+
+    #[test]
+    fn duck_gain_independent_and_ramp_tracking() {
+        let mut dsp = DspPipeline::new(
+            DspConfig {
+                bit_perfect: true,
+                digital_volume_db: -6.0,
+                duck_gain_db: 0.0,
+                ..DspConfig::default()
+            },
+            48_000,
+            2,
+        );
+        dsp.update_config(DspConfig {
+            bit_perfect: true,
+            digital_volume_db: -6.0,
+            duck_gain_db: -12.0,
+            ..DspConfig::default()
+        });
+        assert!(dsp.has_pending_gain_or_seek_ramp());
+        let mut buf = vec![1.0f64; 4096 * 2];
+        dsp.apply_digital_volume_only(&mut buf);
+        let expected = db_to_linear(-6.0) * db_to_linear(-12.0);
+        assert!(
+            (buf[buf.len() - 2] - expected).abs() < 0.005,
+            "expected -18 dB combined linear {expected}, got {}",
+            buf[buf.len() - 2]
+        );
+
+        // Lifting duck gain back to 0 dB must keep pending ramp true until converged.
+        dsp.update_config(DspConfig {
+            bit_perfect: true,
+            digital_volume_db: -6.0,
+            duck_gain_db: 0.0,
+            ..DspConfig::default()
+        });
+        assert!(dsp.has_pending_gain_or_seek_ramp());
+        dsp.snap_duck_gain();
+        dsp.update_config(DspConfig {
+            bit_perfect: true,
+            digital_volume_db: 0.0,
+            duck_gain_db: 0.0,
+            ..DspConfig::default()
+        });
+        let mut tail = vec![1.0f64; 4096 * 2];
+        dsp.apply_digital_volume_only(&mut tail);
+        assert!(!dsp.has_pending_gain_or_seek_ramp());
+    }
+
+    #[test]
+    fn reset_arms_fade_for_digital_volume_or_ducking() {
+        let mut dsp_dig = DspPipeline::new(
+            DspConfig {
+                bit_perfect: true,
+                digital_volume_db: -10.0,
+                duck_gain_db: 0.0,
+                ..DspConfig::default()
+            },
+            48_000,
+            2,
+        );
+        dsp_dig.reset();
+        assert!(dsp_dig.has_pending_gain_or_seek_ramp());
+        let mut buf = vec![1.0f64; 16 * 2];
+        dsp_dig.apply_digital_volume_only(&mut buf);
+        assert!(buf[0].abs() < 0.001, "seek reset fade should start at 0, got {}", buf[0]);
+
+        let mut dsp_duck = DspPipeline::new(
+            DspConfig {
+                bit_perfect: true,
+                digital_volume_db: 0.0,
+                duck_gain_db: -12.0,
+                ..DspConfig::default()
+            },
+            48_000,
+            2,
+        );
+        dsp_duck.reset();
+        assert!(dsp_duck.has_pending_gain_or_seek_ramp());
+        let mut buf2 = vec![1.0f64; 16 * 2];
+        dsp_duck.apply_digital_volume_only(&mut buf2);
+        assert!(buf2[0].abs() < 0.001, "duck reset fade should start at 0, got {}", buf2[0]);
     }
 }

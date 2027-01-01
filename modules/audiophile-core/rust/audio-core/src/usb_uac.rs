@@ -847,8 +847,8 @@ pub fn parse_usb_descriptors(raw: &[u8]) -> Result<UsbAudioDescriptor, String> {
                                         ctrl_bytes[off + 2],
                                         ctrl_bytes[off + 3],
                                     ]);
-                                    let entry_mute = (c & 0x03) != 0;
-                                    let entry_vol = ((c >> 2) & 0x03) != 0;
+                                    let entry_mute = (c & 0x03) == 0x03;
+                                    let entry_vol = ((c >> 2) & 0x03) == 0x03;
                                     if i == 0 {
                                         master_has_mute = entry_mute;
                                         master_has_volume = entry_vol;
@@ -996,9 +996,7 @@ pub fn parse_usb_descriptors(raw: &[u8]) -> Result<UsbAudioDescriptor, String> {
                         let max_packet_size = base_mps.saturating_mul(mult);
                         let interval = d[6];
                         let usage = bm_attr & EP_USAGE_MASK;
-                        let is_implicit_feedback = is_in
-                            && (usage == EP_USAGE_IMPLICIT_FEEDBACK
-                                || (usage == EP_USAGE_DATA && max_packet_size > 8));
+                        let is_implicit_feedback = is_in && usage == EP_USAGE_IMPLICIT_FEEDBACK;
                         let is_feedback = is_in
                             && (usage == EP_USAGE_FEEDBACK
                                 || usage == EP_USAGE_IMPLICIT_FEEDBACK
@@ -1022,9 +1020,13 @@ pub fn parse_usb_descriptors(raw: &[u8]) -> Result<UsbAudioDescriptor, String> {
                                     (alt.channels.max(1) as u16) * (alt.subslot_size.max(2) as u16);
                             }
                             alt.feedback_endpoint = Some(ep);
-                        } else if is_in && alt.out_endpoint.is_none() && alt.feedback_endpoint.is_none() {
-                            // Capture-only AudioStreaming IN alt setting; keep so we can match it
-                            // as an implicit feedback source for a UAC2 OUT alt setting if needed.
+                        } else if is_in
+                            && is_implicit_feedback
+                            && alt.out_endpoint.is_none()
+                            && alt.feedback_endpoint.is_none()
+                        {
+                            // Capture-only AudioStreaming IN alt setting explicitly marked as
+                            // implicit feedback; keep so we can match it to a UAC2 OUT alt setting.
                             alt.feedback_endpoint = Some(IsoEndpoint {
                                 is_feedback: true,
                                 is_implicit_feedback: true,
@@ -1105,26 +1107,15 @@ pub fn parse_usb_descriptors(raw: &[u8]) -> Result<UsbAudioDescriptor, String> {
             .collect();
 
         for alt in &mut dedup_alts {
-            if alt.out_endpoint.is_none() || alt.feedback_endpoint.is_some() {
+            let Some(out_ep) = alt.out_endpoint.as_ref() else {
+                continue;
+            };
+            if out_ep.sync_type != SyncType::Asynchronous || alt.feedback_endpoint.is_some() {
                 continue;
             }
-            let matched = capture_candidates
-                .iter()
-                .find(|(in_if, _, _, _, ep)| {
-                    *in_if != alt.interface_num && ep.is_implicit_feedback && ep.max_packet_size > 8
-                })
-                .or_else(|| {
-                    capture_candidates.iter().find(|(in_if, _, in_ch, in_sub, _)| {
-                        *in_if != alt.interface_num
-                            && *in_ch == alt.channels
-                            && *in_sub == alt.subslot_size
-                    })
-                })
-                .or_else(|| {
-                    capture_candidates
-                        .iter()
-                        .find(|(in_if, _, _, _, _)| *in_if != alt.interface_num)
-                });
+            let matched = capture_candidates.iter().find(|(in_if, _, _, _, ep)| {
+                *in_if != alt.interface_num && ep.is_implicit_feedback && ep.max_packet_size > 8
+            });
             if let Some((in_if, in_alt, in_ch, in_sub, in_ep)) = matched {
                 alt.feedback_endpoint = Some(IsoEndpoint {
                     is_feedback: true,
@@ -1772,5 +1763,78 @@ mod tests {
         let tree = desc.format_descriptor_tree();
         assert!(tree.contains("Unit ID=20 subtype=0x04 srcs=[2, 1]"));
         assert!(tree.contains("Unit ID=21 subtype=0x05 srcs=[20]"));
+    }
+
+    #[test]
+    fn uac2_fu_requires_rw_0b11_bits() {
+        let make_uac2_fu = |master_ctl: u8, ch1_ctl: u8, ch2_ctl: u8| -> Vec<u8> {
+            vec![
+                9, USB_DESC_CONFIG, 0x00, 0x00, 2, 1, 0, 0x80, 50,
+                9, USB_DESC_INTERFACE, 0, 0, 0, USB_CLASS_AUDIO, USB_SUBCLASS_AUDIOCONTROL, 0x20, 0,
+                9, USB_DESC_CS_INTERFACE, AC_HEADER, 0x00, 0x02, 0x08, 0x30, 0x00, 0x00,
+                8, USB_DESC_CS_INTERFACE, AC_CLOCK_SOURCE, 41, 0x01, 0x07, 0, 0,
+                17, USB_DESC_CS_INTERFACE, AC_INPUT_TERMINAL, 1, 0x01, 0x01, 0, 41, 2, 0x03, 0, 0, 0, 0, 0, 0, 0,
+                // UAC2 Feature Unit (4 bytes per control slot)
+                18, USB_DESC_CS_INTERFACE, AC_FEATURE_UNIT, 10, 1,
+                master_ctl, 0, 0, 0,
+                ch1_ctl, 0, 0, 0,
+                ch2_ctl, 0, 0, 0,
+                0,
+                12, USB_DESC_CS_INTERFACE, AC_OUTPUT_TERMINAL, 4, 0x02, 0x03, 0, 10, 41, 0, 0, 0,
+                9, USB_DESC_INTERFACE, 1, 1, 1, USB_CLASS_AUDIO, USB_SUBCLASS_AUDIOSTREAMING, 0x20, 0,
+                16, USB_DESC_CS_INTERFACE, AS_GENERAL, 1, 0, 1, 0x01, 0x00, 0x00, 0x00, 2, 0x03, 0, 0, 0, 0,
+                6, USB_DESC_CS_INTERFACE, AS_FORMAT_TYPE, 1, 4, 24,
+                7, USB_DESC_ENDPOINT, 0x01, EP_TYPE_ISOCH | EP_SYNC_ASYNC, 0x00, 0x01, 1,
+            ]
+        };
+
+        // Read-only (0b01) mute (bits 0..1) and volume (bits 2..3) must NOT advertise writable control.
+        let ro_desc = parse_usb_descriptors(&make_uac2_fu(0x05, 0x05, 0x05)).unwrap();
+        assert!(ro_desc.playback_volume_feature_unit(Some(1)).is_none());
+        let ro_fu = &ro_desc.feature_units[0];
+        assert!(!ro_fu.has_mute);
+        assert!(!ro_fu.has_volume);
+        assert!(!ro_fu.master_has_volume);
+        assert_eq!(ro_fu.channel_volume_mask, 0);
+
+        // Read-write (0b11) mute (0x03) and volume (0x0C) must advertise writable control.
+        let rw_desc = parse_usb_descriptors(&make_uac2_fu(0x0F, 0x00, 0x00)).unwrap();
+        let rw_fu = rw_desc.playback_volume_feature_unit(Some(1)).unwrap();
+        assert!(rw_fu.has_mute);
+        assert!(rw_fu.has_volume);
+        assert!(rw_fu.master_has_volume);
+    }
+
+    #[test]
+    fn uac2_implicit_feedback_skips_ordinary_mic() {
+        // OUT alt is async with no explicit feedback EP; IN alt is an ordinary mic
+        // (usage bits = 0x00 Data, NOT 0x20 Implicit Feedback Data).
+        let raw = vec![
+            9, USB_DESC_CONFIG, 0x00, 0x00, 3, 1, 0, 0x80, 50,
+            9, USB_DESC_INTERFACE, 0, 0, 0, USB_CLASS_AUDIO, USB_SUBCLASS_AUDIOCONTROL, 0x20, 0,
+            9, USB_DESC_CS_INTERFACE, AC_HEADER, 0x00, 0x02, 0x08, 0x20, 0x00, 0x00,
+            8, USB_DESC_CS_INTERFACE, AC_CLOCK_SOURCE, 41, 0x01, 0x07, 0, 0,
+            // Playback AS OUT (IF 1, Alt 1)
+            9, USB_DESC_INTERFACE, 1, 1, 1, USB_CLASS_AUDIO, USB_SUBCLASS_AUDIOSTREAMING, 0x20, 0,
+            16, USB_DESC_CS_INTERFACE, AS_GENERAL, 1, 0, 1, 0x01, 0x00, 0x00, 0x00, 2, 0x03, 0, 0, 0, 0,
+            6, USB_DESC_CS_INTERFACE, AS_FORMAT_TYPE, 1, 4, 24,
+            7, USB_DESC_ENDPOINT, 0x01, EP_TYPE_ISOCH | EP_SYNC_ASYNC, 0x00, 0x01, 1,
+            // Ordinary Microphone AS IN (IF 2, Alt 1) with usage = Data (0x00)
+            9, USB_DESC_INTERFACE, 2, 1, 1, USB_CLASS_AUDIO, USB_SUBCLASS_AUDIOSTREAMING, 0x20, 0,
+            16, USB_DESC_CS_INTERFACE, AS_GENERAL, 2, 0, 1, 0x01, 0x00, 0x00, 0x00, 1, 0x01, 0, 0, 0, 0,
+            6, USB_DESC_CS_INTERFACE, AS_FORMAT_TYPE, 1, 2, 16,
+            7, USB_DESC_ENDPOINT, 0x82, EP_TYPE_ISOCH | EP_SYNC_ASYNC, 0x40, 0x00, 1,
+        ];
+        let desc = parse_usb_descriptors(&raw).expect("parse ordinary mic descriptor");
+        let out_alt = desc
+            .alt_settings
+            .iter()
+            .find(|a| a.out_endpoint.is_some())
+            .expect("playback alt");
+        assert!(
+            out_alt.implicit_feedback_interface.is_none(),
+            "ordinary mic IN endpoint must NOT be paired as implicit feedback"
+        );
+        assert!(out_alt.feedback_endpoint.is_none());
     }
 }
