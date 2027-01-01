@@ -13,6 +13,10 @@
  * and it uses its own `JsProxyPlayer`, not this player.
  */
 import { followsOnAlbum } from '@/lib/albumOrder';
+import {
+  expoAudioMayUpdateState,
+  serverUrlReloadPlan,
+} from '@/lib/audiophileClock';
 import { artworkNetworkAllowed } from '@/lib/artworkMotionPolicy';
 import {
   AudioModule,
@@ -838,7 +842,7 @@ function ensurePlayer(idx: number): AudioPlayer {
   // Only the active player feeds state: events from the one that is powering
   // down during a crossfade (including its didJustFinish) are ignored.
   p.addListener('playbackStatusUpdate', (status) => {
-    if (activePlayer() === p) onStatus(status);
+    if (activePlayer() === p && expoAudioMayUpdateState(audiophileActive)) onStatus(status);
   });
   // Skip track from notification / lock screen → JS manages the queue.
   // Only the session owner emits these events; there are no double skips.
@@ -856,7 +860,7 @@ function ensurePlayer(idx: number): AudioPlayer {
   });
   // Gapless: the player jumped by itself to the track queued behind this one.
   p.addListener('trackTransition', () => {
-    if (activePlayer() === p) onTrackTransition();
+    if (activePlayer() === p && expoAudioMayUpdateState(audiophileActive)) onTrackTransition();
   });
   // What the source says it is playing. Only radio has anything to say here.
   p.addListener('streamMetadata', (info) => {
@@ -3490,6 +3494,20 @@ function hardReload(index: number, sec: number, autoplay: boolean) {
 
 /** Seamless handoff of the current track to the active host (see block above). */
 function handoffToNewSource(index: number, song: Song, sec: number) {
+  if (!expoAudioMayUpdateState(audiophileActive)) {
+    // Rust still owns the DAC. Do not start the reserve expo-audio player.
+    cancelHandoff();
+    for (const p of players) {
+      try {
+        p?.pause();
+      } catch {
+        // ignore
+      }
+    }
+    const plan = serverUrlReloadPlan(true, true, sec);
+    if (plan.kind === 'audiophile') void loadIndex(index, plan.autoplay, plan.positionSec);
+    return;
+  }
   cutCrossfade(); // releases the reserve player and cancels any previous handoff
   const oldP = activePlayer();
   if (!oldP) {
@@ -4200,6 +4218,7 @@ function clearResumeWatch(): void {
 /** Arms the check above for the track that was just asked to resume. */
 function watchResume(): void {
   clearResumeWatch();
+  if (!expoAudioMayUpdateState(audiophileActive)) return;
   const armed = usePlayerStore.getState();
   const song = armed.queue[armed.index];
   if (!song) return;
@@ -4208,9 +4227,10 @@ function watchResume(): void {
   resumeWatch = setTimeout(() => {
     resumeWatch = null;
     const st = usePlayerStore.getState();
-    // Anything that changed the track, paused it, or moved to a renderer owns
-    // the player now; a position that moved means it did start after all.
     if (remoteKind()) return;
+    // expo-audio stays paused for the whole USB session, so `playing` is
+    // always false here. Reloading would start a second stream.
+    if (!expoAudioMayUpdateState(audiophileActive)) return;
     if (!st.isPlaying || st.isBuffering) return;
     if (st.queue[st.index]?.id !== songId) return;
     if (Math.abs(st.positionSec - atSec) > 0.5) return;
@@ -4308,7 +4328,9 @@ function onStatus(status: AudioStatus, live = false) {
   jamBeat();
   // With remote output (UPnP/DLNA) the local player is paused and its
   // states should not override those coming from the remote device.
+  // Audiophile Core is the same kind of exclusion: its clock is Rust's.
   if (remoteKind()) return;
+  if (!expoAudioMayUpdateState(audiophileActive)) return;
   // Sounding again after waiting it out in the background: the wait is over,
   // whichever round did it.
   if (bgWaiting && status.playing) stopBgRetry();
@@ -4970,7 +4992,7 @@ function attachAppState() {
     // are correct the instant the screen is shown; the heartbeat resumes on its
     // own from now on.
     const p = activePlayer();
-    if (p && !remoteKind()) {
+    if (p && !remoteKind() && expoAudioMayUpdateState(audiophileActive)) {
       try {
         onStatus(p.currentStatus, true);
       } catch {
@@ -6646,9 +6668,22 @@ export const usePlayerStore = create<PlayerState>((set, get) => ({
     if (!song || song.url || localSourceFor(song)) return;
     // Cast (UPnP) carries its own session; don't touch it.
     if (remoteKind()) return;
+    const plan = serverUrlReloadPlan(audiophileActive, isPlaying, positionSec);
+    if (plan.kind === 'audiophile') {
+      cancelHandoff();
+      for (const p of players) {
+        try {
+          p?.pause();
+        } catch {
+          // ignore
+        }
+      }
+      void loadIndex(index, plan.autoplay, plan.positionSec);
+      return;
+    }
     // Paused, there's no audio to preserve: abrupt reload, simpler and safer.
     // Playing, seamless handoff against the new host (see `handoffToNewSource`).
-    if (isPlaying) handoffToNewSource(index, song, positionSec);
+    if (plan.kind === 'expo-handoff') handoffToNewSource(index, song, positionSec);
     else hardReload(index, positionSec, false);
   },
 

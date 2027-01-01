@@ -225,7 +225,14 @@ class DiscordPresenceModule : Module() {
           field(it["artist"])?.let { v -> put("state", v) }
           val start = (it["start"] as? Number)?.toLong()
           val end = (it["end"] as? Number)?.toLong()
-          if (start != null && end != null) put("timestamps", JSONObject().put("start", start).put("end", end))
+          // Absent start/end means "stop the clock" (pause, or a track whose
+          // length is not known yet). Leaving the key off does not: Discord
+          // keeps the previous bar and counts on from it.
+          if (start != null && end != null && end > start) {
+            put("timestamps", JSONObject().put("start", start).put("end", end))
+          } else {
+            put("timestamps", JSONObject.NULL)
+          }
           val image = imageField(it["image"])
           val album = field(it["album"])
           if (image != null || album != null) {
