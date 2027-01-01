@@ -5,7 +5,7 @@
  */
 import { useRouter } from 'expo-router';
 import { type ComponentProps, type ReactNode, useEffect, useState } from 'react';
-import { Pressable, ScrollView, Text, View } from 'react-native';
+import { AppState, Pressable, ScrollView, Text, View } from 'react-native';
 
 import { type Song } from '@/api/subsonic';
 import Icon from '@/components/Icon';
@@ -21,7 +21,7 @@ import { useNetworkType } from '@/store/networkType';
 import { activeDefaultAudioSessionId, localSourceFor, localSourceKindFor, usePlayerStore } from '@/store/player';
 import { useSettings } from '@/store/settings';
 import { useToast } from '@/store/toast';
-import { fontSize, radius, spacing, themed } from '@/theme';
+import { fontSize, radius, spacing, themed, useThemeMode } from '@/theme';
 
 function fmtHz(hz: number): string {
   if (!hz || hz <= 0) return '—';
@@ -54,6 +54,7 @@ function localizeBlocker(t: TFunction, code: string): string {
     case 'TPDF dither': return t('TPDF dither');
     case 'Resampling': return t('Resampling');
     case 'Bit depth truncation': return t('Bit depth truncation');
+    case 'DSD to PCM': return t('DSD to PCM');
     case 'System mixer': return t('System mixer');
     case 'Bit-Perfect disabled': return t('Bit-Perfect disabled');
     default: return code;
@@ -101,7 +102,13 @@ function StageBlock({
   isLast?: boolean;
   children: ReactNode;
 }) {
-  const iconColor = tone === 'green' ? '#4ADE80' : tone === 'amber' ? '#FBBF24' : '#E5E7EB';
+  const isLight = useThemeMode() === 'light';
+  const iconColor =
+    tone === 'green'
+      ? isLight ? '#15803D' : '#4ADE80'
+      : tone === 'amber'
+        ? isLight ? '#B45309' : '#FBBF24'
+        : isLight ? '#1F2937' : '#E5E7EB';
   return (
     <View style={styles.stageRow}>
       <View style={styles.rail}>
@@ -137,12 +144,15 @@ export function SignalPathSheet({
   song: Song;
   onClose: () => void;
 }) {
+  const isLight = useThemeMode() === 'light';
   const t = useT();
   const router = useRouter();
   const toast = useToast((s) => s.show);
   const [atTop, setAtTop] = useState(true);
+  const [appActive, setAppActive] = useState(() => AppState.currentState === 'active');
 
   const playbackEngine = usePlayerStore((s) => s.playbackEngine);
+  const playerIsPlaying = usePlayerStore((s) => s.isPlaying);
   const outputMode = useAudiophile((s) => s.outputMode);
   const detectedDacs = useAudiophile((s) => s.detectedDacs);
   const signalPath = useAudiophile((s) => s.signalPath);
@@ -167,17 +177,31 @@ export function SignalPathSheet({
   useAuthStore((s) => s.offline);
 
   useEffect(() => {
+    const sub = AppState.addEventListener('change', (state) => {
+      setAppActive(state === 'active');
+    });
+    return () => sub.remove();
+  }, []);
+
+  useEffect(() => {
     if (!visible) return;
     setSignalSheetMounted(true);
+    return () => {
+      setSignalSheetMounted(false);
+    };
+  }, [visible, setSignalSheetMounted]);
+
+  useEffect(() => {
+    if (!visible || !appActive) return;
     refreshTelemetry();
     const timer = setInterval(refreshTelemetry, 1000);
     return () => {
       clearInterval(timer);
-      setSignalSheetMounted(false);
     };
-  }, [visible, refreshTelemetry, setSignalSheetMounted]);
+  }, [visible, appActive, refreshTelemetry]);
 
   const isAudiophile = playbackEngine === 'audiophile';
+  const effectivePlaying = isAudiophile ? signalPath.isPlaying : playerIsPlaying;
   const isRemote = playbackEngine === 'remote';
   const bitPerfectReal = isAudiophile && signalPath.bitPerfectActive;
   const localUri = localSourceFor(song);
@@ -291,10 +315,10 @@ export function SignalPathSheet({
         : 'volume-high-outline';
 
   const lineColor = bitPerfectReal
-    ? 'rgba(34,197,94,0.45)'
+    ? isLight ? 'rgba(21,128,61,0.45)' : 'rgba(34,197,94,0.45)'
     : isWarning
-      ? 'rgba(245,158,11,0.4)'
-      : 'rgba(255,255,255,0.14)';
+      ? isLight ? 'rgba(180,83,9,0.42)' : 'rgba(245,158,11,0.4)'
+      : isLight ? 'rgba(15,23,42,0.16)' : 'rgba(255,255,255,0.14)';
 
   const badgeLabel = bitPerfectReal
     ? t('Bit-Perfect')
@@ -382,8 +406,8 @@ export function SignalPathSheet({
     if (!isAudiophile) return t('Managed by Android mixer');
     const base =
       volMapMode === 'fixed_100'
-        ? `Current 100, max 100, 0.0 dB (${t('Fixed 100%')})`
-        : `Current ${volPct}, max 100, ${volDb.toFixed(1)} dB`;
+        ? `${t('Current {pct}, max 100', { pct: 100 })}, 0.0 dB (${t('Fixed 100%')})`
+        : `${t('Current {pct}, max 100', { pct: volPct })}, ${volDb.toFixed(1)} dB`;
     if (volMapMode === 'hardware_dac' && hwVolumeLocked) {
       return `${base} · ${t('Locked at 0.0 dB')}`;
     }
@@ -646,8 +670,8 @@ export function SignalPathSheet({
               />
               <TimelineRow
                 label={t('State')}
-                value={signalPath.isPlaying ? t('Running') : t('Paused')}
-                accent={signalPath.isPlaying ? 'green' : undefined}
+                value={effectivePlaying ? t('Running') : t('Paused')}
+                accent={effectivePlaying ? 'green' : undefined}
               />
               <TimelineRow label="DAC" value={outputDeviceName} />
               {isPassiveAnalogAdapter && !isAudiophile ? (
@@ -710,7 +734,7 @@ export function SignalPathSheet({
                 onPress={() => close(() => router.push('/settings/audio-engine'))}
                 style={({ pressed }) => [styles.actionBtn, styles.actionGrow, pressed && { opacity: 0.78 }]}
               >
-                <Icon name="settings-outline" size={16} color="#E5E7EB" />
+                <Icon name="settings-outline" size={16} color={isLight ? '#1F2937' : '#E5E7EB'} />
                 <Text style={styles.actionText} numberOfLines={1}>{t('Audio Engine & USB DAC')}</Text>
               </Pressable>
               <Pressable
@@ -720,7 +744,7 @@ export function SignalPathSheet({
                 }}
                 style={({ pressed }) => [styles.actionBtn, styles.actionCopy, pressed && { opacity: 0.78 }]}
               >
-                <Icon name="duplicate" size={16} color="#E5E7EB" />
+                <Icon name="duplicate" size={16} color={isLight ? '#1F2937' : '#E5E7EB'} />
                 <Text style={styles.actionText} numberOfLines={1}>{t('Copy log')}</Text>
               </Pressable>
             </View>
@@ -739,182 +763,185 @@ export function GlobalSignalPathSheet() {
   return <SignalPathSheet visible={open} song={song} onClose={() => setOpen(false)} />;
 }
 
-const styles = themed(() => ({
-  header: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-    gap: spacing.sm,
-    marginBottom: spacing.md,
-  },
-  headerTitles: {
-    flex: 1,
-    minWidth: 0,
-    gap: 2,
-  },
-  title: {
-    color: '#F9FAFB',
-    fontSize: fontSize.lg,
-    fontWeight: '700',
-  },
-  subtitle: {
-    color: '#9CA3AF',
-    fontSize: fontSize.xs,
-  },
-  statusBadge: {
-    maxWidth: '46%',
-    flexShrink: 1,
-    paddingHorizontal: spacing.sm + 2,
-    paddingVertical: 4,
-    borderRadius: radius.pill,
-    backgroundColor: 'rgba(255,255,255,0.09)',
-    borderWidth: 0.5,
-    borderColor: 'rgba(255,255,255,0.16)',
-  },
-  statusBadgeGreen: {
-    backgroundColor: 'rgba(34,197,94,0.16)',
-    borderColor: 'rgba(34,197,94,0.45)',
-  },
-  statusBadgeAmber: {
-    backgroundColor: 'rgba(245,158,11,0.16)',
-    borderColor: 'rgba(245,158,11,0.45)',
-  },
-  statusBadgeText: {
-    color: '#E5E7EB',
-    fontSize: fontSize.xs,
-    fontWeight: '600',
-  },
-  scrollContent: {
-    paddingBottom: spacing.lg,
-  },
-  stageRow: {
-    flexDirection: 'row',
-    alignItems: 'stretch',
-    gap: spacing.sm + 4,
-  },
-  rail: {
-    width: 28,
-    alignItems: 'center',
-  },
-  node: {
-    width: 28,
-    height: 28,
-    borderRadius: 14,
-    alignItems: 'center',
-    justifyContent: 'center',
-    borderWidth: 1,
-  },
-  nodeNeutral: {
-    backgroundColor: 'rgba(255,255,255,0.06)',
-    borderColor: 'rgba(255,255,255,0.16)',
-  },
-  nodeGreen: {
-    backgroundColor: 'rgba(34,197,94,0.14)',
-    borderColor: 'rgba(34,197,94,0.48)',
-  },
-  nodeAmber: {
-    backgroundColor: 'rgba(245,158,11,0.14)',
-    borderColor: 'rgba(245,158,11,0.48)',
-  },
-  connector: {
-    width: 1.5,
-    flex: 1,
-    minHeight: 14,
-    marginVertical: 3,
-    borderRadius: 1,
-  },
-  stageBody: {
-    flex: 1,
-    paddingBottom: spacing.sm + 2,
-  },
-  stageTitle: {
-    color: '#F3F4F6',
-    fontSize: fontSize.sm,
-    fontWeight: '700',
-    marginTop: 4,
-    marginBottom: 6,
-  },
-  stageRows: {
-    gap: 4,
-  },
-  stageDivider: {
-    height: 0.5,
-    backgroundColor: 'rgba(255,255,255,0.08)',
-    marginTop: spacing.sm + 2,
-  },
-  kvRow: {
-    flexDirection: 'row',
-    alignItems: 'flex-start',
-    justifyContent: 'space-between',
-    gap: spacing.sm,
-  },
-  kvLabel: {
-    color: '#9CA3AF',
-    fontSize: fontSize.xs,
-    flexShrink: 0,
-  },
-  kvValue: {
-    color: '#E5E7EB',
-    fontSize: fontSize.xs,
-    fontWeight: '500',
-    textAlign: 'right',
-    flexShrink: 1,
-    fontVariant: ['tabular-nums'],
-  },
-  accentGreen: {
-    color: '#4ADE80',
-  },
-  accentAmber: {
-    color: '#FBBF24',
-  },
-  pillWrap: {
-    flexDirection: 'row',
-    flexWrap: 'wrap',
-    gap: 6,
-    marginTop: 2,
-  },
-  dspPill: {
-    paddingHorizontal: spacing.sm,
-    paddingVertical: 2,
-    borderRadius: radius.sm,
-    backgroundColor: 'rgba(255,255,255,0.08)',
-  },
-  blockerPill: {
-    backgroundColor: 'rgba(245,158,11,0.14)',
-    borderWidth: 0.5,
-    borderColor: 'rgba(245,158,11,0.38)',
-  },
-  dspPillText: {
-    color: '#D1D5DB',
-    fontSize: 11,
-  },
-  actionsRow: {
-    flexDirection: 'row',
-    gap: spacing.sm,
-    marginTop: spacing.md,
-  },
-  actionBtn: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'center',
-    gap: spacing.xs + 2,
-    minHeight: 42,
-    paddingVertical: spacing.sm,
-    paddingHorizontal: spacing.md,
-    borderRadius: radius.md,
-    backgroundColor: 'rgba(255,255,255,0.08)',
-  },
-  actionGrow: {
-    flex: 1,
-    minWidth: 0,
-  },
-  actionCopy: {
-    flexShrink: 0,
-  },
-  actionText: {
-    flexShrink: 1,
-    color: '#FFFFFF',
-    fontSize: fontSize.xs,
-    fontWeight: '600',
-  },
-}));
+const styles = themed((c) => {
+  const isLight = c.onInverse === '#FFFFFF';
+  return {
+    header: {
+      flexDirection: 'row',
+      alignItems: 'center',
+      justifyContent: 'space-between',
+      gap: spacing.sm,
+      marginBottom: spacing.md,
+    },
+    headerTitles: {
+      flex: 1,
+      minWidth: 0,
+      gap: 2,
+    },
+    title: {
+      color: c.text,
+      fontSize: fontSize.lg,
+      fontWeight: '700',
+    },
+    subtitle: {
+      color: c.textSecondary,
+      fontSize: fontSize.xs,
+    },
+    statusBadge: {
+      maxWidth: '46%',
+      flexShrink: 1,
+      paddingHorizontal: spacing.sm + 2,
+      paddingVertical: 4,
+      borderRadius: radius.pill,
+      backgroundColor: isLight ? 'rgba(15,23,42,0.06)' : 'rgba(255,255,255,0.09)',
+      borderWidth: 0.5,
+      borderColor: isLight ? 'rgba(15,23,42,0.14)' : 'rgba(255,255,255,0.16)',
+    },
+    statusBadgeGreen: {
+      backgroundColor: isLight ? 'rgba(21,128,61,0.12)' : 'rgba(34,197,94,0.16)',
+      borderColor: isLight ? 'rgba(21,128,61,0.4)' : 'rgba(34,197,94,0.45)',
+    },
+    statusBadgeAmber: {
+      backgroundColor: isLight ? 'rgba(180,83,9,0.12)' : 'rgba(245,158,11,0.16)',
+      borderColor: isLight ? 'rgba(180,83,9,0.38)' : 'rgba(245,158,11,0.45)',
+    },
+    statusBadgeText: {
+      color: c.text,
+      fontSize: fontSize.xs,
+      fontWeight: '600',
+    },
+    scrollContent: {
+      paddingBottom: spacing.lg,
+    },
+    stageRow: {
+      flexDirection: 'row',
+      alignItems: 'stretch',
+      gap: spacing.sm + 4,
+    },
+    rail: {
+      width: 28,
+      alignItems: 'center',
+    },
+    node: {
+      width: 28,
+      height: 28,
+      borderRadius: 14,
+      alignItems: 'center',
+      justifyContent: 'center',
+      borderWidth: 1,
+    },
+    nodeNeutral: {
+      backgroundColor: isLight ? 'rgba(15,23,42,0.05)' : 'rgba(255,255,255,0.06)',
+      borderColor: isLight ? 'rgba(15,23,42,0.16)' : 'rgba(255,255,255,0.16)',
+    },
+    nodeGreen: {
+      backgroundColor: isLight ? 'rgba(21,128,61,0.12)' : 'rgba(34,197,94,0.14)',
+      borderColor: isLight ? 'rgba(21,128,61,0.42)' : 'rgba(34,197,94,0.48)',
+    },
+    nodeAmber: {
+      backgroundColor: isLight ? 'rgba(180,83,9,0.12)' : 'rgba(245,158,11,0.14)',
+      borderColor: isLight ? 'rgba(180,83,9,0.42)' : 'rgba(245,158,11,0.48)',
+    },
+    connector: {
+      width: 1.5,
+      flex: 1,
+      minHeight: 14,
+      marginVertical: 3,
+      borderRadius: 1,
+    },
+    stageBody: {
+      flex: 1,
+      paddingBottom: spacing.sm + 2,
+    },
+    stageTitle: {
+      color: c.text,
+      fontSize: fontSize.sm,
+      fontWeight: '700',
+      marginTop: 4,
+      marginBottom: 6,
+    },
+    stageRows: {
+      gap: 4,
+    },
+    stageDivider: {
+      height: 0.5,
+      backgroundColor: isLight ? 'rgba(15,23,42,0.1)' : 'rgba(255,255,255,0.08)',
+      marginTop: spacing.sm + 2,
+    },
+    kvRow: {
+      flexDirection: 'row',
+      alignItems: 'flex-start',
+      justifyContent: 'space-between',
+      gap: spacing.sm,
+    },
+    kvLabel: {
+      color: c.textSecondary,
+      fontSize: fontSize.xs,
+      flexShrink: 0,
+    },
+    kvValue: {
+      color: c.text,
+      fontSize: fontSize.xs,
+      fontWeight: '500',
+      textAlign: 'right',
+      flexShrink: 1,
+      fontVariant: ['tabular-nums'],
+    },
+    accentGreen: {
+      color: isLight ? '#15803D' : '#4ADE80',
+    },
+    accentAmber: {
+      color: isLight ? '#B45309' : '#FBBF24',
+    },
+    pillWrap: {
+      flexDirection: 'row',
+      flexWrap: 'wrap',
+      gap: 6,
+      marginTop: 2,
+    },
+    dspPill: {
+      paddingHorizontal: spacing.sm,
+      paddingVertical: 2,
+      borderRadius: radius.sm,
+      backgroundColor: isLight ? 'rgba(15,23,42,0.06)' : 'rgba(255,255,255,0.08)',
+    },
+    blockerPill: {
+      backgroundColor: isLight ? 'rgba(180,83,9,0.1)' : 'rgba(245,158,11,0.14)',
+      borderWidth: 0.5,
+      borderColor: isLight ? 'rgba(180,83,9,0.34)' : 'rgba(245,158,11,0.38)',
+    },
+    dspPillText: {
+      color: c.textSecondary,
+      fontSize: 11,
+    },
+    actionsRow: {
+      flexDirection: 'row',
+      gap: spacing.sm,
+      marginTop: spacing.md,
+    },
+    actionBtn: {
+      flexDirection: 'row',
+      alignItems: 'center',
+      justifyContent: 'center',
+      gap: spacing.xs + 2,
+      minHeight: 42,
+      paddingVertical: spacing.sm,
+      paddingHorizontal: spacing.md,
+      borderRadius: radius.md,
+      backgroundColor: isLight ? 'rgba(15,23,42,0.07)' : 'rgba(255,255,255,0.08)',
+    },
+    actionGrow: {
+      flex: 1,
+      minWidth: 0,
+    },
+    actionCopy: {
+      flexShrink: 0,
+    },
+    actionText: {
+      flexShrink: 1,
+      color: c.text,
+      fontSize: fontSize.xs,
+      fontWeight: '600',
+    },
+  };
+});

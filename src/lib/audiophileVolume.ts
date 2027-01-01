@@ -156,6 +156,21 @@ export function volumePercentToDb(pct: number): number {
   return Math.max(-60, Math.min(0, -60 + ratio * 60));
 }
 
+/**
+ * Steps attenuation smoothly across the `-96 dB` (mute) ↔ `-60 dB` boundary
+ * so `+`/`-` buttons never jump weirdly or get stuck at the edge.
+ */
+export function stepVolumeDb(currentDb: number, direction: 1 | -1, stepDb = 2): number {
+  if (!Number.isFinite(currentDb)) return direction > 0 ? -60 : VOLUME_MUTE_DB;
+  const safeStep = Number.isFinite(stepDb) && stepDb > 0 ? stepDb : 2;
+  if (direction > 0 && currentDb < -60) return -60;
+  if (direction < 0 && currentDb <= -60 + 0.01) return VOLUME_MUTE_DB;
+  if (direction < 0 && currentDb > -60 && currentDb - safeStep < -60) return -60;
+  const raw = direction > 0 ? currentDb + safeStep : currentDb - safeStep;
+  const snapped = Math.round(raw * 2) / 2;
+  return direction > 0 ? Math.min(0, snapped) : Math.max(-60, snapped);
+}
+
 export interface TrailingDebouncer {
   schedule: (fn: () => void) => void;
   cancel: () => void;

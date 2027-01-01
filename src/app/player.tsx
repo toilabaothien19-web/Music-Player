@@ -39,7 +39,6 @@ import { scheduleOnRN } from 'react-native-worklets';
 import { CACHED_COVER, COVER, canGoIntoPlaylist, songCoverUrl, star, unstar, type Song } from '@/api/data';
 import { episodeHeart, heartedSong, togglePodcastHeart } from '@/api/podcasts';
 import { ArtistPlayerCard } from '@/components/ArtistPlayerCard';
-import { AudioQualityBadge } from '@/components/AudioQualityBadge';
 import { CreditsPlayerCard, hasSongCredits } from '@/components/CreditsPlayerCard';
 import { UpNextPlayerCard } from '@/components/UpNextPlayerCard';
 import { SeekBar } from '@/components/SeekBar';
@@ -354,7 +353,6 @@ export default function PlayerScreen() {
   const openArtistPicker = useArtistPicker((s) => s.open);
   const t = useT();
   const lang = useSettings((s) => s.language);
-  const showQualityBadge = useSettings((s) => s.showAudioQuality);
   const showRating = useSettings((s) => s.showRating);
   const showAlbumInfo = useSettings((s) => s.showAlbumInfo);
   const showLyricsCard = useSettings((s) => s.showLyricsCard);
@@ -1831,12 +1829,6 @@ export default function PlayerScreen() {
             )}
           </View>
 
-          {showQualityBadge ? (
-            <View style={styles.subInfo}>
-              <AudioQualityBadge song={song} />
-            </View>
-          ) : null}
-
           {/* Its own component so a position tick does not repaint this one,
               which is large: cover, gradient, quality badge, controls, queue
               sheet (#50). The seek buttons read the position when they are
@@ -2264,7 +2256,6 @@ const styles = themed((colors) => ({
     color: colors.textSecondary,
     fontSize: fontSize.sm,
   },
-  subInfo: { marginTop: -spacing.sm, marginBottom: spacing.xs },
   progress: { marginBottom: spacing.xs },
   controls: {
     flexDirection: 'row',

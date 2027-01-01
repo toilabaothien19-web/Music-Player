@@ -5,7 +5,7 @@
      `src/i18n/context.jsonc`, and where a string shows up is read off the
      code, so both are fixed at the source and this page follows. -->
 
-Every string the app can show, under the screen it shows up on. 1636 of them.
+Every string the app can show, under the screen it shows up on. 1646 of them.
 The second column is only filled in where the English is ambiguous on its own.
 If one tripped you up and the column is empty, that is worth telling us, and
 the answer goes into `src/i18n/context.jsonc` where the next translator of the
@@ -120,6 +120,7 @@ you are actually typing into, which is easier than reading it here.
 | `Couldn't send the file` | Toast: handing it to another app failed |
 | `Cover art` | Three places, one word: a section header in Settings › Player, a line of the storage bar in Settings › Downloads, and what the screen reader calls the picture in the song information sheet |
 | `Crossfade` | One song fading into the next |
+| `Current {pct}, max 100` |  |
 | `Custom` | Settings › Equalizer, the first option of the preset list: none of the presets below it, the bands left wherever you dragged them. Also `Custom::color`, the heading over your own accent colour in Settings › Appearance (add it to your file if the word needs another form for a colour) |
 | `DAC endpoint` |  |
 | `DAC hardware volume` |  |
@@ -132,6 +133,7 @@ you are actually typing into, which is easier than reading it here.
 | `Delete folder` |  |
 | `Device is offline` |  |
 | `Devices` | The audio output devices to cast to |
+| `Digital` |  |
 | `Digital headroom` |  |
 | `Digital volume` |  |
 | `Direct DSD` |  |
@@ -143,6 +145,7 @@ you are actually typing into, which is easier than reading it here.
 | `Don't remind me` | Its other button: never show this again |
 | `Download removed` | Toast: the file was deleted, the song stays in the library |
 | `Downloading Resonus {version}` |  |
+| `DSD to PCM` |  |
 | `DSP mode` |  |
 | `Duration` | Label of a field in the song information sheet: how long the song is |
 | `Edit tags & lyrics` |  |
@@ -786,12 +789,15 @@ you are actually typing into, which is easier than reading it here.
 | `Copy log` |  |
 | `Credits` |  |
 | `Crossfade` | One song fading into the next |
+| `Current {pct}, max 100` |  |
 | `Currently playing on` | Heading above the output the music is coming out of right now, at the top of the output sheet |
 | `DAC endpoint` |  |
 | `DAC hardware volume` |  |
 | `Decoder` |  |
 | `Decoding precision` |  |
+| `Default` | Sorting pill: what you get when nothing is sorted, which is the order the server keeps its songs in. Not alphabetical, and not Resonus deciding. On a playlist it is the order the list came in, which is the one you made by dragging the songs if it is an ordinary playlist and the one its rules produced if it is a smart one — hence a word that is true of both rather than "custom" or "pre-defined" |
 | `Default Android Player` |  |
+| `Default Player` |  |
 | `Degraded` |  |
 | `Devices` | The audio output devices to cast to |
 | `Digital headroom` |  |
@@ -799,6 +805,7 @@ you are actually typing into, which is easier than reading it here.
 | `Direct DSD` |  |
 | `Direct URL stream` |  |
 | `DirectPlay / Original` |  |
+| `DSD to PCM` |  |
 | `DSP mode` |  |
 | `EQ/DSP` |  |
 | `Established` |  |
@@ -894,6 +901,7 @@ you are actually typing into, which is easier than reading it here.
 | `Volume` |  |
 | `Vote` | Button: vote for a song to play sooner in the Jam |
 | `Waiting` |  |
+| `Wired` |  |
 | `You paused` | Over the cover, when the user paused but the Jam goes on |
 | `Your Jam` | Above the player, while the user leads a Jam |
 
@@ -1954,6 +1962,7 @@ you are actually typing into, which is easier than reading it here.
 | `Apply slider volume changes immediately` |  |
 | `Ask volume mode on USB DAC connect` |  |
 | `Audio is currently playing without USB Exclusive routing. Connect a USB DAC to engage direct output.` |  |
+| `Auto` | One of the values of “USB DAC volume mode” |
 | `Background buffer` |  |
 | `Background playback diagnostics` |  |
 | `Battery optimization` |  |
@@ -1973,18 +1982,23 @@ you are actually typing into, which is easier than reading it here.
 | `Converts or zero-pads bit depth to a format your DAC accepts when native 24-bit is rejected` |  |
 | `Copy log` |  |
 | `DAC endpoint` |  |
+| `DAC Hardware` |  |
 | `DAC hardware volume` |  |
 | `DAC locked UAC volume at 0.0 dB` |  |
 | `Decoding precision` |  |
 | `Degraded` |  |
 | `Delayed USB output link` |  |
+| `Depth` |  |
+| `Digital` |  |
 | `Digital headroom` |  |
 | `Digital processing` |  |
 | `Digital volume attenuation temporarily disables Bit-Perfect mode. Switch to DAC Hardware or Fixed 100% for pure bit-perfect output.` |  |
 | `Direct UAC1/UAC2 usbdevfs routing bypassing the Android mixer.` |  |
 | `Disconnect USB DAC` |  |
+| `Fixed 100%` |  |
 | `Foreground buffer` |  |
 | `Foreground service` |  |
+| `Format` | The file format (FLAC, MP3…), written as the player writes it |
 | `Idle` |  |
 | `Integer PCM` |  |
 | `Invalid` |  |
@@ -2000,6 +2014,7 @@ you are actually typing into, which is easier than reading it here.
 | `Open battery settings` |  |
 | `Output bit depth` |  |
 | `Output format` |  |
+| `Output link` |  |
 | `Output sample rate` |  |
 | `Passive analog adapter detected (no USB Audio DAC chip). Falling back to Android audio output because USB Exclusive requires a USB Audio DAC.` |  |
 | `Peak hold` |  |
@@ -2036,9 +2051,11 @@ you are actually typing into, which is easier than reading it here.
 | `Unsupported (Digital fallback)` |  |
 | `USB diagnostics & test tone` |  |
 | `USB Exclusive Mode` |  |
+| `USB ID` |  |
 | `USB prompt when Resonus Extended is closed` |  |
 | `Volume` |  |
 | `Volume control` |  |
+| `Waiting for connection::usb` |  |
 | `Warn before dragging slider above {pct}%` |  |
 
 ## Share card
@@ -2155,7 +2172,6 @@ you are actually typing into, which is easier than reading it here.
 | `minutes listened` | Wrapped poster: under a big number, the year's minutes, when the genre is not known |
 | `Minutes listened` |  |
 | `minutes, mostly {genre}` | Wrapped poster: under a big number, the year's minutes. {genre} is the most played one |
-| `Mute` | Button: silences the music of the story |
 | `New in your library` |  |
 | `Next story` |  |
 | `No plays in {year} yet.` |  |
@@ -2254,7 +2270,6 @@ you are actually typing into, which is easier than reading it here.
 | `Couldn't start the Jam` | Error |
 | `Cover color` | The colour taken from the cover art |
 | `Create` | The confirm button of the new-playlist dialog. A verb |
-| `Default` | Sorting pill: what you get when nothing is sorted, which is the order the server keeps its songs in. Not alphabetical, and not Resonus deciding. On a playlist it is the order the list came in, which is the one you made by dragging the songs if it is an ordinary playlist and the one its rules produced if it is a smart one — hence a word that is true of both rather than "custom" or "pre-defined" |
 | `Delete` | The confirm button of a delete dialog, for a playlist or a radio station |
 | `Delete downloads` | Menu action: delete the downloaded files of everything here |
 | `Descending` | Sort option: the order of a list |
@@ -2288,6 +2303,7 @@ you are actually typing into, which is easier than reading it here.
 | `More` | A "see more" action, and the third button of the selection bar, the one that opens the rest of what it can do |
 | `More options` | Read out by the screen reader for the three-dot button, which is ⋮ on a song row and in the player and ⋯ in a screen's header |
 | `Music on your device` | Signing in to nothing at all and playing the phone's own files |
+| `Mute` | Button: silences the music of the story |
 | `New` | One-word marker beside an episode's date, with a dot in the app's own accent in front of it: this episode came over with the show's last sync, so it arrived since the feed was last read — it is not a claim that it was published recently, a feed's own date can be rewritten and says nothing about that. Keep it one short word: it sits on the row's quiet meta line, after a length and a date, and a long one gets cut off with an ellipsis. Languages that keep the English word are fine, since podcast apps borrow it. |
 | `New playlist` | Row at the top of the playlist picker, and the button on an empty library: make one |
 | `Next` | Player control: the next track (accessibility label) |
