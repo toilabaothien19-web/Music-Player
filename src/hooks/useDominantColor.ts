@@ -15,6 +15,7 @@ import { useEffect, useState } from 'react';
 
 import { CACHED_COVER, COVER } from '@/api/data';
 import { cacheWrite } from '@/lib/boundedCache';
+import { rewriteCoverUrlSize } from '@/lib/coverSize';
 import { BACKGROUND_TINTS, colors as theme, useThemeMode, type ThemeMode } from '@/theme';
 
 function hexToRgb(hex: string): [number, number, number] | null {
@@ -171,10 +172,10 @@ function normalize(hex: string, mode: ThemeMode, vivid: boolean): string {
 const PALETTE_SIZE = COVER.thumb;
 
 /** The same cover, small, when it's a server cover URL — Subsonic asks for
- *  `size`, Jellyfin for `fillWidth`/`fillHeight`. Anything else (local files,
- *  radio art) is left exactly as it is. */
+ *  `size`, Jellyfin for `maxWidth`/`maxHeight` (or legacy `fillWidth`/`fillHeight`).
+ *  Anything else (local files, radio art) is left exactly as it is. */
 function paletteUri(uri: string): string {
-  return uri.replace(/([?&](?:size|fillWidth|fillHeight)=)\d+/g, `$1${PALETTE_SIZE}`);
+  return rewriteCoverUrlSize(uri, PALETTE_SIZE);
 }
 
 /**

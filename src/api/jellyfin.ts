@@ -18,6 +18,7 @@ import Constants from 'expo-constants';
 import * as Crypto from 'expo-crypto';
 
 import { tg } from '@/i18n';
+import { jellyfinCoverParams } from '@/lib/coverSize';
 import { wordsAt } from '@/lib/lyricWords';
 import {
   CLIENT_NAME,
@@ -1507,12 +1508,11 @@ export function coverArtUrl(
   size: number = COVER.card,
 ): string | undefined {
   if (!id) return undefined;
-  return buildUrl(auth, `/Items/${id}/Images/Primary`, {
-    fillWidth: size,
-    fillHeight: size,
-    quality: 90,
-    ApiKey: auth.jfToken,
-  });
+  return buildUrl(
+    auth,
+    `/Items/${id}/Images/Primary`,
+    jellyfinCoverParams(size, auth.jfToken),
+  );
 }
 
 /** Download URL of the original file, without transcoding. */

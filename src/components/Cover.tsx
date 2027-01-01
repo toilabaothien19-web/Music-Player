@@ -6,6 +6,7 @@ import { AppState, StyleSheet, View, type StyleProp, type ViewStyle } from 'reac
 
 import { CACHED_COVER, COVER, songCoverUrl, type Song } from '@/api/data';
 import { cacheWrite } from '@/lib/boundedCache';
+import { rewriteCoverUrlSize } from '@/lib/coverSize';
 import { bump } from '@/lib/perfLog';
 import { useSettings, type CoverCorners } from '@/store/settings';
 import { colors, radius, useThemeMode } from '@/theme';
@@ -32,6 +33,8 @@ export function useCoverRadius(size: number): number {
 
 interface Props {
   uri?: string;
+  /** Optional lower-resolution thumbnail shown immediately while `uri` loads. */
+  placeholderUri?: string;
   size: number;
   /** A circle (artists). */
   rounded?: boolean;
@@ -79,7 +82,7 @@ interface Props {
  * The size asked for is tried on its own first, and the rest only on a miss and
  * all at once, so the length of this list costs one round trip, not six.
  */
-const CACHE_SIZES = [COVER.card, COVER.full, COVER.thumb, 500, 300, 100] as const;
+const CACHE_SIZES = [1400, COVER.full, 1000, COVER.card, COVER.thumb, 500, 300, 100] as const;
 
 /**
  * Cover address for a song that may belong to a server other than the one
@@ -118,7 +121,7 @@ const memo = new Map<string, { path?: string; at: number }>();
 async function cachedPath(url: string): Promise<string | undefined> {
   const seen = memo.get(url);
   if (seen && (seen.path || Date.now() - seen.at < MISS_TTL)) return seen.path;
-  const sized = (n: number) => url.replace(/([?&](?:size|fillWidth|fillHeight)=)\d+/g, `$1${n}`);
+  const sized = (n: number) => rewriteCoverUrlSize(url, n);
   const look = async (candidate: string) => {
     const path = await Image.getCachePathAsync(candidate).catch(() => null);
     return path ? (path.startsWith('file://') ? path : `file://${path}`) : undefined;
@@ -370,6 +373,7 @@ function useFadedOnce(uri: string | undefined): { done: boolean; onDisplay: () =
 
 export function Cover({
   uri,
+  placeholderUri,
   size,
   rounded,
   transition = 200,
@@ -389,8 +393,10 @@ export function Cover({
   // back to the placeholder instead of leaving a gap. Reset on `uri` change
   // because lists recycle the same instance with a different song.
   const [failed, setFailed] = useState(false);
+  const [fallbackToPlaceholder, setFallbackToPlaceholder] = useState(false);
   useEffect(() => {
     setFailed(false);
+    setFallbackToPlaceholder(false);
   }, [uri]);
   // Offline, a cover that is not downloaded arrives marked (see `CACHED_COVER`
   // in the data layer): it may be shown, but only if it is already in the image
@@ -422,11 +428,16 @@ export function Cover({
     };
   }, [uri]);
   const shown = cacheOnly ? (cached && cached.uri === uri ? cached.path : undefined) : uri;
+  const usablePlaceholder =
+    placeholderUri && !placeholderUri.startsWith(CACHED_COVER) && placeholderUri !== shown
+      ? placeholderUri
+      : undefined;
+  const activeUri = fallbackToPlaceholder && usablePlaceholder ? usablePlaceholder : shown;
   /** Still asking the cache: a drawing now would flash before the cover. */
   const looking = cacheOnly && !failed && cached?.uri !== uri;
   const imageRef = useRef<Image>(null);
-  const redraw = useRedrawOnReturn(imageRef, shown);
-  const faded = useFadedOnce(transition > 0 ? shown : undefined);
+  const redraw = useRedrawOnReturn(imageRef, activeUri);
+  const faded = useFadedOnce(transition > 0 ? activeUri : undefined);
   const corner = useCoverRadius(size);
   const borderRadius = rounded ? radius.pill : corner;
   // On the light page a white or pale cover had no edge at all and ran into
@@ -434,7 +445,7 @@ export function Cover({
   // one; on the dark page covers already stand out, and it would read as a
   // grey rim instead.
   const edge = useThemeMode() === 'light' ? styles.edge : null;
-  if (!shown || failed) {
+  if (!activeUri || failed) {
     return (
       <View
         style={[
@@ -466,7 +477,9 @@ export function Cover({
     <Image
       key={redraw.nonce}
       ref={imageRef}
-      source={{ uri: shown }}
+      source={{ uri: activeUri }}
+      placeholder={!fallbackToPlaceholder && usablePlaceholder ? { uri: usablePlaceholder } : undefined}
+      placeholderContentFit={contentFit}
       style={[
         { width: size, height: size, borderRadius, backgroundColor: colors.surfaceHighlight },
         edge,
@@ -474,7 +487,7 @@ export function Cover({
       ]}
       contentFit={contentFit}
       transition={faded.done ? 0 : transition}
-      recyclingKey={shown}
+      recyclingKey={activeUri}
       autoplay={animate}
       onDisplay={() => {
         redraw.onDisplay();
@@ -489,6 +502,10 @@ export function Cover({
       // memory cache is for.
       cachePolicy="memory-disk"
       onError={() => {
+        if (!fallbackToPlaceholder && usablePlaceholder) {
+          setFallbackToPlaceholder(true);
+          return;
+        }
         setFailed(true);
         if (uri) onFailed?.(uri);
       }}

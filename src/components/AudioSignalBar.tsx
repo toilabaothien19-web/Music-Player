@@ -15,13 +15,9 @@ import { type Song } from '@/api/subsonic';
 import Icon from '@/components/Icon';
 import { useAudioRoute } from '@/hooks/useAudioRoute';
 import { type TFunction, useT } from '@/i18n';
-import { resolveTranscodeFormat, transcodeTarget } from '@/lib/audioQuality';
 import { resolveActiveUsbVolumeMode } from '@/lib/audiophileVolume';
 import { dbToVolumePercent, useAudiophile } from '@/store/audiophile';
-import { useAuthStore } from '@/store/auth';
-import { useNetworkType } from '@/store/networkType';
-import { localSourceFor, usePlayerStore } from '@/store/player';
-import { useSettings } from '@/store/settings';
+import { usePlayerStore } from '@/store/player';
 import { fontSize, radius, spacing, themed, useTheme } from '@/theme';
 
 function fmtKhz(hz: number): string {
@@ -71,14 +67,6 @@ export function AudioSignalBar({
   const refreshTelemetry = useAudiophile((s) => s.refreshTelemetry);
   const audioRoute = useAudioRoute();
 
-  const cellular = useNetworkType((s) => s.cellular);
-  const maxBitRate = useSettings((s) => (cellular ? s.maxBitRateCellular : s.maxBitRate));
-  const rawFormat = useSettings((s) => (cellular ? s.streamFormatCellular : s.streamFormat));
-  const streamFormat = resolveTranscodeFormat(maxBitRate, rawFormat, cellular);
-  const losslessOnly = useSettings((s) => s.streamLosslessOnly);
-  useSettings((s) => s.preferDownloads);
-  useAuthStore((s) => s.offline);
-
   useEffect(() => {
     const sub = AppState.addEventListener('change', (state) => {
       setAppActive(state === 'active');
@@ -103,10 +91,7 @@ export function AudioSignalBar({
     refreshTelemetry,
   ]);
 
-  const localUri = localSourceFor(song);
   const isAudiophile = playbackEngine === 'audiophile';
-  const target = transcodeTarget(song, maxBitRate, streamFormat, losslessOnly);
-  const isTranscoded = !isAudiophile && !localUri && !song.url && target.bitRate > 0;
 
   const srcCodec = (
     (isAudiophile && signalPath.sourceCodec && signalPath.sourceCodec !== 'Idle'
@@ -124,9 +109,6 @@ export function AudioSignalBar({
   const outRate = isAudiophile && signalPath.outputSampleRate > 0
     ? signalPath.outputSampleRate
     : srcRate;
-  const bitPerfectReal = isAudiophile && signalPath.bitPerfectActive;
-  const resampledOrTranscoded =
-    (isAudiophile && signalPath.resampled) || isTranscoded;
 
   let outLabel: string;
   if (playbackEngine === 'remote') {
@@ -139,6 +121,7 @@ export function AudioSignalBar({
 
   const codecPart = srcBits > 0 ? `${srcCodec} ${srcBits}-bit` : srcCodec;
   const ratePart = outRate > 0 ? fmtKhz(outRate) : '';
+  const summary = ratePart ? `${outLabel}   ${codecPart}   ${ratePart}` : `${outLabel}   ${codecPart}`;
 
   return (
     <Pressable
@@ -149,17 +132,7 @@ export function AudioSignalBar({
       style={({ pressed }) => [styles.container, pressed && { opacity: 0.72 }]}
     >
       <Text style={styles.text} numberOfLines={1} ellipsizeMode="tail">
-        <Text
-          style={[
-            styles.outText,
-            bitPerfectReal && styles.outBitPerfect,
-            resampledOrTranscoded && styles.outWarning,
-          ]}
-        >
-          {outLabel}
-        </Text>
-        <Text style={styles.fileText}>{`   ${codecPart}`}</Text>
-        {ratePart ? <Text style={styles.fileText}>{`   ${ratePart}`}</Text> : null}
+        {summary}
       </Text>
     </Pressable>
   );
@@ -260,21 +233,8 @@ const styles = themed((colors) => {
       textAlign: 'center',
       color: colors.textSecondary,
       fontSize: fontSize.xs,
-      fontVariant: ['tabular-nums'],
-    },
-    outText: {
-      color: colors.textSecondary,
-      fontWeight: '600',
-    },
-    outBitPerfect: {
-      color: isLight ? '#15803D' : '#4ADE80',
-    },
-    outWarning: {
-      color: isLight ? '#B45309' : '#FBBF24',
-    },
-    fileText: {
-      color: colors.textSecondary,
       fontWeight: '400',
+      fontVariant: ['tabular-nums'],
     },
     dacPill: {
       flexDirection: 'row',
