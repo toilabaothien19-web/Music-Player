@@ -49,6 +49,39 @@ export function resolveEffectiveVolumeTarget({
   return hwAvailable ? 'hardware_dac' : 'digital';
 }
 
+export interface ActiveUsbVolumeSignalPath {
+  hasHardwareVolume?: boolean;
+  volumeMappingMode?: string;
+}
+
+export interface ActiveUsbVolumeDac {
+  hasVolumeControl?: boolean;
+}
+
+/**
+ * Single source of truth for displaying the active USB Exclusive volume mode across
+ * `UsbVolumeHud`, `PlayerDacStatusPill`, `SignalPathSheet`, and `usb-exclusive.tsx`.
+ *
+ * Never trusts stale default `signalPath.volumeMappingMode === 'digital'` over an
+ * active hardware-capable DAC while `volumeControlMode` is `'auto'` or `'dac_hardware'`.
+ */
+export function resolveActiveUsbVolumeMode(
+  volumeControlMode: VolumeControlMode,
+  signalPath: ActiveUsbVolumeSignalPath | null | undefined,
+  connectedDac: ActiveUsbVolumeDac | null | undefined,
+): EffectiveVolumeTarget {
+  if (volumeControlMode === 'fixed_100') return 'fixed_100';
+  if (volumeControlMode === 'digital') return 'digital';
+  if (
+    volumeControlMode === 'dac_hardware' ||
+    (volumeControlMode === 'auto' &&
+      Boolean(signalPath?.hasHardwareVolume || connectedDac?.hasVolumeControl))
+  ) {
+    return 'hardware_dac';
+  }
+  return 'digital';
+}
+
 export interface MergeableDacInfo {
   vidPid: string;
   hasVolumeControl?: boolean;

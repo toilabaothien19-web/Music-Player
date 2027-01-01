@@ -199,6 +199,7 @@ fn classify_ureq_error(err: ureq::Error) -> PlaybackError {
     }
 }
 
+const HTTP_READ_BUFFER_BYTES: usize = 512 * 1024;
 const HTTP_READ_RETRY_DELAYS_MS: [u64; 3] = [150, 400, 900];
 
 fn is_retryable_read_error(kind: std::io::ErrorKind) -> bool {
@@ -291,7 +292,7 @@ impl HttpMediaSource {
 
         source.len = len;
         source.accept_ranges = accept_ranges;
-        source.body = Some(BufReader::with_capacity(64 * 1024, resp.into_reader()));
+        source.body = Some(BufReader::with_capacity(HTTP_READ_BUFFER_BYTES, resp.into_reader()));
         Ok(source)
     }
 
@@ -323,7 +324,7 @@ impl HttpMediaSource {
         if status == 206 {
             self.accept_ranges = true;
         }
-        self.body = Some(BufReader::with_capacity(64 * 1024, resp.into_reader()));
+        self.body = Some(BufReader::with_capacity(HTTP_READ_BUFFER_BYTES, resp.into_reader()));
         self.pos = offset;
         self.stream_pos = offset;
         Ok(())
@@ -981,7 +982,15 @@ pub fn spawn_decoder_thread(
     next_track: Arc<std::sync::Mutex<Option<OpenTrack>>>,
     crossfade_ms: Arc<std::sync::atomic::AtomicU64>,
     bit_perfect_flag: Arc<AtomicBool>,
+    decoder_finished: Arc<AtomicBool>,
 ) -> Result<thread::JoinHandle<()>, String> {
+    struct SetTrueOnDrop(Arc<AtomicBool>);
+    impl Drop for SetTrueOnDrop {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Release);
+        }
+    }
+
     fn chunk_frame_count(chunk: &DecodedChunk, channels: usize) -> u64 {
         let ch = channels.max(1);
         match chunk {
@@ -1023,6 +1032,7 @@ pub fn spawn_decoder_thread(
     thread::Builder::new()
         .name("audiophile-decoder".to_string())
         .spawn(move || {
+            let _finished_guard = SetTrueOnDrop(decoder_finished.clone());
             elevate_decoder_priority();
             let mut played_frames: u64 = 0;
             let mut fading_next: Option<OpenTrack> = None;
@@ -1363,6 +1373,7 @@ pub fn spawn_decoder_thread(
                             if stop_flag.load(Ordering::Relaxed) {
                                 return;
                             }
+                            decoder_finished.store(true, Ordering::Release);
                             let _ = push_blocking(
                                 &mut producer,
                                 &stop_flag,
@@ -1375,6 +1386,7 @@ pub fn spawn_decoder_thread(
                     }
                     Err(err) => {
                         log::error!("Decoder error: {err}");
+                        decoder_finished.store(true, Ordering::Release);
                         let code = if err.contains("NETWORK_TRUNCATED") {
                             "NETWORK_TRUNCATED"
                         } else {
@@ -1738,5 +1750,10 @@ mod tests {
         let frames_at_cue = (cue_ms * byte_frame_rate) / 1000;
         let roundtrip_ms = (frames_at_cue * 1000) / byte_frame_rate;
         assert_eq!(roundtrip_ms, cue_ms);
+    }
+
+    #[test]
+    fn http_read_buffer_is_512kb() {
+        assert_eq!(HTTP_READ_BUFFER_BYTES, 512 * 1024);
     }
 }

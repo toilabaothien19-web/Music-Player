@@ -16,7 +16,11 @@ import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { Dialog } from '@/components/Dialog';
 import Icon from '@/components/Icon';
 import { useT } from '@/i18n';
-import { dbToVolumePercent, volumePercentToDb } from '@/lib/audiophileVolume';
+import {
+  dbToVolumePercent,
+  resolveActiveUsbVolumeMode,
+  volumePercentToDb,
+} from '@/lib/audiophileVolume';
 import { useAudiophile } from '@/store/audiophile';
 import { fontSize, radius, spacing, themed } from '@/theme';
 
@@ -81,13 +85,11 @@ export function UsbVolumeHud({ inModal = false }: { inModal?: boolean }) {
   if (!visible || pendingLoudVolumeDb !== null) return null;
   if (!inModal && signalSheetVisibleCount > 0) return null;
 
-  const isHwMode =
-    volumeControlMode === 'dac_hardware' ||
-    (volumeControlMode === 'auto' && signalPath.hasHardwareVolume);
+  const resolvedMode = resolveActiveUsbVolumeMode(volumeControlMode, signalPath, connectedDac);
   const modeLabel =
-    volumeControlMode === 'fixed_100'
+    resolvedMode === 'fixed_100'
       ? t('Fixed 100%')
-      : isHwMode
+      : resolvedMode === 'hardware_dac'
         ? 'DAC HW'
         : t('Digital');
   const actualPct = dbToVolumePercent(hardwareVolumeDb);
