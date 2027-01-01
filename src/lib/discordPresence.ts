@@ -3,11 +3,11 @@
  * `DiscordPresence`, Android only). It talks to the Discord app on the phone,
  * so nothing here holds an account or a token; off by default.
  *
- * The cover never goes out as a server address with credentials in it: the
- * server's public link when it has one and Discord can reach it, otherwise the
- * Cover Art Archive when the album is tagged with MusicBrainz, otherwise the
- * album's artwork in the iTunes catalogue, otherwise none (Discord shows the
- * app's icon).
+ * The cover never goes out as a server address with credentials in it, and
+ * never as an address Discord's own servers cannot fetch (a Jellyfin box on
+ * the LAN, plain `http://`, `file://`). The server's public https link when
+ * it has one, otherwise the Cover Art Archive, otherwise iTunes, otherwise
+ * Deezer, otherwise none (Discord shows the app's icon).
  */
 import { requireOptionalNativeModule } from 'expo-modules-core';
 import { Platform } from 'react-native';
@@ -17,7 +17,14 @@ import { withDeadline } from '@/api/deadline';
 import { isManualOffline } from '@/api/netGate';
 import type { Song } from '@/api/subsonic';
 import { tg } from '@/i18n';
-import { isLanUrl } from '@/lib/serverUrls';
+import {
+  albumArtMatches,
+  artSearchAttempts,
+  isPrivateArtUrl,
+  planDiscordTimestamps,
+  type ArtQuery,
+  type DiscordClockState,
+} from '@/lib/discordRpc';
 import { useAuthStore } from '@/store/auth';
 import { currentSong, usePlayerStore } from '@/store/player';
 import { isIncognito } from '@/store/incognito';
@@ -63,9 +70,6 @@ export function watchDiscordStatus(fn: (s: DiscordStatus) => void): () => void {
   };
 }
 
-/** A position this far off what was sent is a seek, worth sending again. */
-const SEEK_SLACK_MS = 3000;
-
 const native =
   Platform.OS === 'android'
     ? requireOptionalNativeModule<{
@@ -95,37 +99,23 @@ export function discordInstalled(): boolean {
   }
 }
 
-/** Reachable from Discord's side: not a home network, not a tailnet. */
-function isPublicUrl(url: string): boolean {
-  if (isLanUrl(url)) return false;
-  const host = /^https?:\/\/([^/:?#]+)/i.exec(url)?.[1]?.toLowerCase();
-  if (!host || !host.includes('.')) return false;
-  if (host.endsWith('.ts.net')) return false;
-  return !/^100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\./.test(host);
-}
-
-/** The server's link, moved onto an address of the same server Discord can reach. */
+/** The server's link, moved onto an https address of the same server Discord can reach. */
 function publicServerArt(found: string): string | undefined {
-  if (isPublicUrl(found)) return found;
+  if (!isPrivateArtUrl(found)) return found;
   const a = useAuthStore.getState().auth;
-  const base = (a?.urls ?? (a ? [a.serverUrl] : [])).find(isPublicUrl);
+  const base = (a?.urls ?? (a ? [a.serverUrl] : [])).find((u) => !isPrivateArtUrl(u));
   if (!base) return undefined;
-  const origin = /^https?:\/\/[^/]+/i.exec(base)?.[0];
-  return origin ? found.replace(/^https?:\/\/[^/]+/i, origin) : undefined;
-}
-
-/** Lowercase, no "(Deluxe Edition)", "[Remastered]" or " - EP", letters and digits only. */
-function plain(s: string): string {
-  return s
-    .toLowerCase()
-    .replace(/\s+-\s+(single|ep)$/, '')
-    .replace(/[([{][^)\]}]*[)\]}]/g, ' ')
-    .replace(/[^\p{L}\p{N}]+/gu, ' ')
-    .trim();
+  const origin = /^https:\/\/[^/]+/i.exec(base)?.[0];
+  if (!origin) return undefined;
+  const moved = found.replace(/^https?:\/\/[^/]+/i, origin);
+  return isPrivateArtUrl(moved) ? undefined : moved;
 }
 
 /** The song waits for its cover to go up, so nobody is waited for longer. */
 const ART_MS = 8000;
+
+/** A miss is remembered briefly so a skip through the library does not re-ask. A hit stays. */
+const ART_MISS_TTL_MS = 5 * 60 * 1000;
 
 /** The front cover from MusicBrainz's archive, as the address it finally lands on. */
 async function coverArchiveArt(releaseId: string): Promise<string | undefined> {
@@ -134,64 +124,104 @@ async function coverArchiveArt(releaseId: string): Promise<string | undefined> {
       `https://coverartarchive.org/release/${encodeURIComponent(releaseId)}/front-250`,
       { method: 'HEAD', signal },
     );
-    return res.ok ? res.url : undefined;
+    return res.ok && res.url && !isPrivateArtUrl(res.url) ? res.url : undefined;
   });
 }
 
-/**
- * The album in the iTunes catalogue, only when it is the same artist and the
- * same album: the first hit alone is often someone else's record.
- */
-async function itunesArt(song: Song): Promise<string | undefined> {
-  const artist = plain(song.albumArtists?.[0]?.name ?? song.artist ?? '');
-  const album = plain(song.album ?? '');
-  if (!artist || !album) return undefined;
-  const json = await withDeadline(ART_MS, async (signal) => {
-    const res = await fetch(
-      `https://itunes.apple.com/search?entity=album&limit=10&term=${encodeURIComponent(`${artist} ${album}`)}`,
-      { signal },
-    );
-    // Too many questions in a minute is answered 403: asked again another time.
-    if (!res.ok) throw new Error(`itunes ${res.status}`);
-    return (await res.json()) as {
-      results?: { artistName?: string; collectionName?: string; artworkUrl100?: string }[];
-    };
-  });
-  const hit = json.results?.find((r) => {
-    const a = plain(r.artistName ?? '');
-    const c = plain(r.collectionName ?? '');
-    return !!a && (a === artist || a.includes(artist) || artist.includes(a)) && c === album;
-  });
-  return hit?.artworkUrl100?.replace('100x100bb', '300x300bb');
+interface CatalogHit {
+  artist?: string;
+  album?: string;
+  image?: string;
 }
 
-const artCache = new Map<string, string | null>();
+async function itunesHits(query: ArtQuery, signal: AbortSignal): Promise<CatalogHit[]> {
+  const res = await fetch(
+    `https://itunes.apple.com/search?entity=album&limit=10&term=${encodeURIComponent(query.term)}`,
+    { signal },
+  );
+  // Too many questions in a minute is answered 403: asked again another time.
+  if (!res.ok) throw new Error(`itunes ${res.status}`);
+  const json = (await res.json()) as {
+    results?: { artistName?: string; collectionName?: string; artworkUrl100?: string }[];
+  };
+  return (json.results ?? []).map((r) => ({
+    artist: r.artistName,
+    album: r.collectionName,
+    image: r.artworkUrl100?.replace('100x100bb', '300x300bb'),
+  }));
+}
+
+async function deezerHits(query: ArtQuery, signal: AbortSignal): Promise<CatalogHit[]> {
+  const res = await fetch(
+    `https://api.deezer.com/search/album?limit=10&q=${encodeURIComponent(query.term)}`,
+    { signal },
+  );
+  if (!res.ok) throw new Error(`deezer ${res.status}`);
+  const json = (await res.json()) as {
+    data?: { title?: string; cover_xl?: string; cover_big?: string; artist?: { name?: string } }[];
+  };
+  return (json.data ?? []).map((r) => ({
+    artist: r.artist?.name,
+    album: r.title,
+    image: r.cover_xl || r.cover_big,
+  }));
+}
+
+/** iTunes first, then Deezer. Each catalogue sees the raw name, then the stripped one. */
+async function catalogArt(artist: string, album: string): Promise<string | undefined> {
+  const attempts = artSearchAttempts(artist, album);
+  if (attempts.length === 0) return undefined;
+  const sources = [itunesHits, deezerHits];
+  for (const source of sources) {
+    for (const query of attempts) {
+      const hits = await withDeadline(ART_MS, (signal) => source(query, signal));
+      const hit = hits.find((row) => albumArtMatches(query, row) && !!row.image && !isPrivateArtUrl(row.image));
+      if (hit?.image) return hit.image;
+    }
+  }
+  return undefined;
+}
+
+const artCache = new Map<string, { url: string | null; at: number }>();
 
 /** Discord's limit for an image URL; a longer one is dropped, so the next source gets a go. */
 const MAX_IMAGE_URL = 300;
 
 function fits(url: string | undefined): string | undefined {
-  return url && url.length <= MAX_IMAGE_URL ? url : undefined;
+  return url && !isPrivateArtUrl(url) && url.length <= MAX_IMAGE_URL ? url : undefined;
+}
+
+function rememberArt(key: string, url: string | undefined, failed: boolean): void {
+  // One that did not answer may the next time: only a real no is remembered.
+  if (!url && failed) return;
+  artCache.set(key, { url: url ?? null, at: Date.now() });
 }
 
 async function coverFor(song: Song): Promise<string | undefined> {
   // A podcast's picture is the publisher's own, public already.
-  if (song.coverArt && /^https:\/\//i.test(song.coverArt)) return fits(song.coverArt);
+  if (song.coverArt && /^https:\/\//i.test(song.coverArt) && !isPrivateArtUrl(song.coverArt)) {
+    return fits(song.coverArt);
+  }
   const a = useAuthStore.getState().auth;
   // With the server: some number their albums, and two have a number 12.
   const key = song.albumId
     ? `${a?.serverUrl ?? ''}|${song.albumId}`
     : `${song.artist ?? ''}|${song.album ?? ''}`;
   const cached = artCache.get(key);
-  if (cached !== undefined) return cached ?? undefined;
+  if (cached) {
+    if (cached.url) return cached.url;
+    if (Date.now() - cached.at < ART_MISS_TTL_MS) return undefined;
+    artCache.delete(key);
+  }
   if (isManualOffline()) return undefined;
   let url: string | undefined;
-  // One that did not answer may the next time: only a real no is remembered.
   let failed = false;
   const missed = () => {
     failed = true;
     return undefined;
   };
+  const artist = song.albumArtists?.[0]?.name ?? song.artist ?? '';
+  const album = song.album ?? '';
   if (a && song.albumId && !song.podcastChannelId) {
     const found = await getPublicAlbumArt(a, song.albumId).catch(missed);
     url = fits(found?.url ? publicServerArt(found.url) : undefined);
@@ -199,28 +229,32 @@ async function coverFor(song: Song): Promise<string | undefined> {
       url = fits(await coverArchiveArt(found.musicBrainzId).catch(missed));
     }
   }
-  if (!url && !song.podcastChannelId) url = fits(await itunesArt(song).catch(missed));
-  if (url || !failed) artCache.set(key, url ?? null);
+  if (!url && !song.podcastChannelId && artist && album) {
+    url = fits(await catalogArt(artist, album).catch(missed));
+  }
+  rememberArt(key, url, failed);
   return url;
 }
 
 /**
  * Follows the player until the returned function is called. Sends on a new
- * song, on play and pause, and on a seek; the position ticking on is not news.
+ * song, on play and pause, and when the real position drifts from the clock
+ * Discord was given (seek, resume, HTTP prebuffer). The position ticking on
+ * in time with that clock is not news.
  */
 export function startDiscordPresence(): () => void {
   if (!discordPresenceSupported()) return () => {};
-  let sentKey: string | null = null;
-  let sentStart = 0;
+  let clock: DiscordClockState | null = null;
   let seq = 0;
   // The song on the profile, and the one waiting out the delay to replace it.
   let shownId: string | null = null;
   let waiting: { id: string; since: number } | null = null;
   let timer: ReturnType<typeof setTimeout> | null = null;
+  let flushTimer: ReturnType<typeof setTimeout> | null = null;
 
   const takeDown = () => {
-    if (sentKey !== null) {
-      sentKey = null;
+    if (clock !== null || shownId !== null) {
+      clock = null;
       shownId = null;
       seq++;
       native?.clear();
@@ -262,36 +296,60 @@ export function startDiscordPresence(): () => void {
       }
     }
     waiting = null;
-    const speed = st.speed || 1;
-    const start = Date.now() - (st.positionSec * 1000) / speed;
-    // Playing, a song is news when it changes or jumps. Paused it stands still,
-    // so only a change of song or of state is: `start` is worked out from the
-    // clock, which keeps moving while the position does not, and comparing it
-    // would send the same paused song again every few seconds.
-    const key = `${song.id}|${paused ? 'paused' : 'playing'}`;
-    if (sentKey === key && (paused || Math.abs(start - sentStart) < SEEK_SLACK_MS)) return;
-    sentKey = key;
-    sentStart = start;
+    const now = Date.now();
+    const durationMs = Math.max(0, (st.durationSec || song.duration || 0) * 1000);
+    const plan = planDiscordTimestamps({
+      nowMs: now,
+      trackId: song.id,
+      positionMs: Math.max(0, st.positionSec * 1000),
+      durationMs,
+      paused,
+      speed: st.speed || 1,
+      prev: clock,
+    });
+    if (!plan.send) {
+      if (plan.flushAtMs != null && !flushTimer) {
+        flushTimer = setTimeout(() => {
+          flushTimer = null;
+          update();
+        }, Math.max(0, plan.flushAtMs - Date.now()));
+      }
+      return;
+    }
+    if (flushTimer) {
+      clearTimeout(flushTimer);
+      flushTimer = null;
+    }
+    clock = plan.next;
     shownId = song.id;
     const mine = ++seq;
-    const durationSec = st.durationSec || song.duration || 0;
-    // Live radio has no end, and a sped-up track ends sooner than it says.
-    const timed = durationSec > 0 && !(song.url && !song.vod);
-    // Paused, there is no clock to show, but sending none does not stop one:
-    // Discord then counts on its own from when the status arrived, from zero
-    // and on and on (#395). A clock that ends where the song stopped holds
-    // still instead, since Discord never counts past the end.
-    const stamps = !timed
-      ? {}
-      : paused
-        ? { start: Math.round(start), end: Math.round(Math.max(start + 1000, Date.now())) }
-        : { start: Math.round(start), end: Math.round(start + (durationSec * 1000) / speed) };
-    // A clock standing still reads like one stuck, so a paused song says so,
-    // on the line under the title.
+    const decidedPos = plan.effectivePosMs;
+    const decidedPaused = paused;
+    const decidedSpeed = st.speed || 1;
+    // Paused, there is no clock. Sending an end of "now" filled the bar and
+    // read as the song already being over. The line under the title says it
+    // instead, and the timestamps are cleared.
     const artist = paused ? [song.artist, tg('Paused')].filter(Boolean).join(' · ') : song.artist;
     const cover = discordShowCover ? coverFor(song) : Promise.resolve(undefined);
     void cover.then((image) => {
       if (mine !== seq) return;
+      // The cover may have taken a few seconds. The bar starts when Discord
+      // actually receives it, from the position decided above — still 0 on a
+      // track change, never the previous song's leftover.
+      const sentAt = Date.now();
+      let start: number | undefined;
+      let end: number | undefined;
+      if (!decidedPaused && durationMs > 0) {
+        start = Math.round(sentAt - decidedPos / decidedSpeed);
+        end = Math.round(start + durationMs / decidedSpeed);
+        if (!(end > start)) {
+          start = undefined;
+          end = undefined;
+        }
+      }
+      if (clock && clock.trackId === song.id) {
+        clock = { ...clock, startMs: start ?? null, timed: start != null, paused: decidedPaused, sentAtMs: sentAt };
+      }
       native?.setActivity(DISCORD_APP_ID, {
         // What comes after "Listening to" on top of the profile card.
         name:
@@ -305,7 +363,7 @@ export function startDiscordPresence(): () => void {
         album: song.album,
         image,
         display: discordStatusDisplay,
-        ...stamps,
+        ...(start != null && end != null ? { start, end } : {}),
       });
     });
   };
@@ -320,7 +378,8 @@ export function startDiscordPresence(): () => void {
     unsubscribe();
     unsubscribeIncognito();
     if (timer) clearTimeout(timer);
+    if (flushTimer) clearTimeout(flushTimer);
     seq++;
-    if (sentKey !== null) native?.clear();
+    if (clock !== null) native?.clear();
   };
 }
