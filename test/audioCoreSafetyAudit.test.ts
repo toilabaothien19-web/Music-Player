@@ -639,7 +639,8 @@ test('PR 3 native, HUD, 6-stage SignalPathSheet, player pill, and usb-exclusive 
   assert.match(hwCtrl, /fun handleForegroundKeyEvent\(event: KeyEvent\): Boolean/);
   assert.match(hwCtrl, /FOREGROUND_REPEAT_MIN_MS = 70L/);
   assert.match(hwCtrl, /KeyEvent\.ACTION_DOWN ->/);
-  assert.match(hwCtrl, /KeyEvent\.ACTION_UP -> true/);
+  assert.match(hwCtrl, /downConsumedKeyCode/);
+  assert.match(hwCtrl, /KeyEvent\.ACTION_UP ->/);
   assert.match(hwCtrl, /VOLUME_CONTROL_ABSOLUTE,\s*100,/);
 
   const coreMod = readRepoFile(
@@ -682,4 +683,63 @@ test('PR 3 native, HUD, 6-stage SignalPathSheet, player pill, and usb-exclusive 
   assert.match(usbScreen, /t\('Confirm loud volume'\)/);
   assert.match(usbScreen, /const LOUD_VOLUME_THRESHOLDS: LoudVolumeThresholdPct\[\] = \[60, 70, 80, 90\];/);
   assert.match(usbScreen, /t\('Readback'\)/);
+});
+
+test('PR A Android Kotlin audio core safety contracts hold', () => {
+  const usbMgr = readRepoFile(
+    'modules/audiophile-core/android/src/main/java/expo/modules/audiophilecore/UsbDacManager.kt',
+  );
+  assert.match(usbMgr, /"attached_secondary"/);
+  assert.match(usbMgr, /"detached_secondary"/);
+  assert.match(usbMgr, /private val usbExecutor = Executors\.newSingleThreadExecutor/);
+  assert.match(usbMgr, /private val connectionLock = Any\(\)/);
+  assert.match(usbMgr, /private val permissionLock = Any\(\)/);
+  assert.match(usbMgr, /fun disconnect\(expectHalRebind: Boolean = false, skipServiceStop: Boolean = false\)/);
+
+  const dacStore = readRepoFile(
+    'modules/audiophile-core/android/src/main/java/expo/modules/audiophilecore/DacVolumeStore.kt',
+  );
+  assert.match(
+    dacStore,
+    /fun saveVolume\(vidPid: String, db: Float\)\s*\{\s*synchronized\(pendingLock\)\s*\{\s*if \(pendingVidPid\?\.equals\(vidPid, ignoreCase = true\) == true\)\s*\{\s*pendingVidPid = null\s*saveHandler\.removeCallbacks\(flushRunnable\)/,
+  );
+
+  const coreMod = readRepoFile(
+    'modules/audiophile-core/android/src/main/java/expo/modules/audiophilecore/AudiophileCoreModule.kt',
+  );
+  assert.match(coreMod, /private val volumeDispatchLock = Any\(\)/);
+  assert.match(coreMod, /NativeAudioCore\.nativeSetDuckGainDb\(/);
+  assert.match(
+    coreMod,
+    /if \(!audioFocusDucked\) \{\s*if \(isHardwareVolumeChannelActive\(\) && currentVolumeControlMode != "fixed_100"\)/,
+  );
+  assert.match(
+    coreMod,
+    /currentVolumeControlMode = normalizedMode\s*if \(normalizedMode == "fixed_100"\)\s*\{\s*clearAudioFocusDucking\(\)/,
+  );
+  assert.match(coreMod, /val nextSeq = latestPlaySeq\.incrementAndGet\(\)/);
+  assert.match(coreMod, /usbManager\?\.disconnect\(skipServiceStop = true\)/);
+  assert.match(coreMod, /volumeController\?\.onPlaybackChanged\(false, immediate = true\)/);
+
+  const svc = readRepoFile(
+    'modules/audiophile-core/android/src/main/java/expo/modules/audiophilecore/AudiophilePlaybackService.kt',
+  );
+  const onDestroyIdx = svc.indexOf('override fun onDestroy()');
+  const stoppedIdx = svc.indexOf('isServiceRunning = false', onDestroyIdx);
+  const removeCallbacksIdx = svc.indexOf('mainHandler.removeCallbacksAndMessages(null)', onDestroyIdx);
+  assert.ok(
+    onDestroyIdx > 0 && stoppedIdx > onDestroyIdx && removeCallbacksIdx > stoppedIdx,
+    'onDestroy must clear isServiceRunning before removing handler callbacks',
+  );
+  assert.match(svc, /fun noteProgress\([\s\S]*?if \(!isServiceRunning \|\| instance !== this\) return/);
+  assert.match(svc, /private fun handleAudioFocusChange\([\s\S]*?if \(!isServiceRunning \|\| instance !== this\) return/);
+  assert.match(svc, /override fun onPause\(\)[\s\S]*?NativeAudioCore\.nativePause\(\)/);
+  assert.match(svc, /override fun onStop\(\)[\s\S]*?NativeAudioCore\.nativeStop\(\)/);
+  assert.match(svc, /fun clearDuckFlag\(\)/);
+
+  const keepAlive = readRepoFile(
+    'modules/audiophile-core/android/src/main/java/expo/modules/audiophilecore/OneUiKeepAliveManager.kt',
+  );
+  assert.match(keepAlive, /val wantAdpf =\s*keepAliveEnabledFlag &&/);
+  assert.match(keepAlive, /catch \(_: Throwable\) \{\s*try \{\s*track\?\.release\(\)/);
 });

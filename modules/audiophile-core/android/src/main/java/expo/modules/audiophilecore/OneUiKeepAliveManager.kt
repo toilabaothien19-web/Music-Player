@@ -87,7 +87,8 @@ class OneUiKeepAliveManager(context: Context) {
 
   private fun reconcileLocked() {
     val wantAdpf =
-      Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE &&
+      keepAliveEnabledFlag &&
+        Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE &&
         currentIsUsb &&
         currentPlaying &&
         currentTid > 0
@@ -145,6 +146,7 @@ class OneUiKeepAliveManager(context: Context) {
   }
 
   private fun startSilentTrackLocked() {
+    var track: AudioTrack? = null
     try {
       val attrBuilder = AudioAttributes.Builder()
         .setUsage(AudioAttributes.USAGE_MEDIA)
@@ -161,7 +163,7 @@ class OneUiKeepAliveManager(context: Context) {
         .build()
 
       val bufferBytes = SILENT_FRAMES * 2 // 16-bit mono
-      val track = AudioTrack.Builder()
+      track = AudioTrack.Builder()
         .setAudioAttributes(attrs)
         .setAudioFormat(format)
         .setTransferMode(AudioTrack.MODE_STATIC)
@@ -187,6 +189,11 @@ class OneUiKeepAliveManager(context: Context) {
       silentTrack = track
       silentTrackActive = true
     } catch (_: Throwable) {
+      try {
+        track?.release()
+      } catch (_: Throwable) {
+        // ignore
+      }
       silentTrack = null
       silentTrackActive = false
     }

@@ -38,6 +38,7 @@ class AudiophileCoreModule : Module() {
     Thread(runnable, "audiophile-volume").apply { isDaemon = true }
   }
   private val volumeEpoch = AtomicLong(0)
+  private val volumeDispatchLock = Any()
   private data class PendingVolumeDispatch(val epoch: Long, val isHardware: Boolean, val db: Double)
   private val pendingVolumeDispatch = AtomicReference<PendingVolumeDispatch?>(null)
   private val latestPlaySeq = AtomicLong(0)
@@ -61,36 +62,43 @@ class AudiophileCoreModule : Module() {
   @Volatile
   private var duckedViaHardware: Boolean = false
 
-  private fun invalidateVolumeDispatchEpoch() {
+  private fun invalidateVolumeDispatchEpochLocked() {
     volumeEpoch.incrementAndGet()
     pendingVolumeDispatch.set(null)
   }
 
+  private fun invalidateVolumeDispatchEpoch() {
+    synchronized(volumeDispatchLock) {
+      invalidateVolumeDispatchEpochLocked()
+    }
+  }
+
   private fun dispatchVolumeToNativeAsync(isHardware: Boolean, db: Double) {
-    val epoch = volumeEpoch.get()
-    pendingVolumeDispatch.set(PendingVolumeDispatch(epoch, isHardware, db))
+    synchronized(volumeDispatchLock) {
+      val epoch = volumeEpoch.get()
+      pendingVolumeDispatch.set(PendingVolumeDispatch(epoch, isHardware, db))
+    }
     try {
       volumeExecutor.execute {
-        val task = pendingVolumeDispatch.getAndSet(null) ?: return@execute
-        if (volumeEpoch.get() != task.epoch || !NativeAudioCore.isLoaded) return@execute
-        try {
-          if (task.isHardware) {
-            val applied = if (audioFocusDucked && duckedViaHardware) {
-              (task.db.toFloat() - 12f).coerceIn(-127f, 0f)
+        synchronized(volumeDispatchLock) {
+          val task = pendingVolumeDispatch.getAndSet(null) ?: return@synchronized
+          if (volumeEpoch.get() != task.epoch || !NativeAudioCore.isLoaded) return@synchronized
+          try {
+            if (task.isHardware) {
+              if (currentVolumeControlMode == "fixed_100") return@synchronized
+              val applied = if (audioFocusDucked && duckedViaHardware) {
+                (task.db.toFloat() - 12f).coerceIn(-127f, 0f)
+              } else {
+                task.db.toFloat().coerceIn(-127f, 0f)
+              }
+              NativeAudioCore.nativeSetHardwareVolumeDb(applied)
             } else {
-              task.db.toFloat().coerceIn(-127f, 0f)
+              val applied = task.db.coerceIn(-96.0, 0.0)
+              NativeAudioCore.nativeSetDigitalVolumeDb(applied)
             }
-            NativeAudioCore.nativeSetHardwareVolumeDb(applied)
-          } else {
-            val applied = if (audioFocusDucked && !duckedViaHardware) {
-              (task.db - 12.0).coerceIn(-96.0, 0.0)
-            } else {
-              task.db.coerceIn(-96.0, 0.0)
-            }
-            NativeAudioCore.nativeSetDigitalVolumeDb(applied)
+          } catch (_: Throwable) {
+            // ignore if native core already torn down
           }
-        } catch (_: Throwable) {
-          // ignore if native core already torn down
         }
       }
     } catch (_: Throwable) {
@@ -111,37 +119,44 @@ class AudiophileCoreModule : Module() {
             currentDigitalVolumeDb < -0.05)))
 
   private fun resetDigitalVolumeForNonUsbRoute() {
-    invalidateVolumeDispatchEpoch()
-    currentDigitalVolumeDb = 0.0
-    if (NativeAudioCore.isLoaded) {
-      try {
-        NativeAudioCore.nativeSetDigitalVolumeDb(0.0)
-      } catch (_: Throwable) {
-        // ignore if native core already torn down
+    synchronized(volumeDispatchLock) {
+      invalidateVolumeDispatchEpochLocked()
+      currentDigitalVolumeDb = 0.0
+      if (NativeAudioCore.isLoaded) {
+        try {
+          NativeAudioCore.nativeSetDigitalVolumeDb(0.0)
+          NativeAudioCore.nativeSetDuckGainDb(0.0)
+        } catch (_: Throwable) {
+          // ignore if native core already torn down
+        }
       }
     }
   }
 
   private fun clearAudioFocusDucking() {
-    if (!audioFocusDucked) return
-    invalidateVolumeDispatchEpoch()
-    val wasHw = duckedViaHardware
-    audioFocusDucked = false
-    duckedViaHardware = false
-    if (NativeAudioCore.isLoaded) {
-      try {
-        val restoredDig = if (currentDigitalVolumeDb > -0.01) 0.0 else currentDigitalVolumeDb
-        currentDigitalVolumeDb = restoredDig
-        NativeAudioCore.nativeSetDigitalVolumeDb(restoredDig)
-        if (wasHw &&
-          usbManager?.isConnected() == true &&
-          currentVolumeControlMode != "fixed_100" &&
-          usbManager?.activeHasVolumeControl() == true
-        ) {
-          NativeAudioCore.nativeSetHardwareVolumeDb(currentHardwareVolumeDb)
+    synchronized(volumeDispatchLock) {
+      if (!audioFocusDucked) return
+      invalidateVolumeDispatchEpochLocked()
+      val wasHw = duckedViaHardware
+      audioFocusDucked = false
+      duckedViaHardware = false
+      AudiophilePlaybackService.clearDuckFlag()
+      if (NativeAudioCore.isLoaded) {
+        try {
+          NativeAudioCore.nativeSetDuckGainDb(0.0)
+          val restoredDig = if (currentDigitalVolumeDb > -0.01) 0.0 else currentDigitalVolumeDb
+          currentDigitalVolumeDb = restoredDig
+          NativeAudioCore.nativeSetDigitalVolumeDb(restoredDig)
+          if (wasHw &&
+            usbManager?.isConnected() == true &&
+            currentVolumeControlMode != "fixed_100" &&
+            usbManager?.activeHasVolumeControl() == true
+          ) {
+            NativeAudioCore.nativeSetHardwareVolumeDb(currentHardwareVolumeDb)
+          }
+        } catch (_: Throwable) {
+          // ignore if native core already torn down
         }
-      } catch (_: Throwable) {
-        // ignore if native core already torn down
       }
     }
   }
@@ -259,47 +274,54 @@ class AudiophileCoreModule : Module() {
           context = ctx,
           volumeStore = store,
           onApplyInitialVolume = { initialDb, hasVolCtrl, effectiveMode, _ ->
-            invalidateVolumeDispatchEpoch()
-            currentVolumeControlMode = effectiveMode
-            volumeController?.setVolumeControlMode(effectiveMode)
-            usbManager?.configureVolumeControlMode(effectiveMode)
-            when {
-              effectiveMode == "fixed_100" -> {
-                // Leave hardware volume untouched in fixed 100% mode; only ensure digital gain is 0 dB.
-                currentDigitalVolumeDb = 0.0
-                if (NativeAudioCore.isLoaded) {
-                  NativeAudioCore.nativeSwitchVolumeControlMode("fixed_100", 0.0)
-                }
-              }
-              effectiveMode == "digital" ||
-                ((effectiveMode == "auto" || effectiveMode == "dac_hardware") && !hasVolCtrl) -> {
-                val rawDig = initialDb.toDouble().coerceIn(-96.0, 0.0)
-                val clampedDig = if (rawDig > -0.01) 0.0 else rawDig
-                currentDigitalVolumeDb = clampedDig
-                currentHardwareVolumeDb = 0f
-                if (NativeAudioCore.isLoaded) {
-                  val appliedDig = if (audioFocusDucked && !duckedViaHardware) {
-                    (clampedDig - 12.0).coerceIn(-96.0, 0.0)
-                  } else {
-                    clampedDig
+            synchronized(volumeDispatchLock) {
+              invalidateVolumeDispatchEpochLocked()
+              currentVolumeControlMode = effectiveMode
+              volumeController?.setVolumeControlMode(effectiveMode)
+              usbManager?.configureVolumeControlMode(effectiveMode)
+              when {
+                effectiveMode == "fixed_100" -> {
+                  // Leave hardware volume untouched in fixed 100% mode; only ensure digital gain is 0 dB.
+                  currentDigitalVolumeDb = 0.0
+                  if (NativeAudioCore.isLoaded) {
+                    NativeAudioCore.nativeSetDuckGainDb(0.0)
+                    NativeAudioCore.nativeSwitchVolumeControlMode("fixed_100", 0.0)
                   }
-                  NativeAudioCore.nativeSwitchVolumeControlMode(effectiveMode, appliedDig)
                 }
-                volumeController?.syncCurrentDb(clampedDig.toFloat())
-              }
-              else -> {
-                val clampedHw = initialDb.coerceIn(-127f, 0f)
-                currentHardwareVolumeDb = clampedHw
-                currentDigitalVolumeDb = 0.0
-                if (NativeAudioCore.isLoaded) {
-                  val appliedHw = if (audioFocusDucked && duckedViaHardware) {
-                    (clampedHw - 12f).coerceIn(-127f, 0f)
-                  } else {
-                    clampedHw
+                effectiveMode == "digital" ||
+                  ((effectiveMode == "auto" || effectiveMode == "dac_hardware") && !hasVolCtrl) -> {
+                  val rawDig = initialDb.toDouble().coerceIn(-96.0, 0.0)
+                  val clampedDig = if (rawDig > -0.01) 0.0 else rawDig
+                  currentDigitalVolumeDb = clampedDig
+                  currentHardwareVolumeDb = 0f
+                  if (NativeAudioCore.isLoaded) {
+                    NativeAudioCore.nativeSwitchVolumeControlMode(effectiveMode, clampedDig)
+                    if (audioFocusDucked && !duckedViaHardware) {
+                      NativeAudioCore.nativeSetDuckGainDb(-12.0)
+                    } else if (audioFocusDucked) {
+                      duckedViaHardware = false
+                      NativeAudioCore.nativeSetDuckGainDb(-12.0)
+                    }
                   }
-                  NativeAudioCore.nativeSwitchVolumeControlMode(effectiveMode, appliedHw.toDouble())
+                  volumeController?.syncCurrentDb(clampedDig.toFloat())
                 }
-                volumeController?.syncCurrentDb(clampedHw)
+                else -> {
+                  val clampedHw = initialDb.coerceIn(-127f, 0f)
+                  currentHardwareVolumeDb = clampedHw
+                  currentDigitalVolumeDb = 0.0
+                  if (NativeAudioCore.isLoaded) {
+                    val appliedHw = if (audioFocusDucked && duckedViaHardware) {
+                      (clampedHw - 12f).coerceIn(-127f, 0f)
+                    } else {
+                      clampedHw
+                    }
+                    if (audioFocusDucked && duckedViaHardware) {
+                      NativeAudioCore.nativeSetDuckGainDb(0.0)
+                    }
+                    NativeAudioCore.nativeSwitchVolumeControlMode(effectiveMode, appliedHw.toDouble())
+                  }
+                  volumeController?.syncCurrentDb(clampedHw)
+                }
               }
             }
           },
@@ -311,13 +333,11 @@ class AudiophileCoreModule : Module() {
                 true,
                 if (effectiveMode == "fixed_100") null else initDb,
               )
-            } else {
+            } else if ((reason == "detached" || reason == "disconnected") && usbManager?.isConnected() != true) {
               invalidateVolumeDispatchEpoch()
               volumeStore?.flushPendingSave()
               clearAudioFocusDucking()
-              if (reason == "detached" || reason == "disconnected") {
-                resetDigitalVolumeForNonUsbRoute()
-              }
+              resetDigitalVolumeForNonUsbRoute()
               AudiophilePlaybackService.setVolumeProvider(null)
               volumeController?.onDacConnectionChanged(false, null)
               keepAliveManager?.onUsbDetached()
@@ -357,30 +377,31 @@ class AudiophileCoreModule : Module() {
         }
         AudiophilePlaybackService.onDuckStateChanged = { ducked ->
           if (ducked) {
-            when {
-              shouldDuckViaDigital() -> {
-                invalidateVolumeDispatchEpoch()
-                audioFocusDucked = true
-                duckedViaHardware = false
-                if (NativeAudioCore.isLoaded) {
-                  val duckDb = (currentDigitalVolumeDb - 12.0).coerceIn(-96.0, 0.0)
-                  NativeAudioCore.nativeSetDigitalVolumeDb(duckDb)
+            synchronized(volumeDispatchLock) {
+              when {
+                shouldDuckViaDigital() -> {
+                  invalidateVolumeDispatchEpochLocked()
+                  audioFocusDucked = true
+                  duckedViaHardware = false
+                  if (NativeAudioCore.isLoaded) {
+                    NativeAudioCore.nativeSetDuckGainDb(-12.0)
+                  }
+                  true
                 }
-                true
-              }
-              currentVolumeControlMode != "fixed_100" &&
-                usbManager?.isConnected() == true &&
-                usbManager?.activeHasVolumeControl() == true -> {
-                invalidateVolumeDispatchEpoch()
-                audioFocusDucked = true
-                duckedViaHardware = true
-                if (NativeAudioCore.isLoaded) {
-                  val duckDb = (currentHardwareVolumeDb - 12f).coerceIn(-127f, 0f)
-                  NativeAudioCore.nativeSetHardwareVolumeDb(duckDb)
+                currentVolumeControlMode != "fixed_100" &&
+                  usbManager?.isConnected() == true &&
+                  usbManager?.activeHasVolumeControl() == true -> {
+                  invalidateVolumeDispatchEpochLocked()
+                  audioFocusDucked = true
+                  duckedViaHardware = true
+                  if (NativeAudioCore.isLoaded) {
+                    val duckDb = (currentHardwareVolumeDb - 12f).coerceIn(-127f, 0f)
+                    NativeAudioCore.nativeSetHardwareVolumeDb(duckDb)
+                  }
+                  true
                 }
-                true
+                else -> false
               }
-              else -> false
             }
           } else {
             clearAudioFocusDucking()
@@ -388,6 +409,14 @@ class AudiophileCoreModule : Module() {
           }
         }
         AudiophilePlaybackService.onTaskRemovedCleanup = {
+          val nextSeq = latestPlaySeq.incrementAndGet()
+          if (NativeAudioCore.isLoaded) {
+            try {
+              NativeAudioCore.nativeNotePlaySeq(nextSeq)
+            } catch (_: Throwable) {
+              // ignore
+            }
+          }
           lastArtworkUrl = null
           clearAudioFocusDucking()
           AudiophilePlaybackService.setVolumeProvider(null)
@@ -397,7 +426,7 @@ class AudiophileCoreModule : Module() {
             // ignore
           }
           try {
-            volumeController?.onPlaybackChanged(false)
+            volumeController?.onPlaybackChanged(false, immediate = true)
           } catch (_: Throwable) {
             // ignore
           }
@@ -412,7 +441,7 @@ class AudiophileCoreModule : Module() {
             // ignore
           }
           try {
-            usbManager?.disconnect()
+            usbManager?.disconnect(skipServiceStop = true)
           } catch (_: Throwable) {
             // ignore
           }
@@ -453,21 +482,23 @@ class AudiophileCoreModule : Module() {
           if (!available &&
             (currentVolumeControlMode == "auto" || currentVolumeControlMode == "dac_hardware")
           ) {
-            if (currentDigitalVolumeDb >= -0.05 && currentHardwareVolumeDb < -0.05) {
-              val fallbackDig = currentHardwareVolumeDb.toDouble().coerceIn(-96.0, 0.0)
-              currentDigitalVolumeDb = if (fallbackDig > -0.01) 0.0 else fallbackDig
-              volumeController?.syncCurrentDb(currentDigitalVolumeDb.toFloat())
-            }
-            if (audioFocusDucked && duckedViaHardware) {
-              duckedViaHardware = false
-            }
-            if (NativeAudioCore.isLoaded) {
-              val appliedDig = if (audioFocusDucked && !duckedViaHardware) {
-                (currentDigitalVolumeDb - 12.0).coerceIn(-96.0, 0.0)
-              } else {
-                currentDigitalVolumeDb
+            synchronized(volumeDispatchLock) {
+              invalidateVolumeDispatchEpochLocked()
+              if (currentDigitalVolumeDb >= -0.05 && currentHardwareVolumeDb < -0.05) {
+                val fallbackDig = currentHardwareVolumeDb.toDouble().coerceIn(-96.0, 0.0)
+                currentDigitalVolumeDb = if (fallbackDig > -0.01) 0.0 else fallbackDig
+                volumeController?.syncCurrentDb(currentDigitalVolumeDb.toFloat())
               }
-              NativeAudioCore.nativeSetDigitalVolumeDb(appliedDig)
+              if (audioFocusDucked && duckedViaHardware) {
+                duckedViaHardware = false
+                if (NativeAudioCore.isLoaded) {
+                  NativeAudioCore.nativeSetDuckGainDb(-12.0)
+                }
+              }
+              if (NativeAudioCore.isLoaded) {
+                val appliedDig = currentDigitalVolumeDb
+                NativeAudioCore.nativeSetDigitalVolumeDb(appliedDig)
+              }
             }
             safeSendEvent(
               "onHardwareVolumeChange",
@@ -518,20 +549,22 @@ class AudiophileCoreModule : Module() {
         }
         NativeAudioCore.hardwareVolumeReadbackListener = { actualDb, locked ->
           if (!audioFocusDucked) {
-            val raw = actualDb.coerceIn(-127f, 0f)
-            val snapped = if (raw > -0.01f) 0f else raw
-            currentHardwareVolumeDb = snapped
-            volumeController?.syncCurrentDb(snapped)
-            safeSendEvent(
-              "onHardwareVolumeChange",
-              mapOf(
-                "volumeDb" to snapped.toDouble(),
-                "isHardware" to true,
-                "source" to "readback",
-                "hwVolumeLocked" to locked,
-                "readbackDb" to snapped.toDouble(),
-              ),
-            )
+            if (isHardwareVolumeChannelActive() && currentVolumeControlMode != "fixed_100") {
+              val raw = actualDb.coerceIn(-127f, 0f)
+              val snapped = if (raw > -0.01f) 0f else raw
+              currentHardwareVolumeDb = snapped
+              volumeController?.syncCurrentDb(snapped)
+              safeSendEvent(
+                "onHardwareVolumeChange",
+                mapOf(
+                  "volumeDb" to snapped.toDouble(),
+                  "isHardware" to true,
+                  "source" to "readback",
+                  "hwVolumeLocked" to locked,
+                  "readbackDb" to snapped.toDouble(),
+                ),
+              )
+            }
           }
         }
       } catch (_: Throwable) {
@@ -802,7 +835,7 @@ class AudiophileCoreModule : Module() {
 
     Function("pause") {
       clearAudioFocusDucking()
-      volumeController?.onPlaybackChanged(false)
+      volumeController?.onPlaybackChanged(false, immediate = true)
       AudiophilePlaybackService.setVolumeProvider(null)
       if (NativeAudioCore.isLoaded) {
         NativeAudioCore.nativePause()
@@ -844,47 +877,46 @@ class AudiophileCoreModule : Module() {
     }
 
     Function("setHardwareVolume") { db: Double ->
-      invalidateVolumeDispatchEpoch()
-      if (currentVolumeControlMode == "fixed_100") {
-        // Never send SET_CUR in fixed_100 mode so the DAC's physical level stays untouched.
-        return@Function
-      }
-      val clamped = db.toFloat().coerceIn(-127f, 0f)
-      currentHardwareVolumeDb = clamped
-      if (isHardwareVolumeChannelActive()) {
-        volumeController?.syncCurrentDb(clamped)
-        usbManager?.activeVidPid()?.let { vidPid ->
-          volumeStore?.saveVolumeDebounced(vidPid, clamped)
+      synchronized(volumeDispatchLock) {
+        invalidateVolumeDispatchEpochLocked()
+        if (currentVolumeControlMode == "fixed_100") {
+          // Never send SET_CUR in fixed_100 mode so the DAC's physical level stays untouched.
+          return@Function
         }
-      }
-      if (NativeAudioCore.isLoaded) {
-        val applied = if (audioFocusDucked && duckedViaHardware) {
-          (clamped - 12f).coerceIn(-127f, 0f)
-        } else {
-          clamped
+        val clamped = db.toFloat().coerceIn(-127f, 0f)
+        currentHardwareVolumeDb = clamped
+        if (isHardwareVolumeChannelActive()) {
+          volumeController?.syncCurrentDb(clamped)
+          usbManager?.activeVidPid()?.let { vidPid ->
+            volumeStore?.saveVolumeDebounced(vidPid, clamped)
+          }
         }
-        NativeAudioCore.nativeSetHardwareVolumeDb(applied)
+        if (NativeAudioCore.isLoaded) {
+          val applied = if (audioFocusDucked && duckedViaHardware) {
+            (clamped - 12f).coerceIn(-127f, 0f)
+          } else {
+            clamped
+          }
+          NativeAudioCore.nativeSetHardwareVolumeDb(applied)
+        }
       }
     }
 
     Function("setDigitalVolume") { db: Double ->
-      invalidateVolumeDispatchEpoch()
-      val rawClamped = db.coerceIn(-96.0, 0.0)
-      val clamped = if (rawClamped > -0.01) 0.0 else rawClamped
-      currentDigitalVolumeDb = clamped
-      if (!isHardwareVolumeChannelActive() && currentVolumeControlMode != "fixed_100") {
-        volumeController?.syncCurrentDb(clamped.toFloat())
-        usbManager?.activeVidPid()?.let { vidPid ->
-          volumeStore?.saveVolumeDebounced(vidPid, clamped.toFloat())
+      synchronized(volumeDispatchLock) {
+        invalidateVolumeDispatchEpochLocked()
+        val rawClamped = db.coerceIn(-96.0, 0.0)
+        val clamped = if (rawClamped > -0.01) 0.0 else rawClamped
+        currentDigitalVolumeDb = clamped
+        if (!isHardwareVolumeChannelActive() && currentVolumeControlMode != "fixed_100") {
+          volumeController?.syncCurrentDb(clamped.toFloat())
+          usbManager?.activeVidPid()?.let { vidPid ->
+            volumeStore?.saveVolumeDebounced(vidPid, clamped.toFloat())
+          }
         }
-      }
-      if (NativeAudioCore.isLoaded) {
-        val applied = if (audioFocusDucked && !duckedViaHardware) {
-          (clamped - 12.0).coerceIn(-96.0, 0.0)
-        } else {
-          clamped
+        if (NativeAudioCore.isLoaded) {
+          NativeAudioCore.nativeSetDigitalVolumeDb(clamped)
         }
-        NativeAudioCore.nativeSetDigitalVolumeDb(applied)
       }
     }
 
@@ -1021,99 +1053,103 @@ class AudiophileCoreModule : Module() {
     }
 
     Function("switchVolumeControlMode") { mode: String, targetDb: Double ->
-      invalidateVolumeDispatchEpoch()
-      val normalizedMode = when (mode) {
-        "dac_hardware", "digital", "fixed_100" -> mode
-        else -> "auto"
-      }
-      val rawClamped = targetDb.coerceIn(-96.0, 0.0)
-      val snapped = if (rawClamped > -0.01) 0.0 else rawClamped
-
-      usbManager?.activeVidPid()?.let { vidPid ->
-        volumeStore?.saveVolumeControlMode(vidPid, normalizedMode)
-      }
-
-      if (normalizedMode == "fixed_100") {
-        clearAudioFocusDucking()
-      }
-
-      currentVolumeControlMode = normalizedMode
-      volumeController?.setVolumeControlMode(normalizedMode)
-      usbManager?.configureVolumeControlMode(normalizedMode)
-
-      if (usbManager?.isConnected() != true ||
-        (currentOutputMode != "usb_exclusive" && currentOutputMode != "auto")
-      ) {
-        currentDigitalVolumeDb = 0.0
-        if (NativeAudioCore.isLoaded) {
-          NativeAudioCore.nativeSwitchVolumeControlMode(normalizedMode, 0.0)
+      synchronized(volumeDispatchLock) {
+        invalidateVolumeDispatchEpochLocked()
+        val normalizedMode = when (mode) {
+          "dac_hardware", "digital", "fixed_100" -> mode
+          else -> "auto"
         }
-        return@Function mapOf(
-          "mode" to normalizedMode,
-          "appliedDb" to 0.0,
-          "isHardware" to false,
-        )
-      }
+        val rawClamped = targetDb.coerceIn(-96.0, 0.0)
+        val snapped = if (rawClamped > -0.01) 0.0 else rawClamped
 
-      if (normalizedMode == "fixed_100") {
-        currentDigitalVolumeDb = 0.0
-        if (NativeAudioCore.isLoaded) {
-          NativeAudioCore.nativeSwitchVolumeControlMode("fixed_100", 0.0)
-        }
-        return@Function mapOf(
-          "mode" to "fixed_100",
-          "appliedDb" to 0.0,
-          "isHardware" to false,
-        )
-      }
-
-      val useHw = isHardwareVolumeChannelActive()
-      if (useHw) {
-        val clampedHw = snapped.toFloat().coerceIn(-127f, 0f)
-        currentHardwareVolumeDb = clampedHw
-        currentDigitalVolumeDb = 0.0
-        if (audioFocusDucked) {
-          duckedViaHardware = true
-        }
-        val applied = if (audioFocusDucked && duckedViaHardware) {
-          (clampedHw - 12f).coerceIn(-127f, 0f).toDouble()
-        } else {
-          clampedHw.toDouble()
-        }
-        if (NativeAudioCore.isLoaded) {
-          NativeAudioCore.nativeSwitchVolumeControlMode(normalizedMode, applied)
-        }
-        volumeController?.syncCurrentDb(clampedHw)
         usbManager?.activeVidPid()?.let { vidPid ->
-          volumeStore?.saveVolume(vidPid, clampedHw)
+          volumeStore?.saveVolumeControlMode(vidPid, normalizedMode)
         }
-        mapOf(
-          "mode" to normalizedMode,
-          "appliedDb" to clampedHw.toDouble(),
-          "isHardware" to true,
-        )
-      } else {
-        currentDigitalVolumeDb = snapped
-        if (audioFocusDucked) {
-          duckedViaHardware = false
+
+        currentVolumeControlMode = normalizedMode
+        if (normalizedMode == "fixed_100") {
+          clearAudioFocusDucking()
         }
-        val applied = if (audioFocusDucked && !duckedViaHardware) {
-          (snapped - 12.0).coerceIn(-96.0, 0.0)
+
+        volumeController?.setVolumeControlMode(normalizedMode)
+        usbManager?.configureVolumeControlMode(normalizedMode)
+
+        if (usbManager?.isConnected() != true ||
+          (currentOutputMode != "usb_exclusive" && currentOutputMode != "auto")
+        ) {
+          currentDigitalVolumeDb = 0.0
+          if (NativeAudioCore.isLoaded) {
+            NativeAudioCore.nativeSwitchVolumeControlMode(normalizedMode, 0.0)
+          }
+          return@Function mapOf(
+            "mode" to normalizedMode,
+            "appliedDb" to 0.0,
+            "isHardware" to false,
+          )
+        }
+
+        if (normalizedMode == "fixed_100") {
+          currentDigitalVolumeDb = 0.0
+          if (NativeAudioCore.isLoaded) {
+            NativeAudioCore.nativeSwitchVolumeControlMode("fixed_100", 0.0)
+          }
+          return@Function mapOf(
+            "mode" to "fixed_100",
+            "appliedDb" to 0.0,
+            "isHardware" to false,
+          )
+        }
+
+        val useHw = isHardwareVolumeChannelActive()
+        if (useHw) {
+          val clampedHw = snapped.toFloat().coerceIn(-127f, 0f)
+          currentHardwareVolumeDb = clampedHw
+          currentDigitalVolumeDb = 0.0
+          if (audioFocusDucked) {
+            duckedViaHardware = true
+            if (NativeAudioCore.isLoaded) {
+              NativeAudioCore.nativeSetDuckGainDb(0.0)
+            }
+          }
+          val applied = if (audioFocusDucked && duckedViaHardware) {
+            (clampedHw - 12f).coerceIn(-127f, 0f).toDouble()
+          } else {
+            clampedHw.toDouble()
+          }
+          if (NativeAudioCore.isLoaded) {
+            NativeAudioCore.nativeSwitchVolumeControlMode(normalizedMode, applied)
+          }
+          volumeController?.syncCurrentDb(clampedHw)
+          usbManager?.activeVidPid()?.let { vidPid ->
+            volumeStore?.saveVolume(vidPid, clampedHw)
+          }
+          mapOf(
+            "mode" to normalizedMode,
+            "appliedDb" to clampedHw.toDouble(),
+            "isHardware" to true,
+          )
         } else {
-          snapped
+          currentDigitalVolumeDb = snapped
+          currentHardwareVolumeDb = 0f
+          if (audioFocusDucked) {
+            duckedViaHardware = false
+            if (NativeAudioCore.isLoaded) {
+              NativeAudioCore.nativeSetDuckGainDb(-12.0)
+            }
+          }
+          if (NativeAudioCore.isLoaded) {
+            NativeAudioCore.nativeSwitchVolumeControlMode(normalizedMode, snapped)
+          }
+          volumeController?.syncCurrentDb(snapped.toFloat())
+          usbManager?.activeVidPid()?.let { vidPid ->
+            volumeStore?.saveVolume(vidPid, snapped.toFloat())
+          }
+          mapOf(
+            "mode" to normalizedMode,
+            "appliedDb" to snapped,
+            "isHardware" to false,
+          )
         }
-        if (NativeAudioCore.isLoaded) {
-          NativeAudioCore.nativeSwitchVolumeControlMode(normalizedMode, applied)
-        }
-        volumeController?.syncCurrentDb(snapped.toFloat())
-        usbManager?.activeVidPid()?.let { vidPid ->
-          volumeStore?.saveVolume(vidPid, snapped.toFloat())
-        }
-        mapOf(
-          "mode" to normalizedMode,
-          "appliedDb" to snapped,
-          "isHardware" to false,
-        )
       }
     }
 
@@ -1126,10 +1162,11 @@ class AudiophileCoreModule : Module() {
       delayedUsbLink: Boolean,
       smoothVolumeHandoff: Boolean,
       volumeControlMode: String ->
-      if (currentVolumeControlMode != volumeControlMode && volumeControlMode == "fixed_100") {
+      val prevMode = currentVolumeControlMode
+      currentVolumeControlMode = volumeControlMode
+      if (prevMode != volumeControlMode && volumeControlMode == "fixed_100") {
         clearAudioFocusDucking()
       }
-      currentVolumeControlMode = volumeControlMode
       volumeController?.setVolumeControlMode(volumeControlMode)
       usbManager?.configureVolumeControlMode(volumeControlMode)
       if (volumeControlMode != "fixed_100") {

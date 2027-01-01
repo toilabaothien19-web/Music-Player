@@ -387,6 +387,7 @@ fn all_dsp_enabled_but_bit_perfect() -> DspConfig {
         replay_gain_db: -4.5,
         replay_gain_preamp_db: 1.5,
         digital_volume_db: -6.0,
+        duck_gain_db: 0.0,
         digital_headroom_db: -3.0,
         tpdf_dither_enabled: true,
         output_bit_depth: 16,

@@ -257,6 +257,7 @@ object NativeAudioCore {
   @JvmStatic external fun nativeSetChannelBalance(balance: Double)
   @JvmStatic external fun nativeSetTargetSampleRate(sampleRate: Int)
   @JvmStatic external fun nativeSetDigitalVolumeDb(db: Double)
+  @JvmStatic external fun nativeSetDuckGainDb(db: Double)
   @JvmStatic external fun nativeSetCrossfeed(enabled: Boolean, preset: String, cutoffHz: Double, feedDb: Double)
   @JvmStatic external fun nativeSetConvolver(enabled: Boolean, irPath: String, irName: String)
   @JvmStatic external fun nativeSetSkipSilence(enabled: Boolean, thresholdDb: Double, minMs: Int)

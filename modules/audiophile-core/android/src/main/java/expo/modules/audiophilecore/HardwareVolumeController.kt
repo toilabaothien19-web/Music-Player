@@ -37,6 +37,9 @@ class HardwareVolumeController(
   private var lastForegroundKeyMs: Long = 0L
 
   @Volatile
+  private var downConsumedKeyCode: Int = 0
+
+  @Volatile
   var enabled: Boolean = true
 
   @Volatile
@@ -345,6 +348,7 @@ class HardwareVolumeController(
     if (activeInstance === this) {
       activeInstance = null
     }
+    downConsumedKeyCode = 0
     cancelPendingDeactivate()
     mainHandler.post {
       cancelPendingDeactivate()
@@ -387,11 +391,15 @@ class HardwareVolumeController(
         return false
       }
       val ctrl = activeInstance ?: return false
-      if (!ctrl.shouldIntercept()) {
-        return false
-      }
       return when (event.action) {
         KeyEvent.ACTION_DOWN -> {
+          if (!ctrl.shouldIntercept()) {
+            if (event.repeatCount == 0 && ctrl.downConsumedKeyCode == event.keyCode) {
+              ctrl.downConsumedKeyCode = 0
+            }
+            return false
+          }
+          ctrl.downConsumedKeyCode = event.keyCode
           val now = SystemClock.uptimeMillis()
           if (event.repeatCount > 0 && now - ctrl.lastForegroundKeyMs < FOREGROUND_REPEAT_MIN_MS) {
             return true
@@ -401,7 +409,14 @@ class HardwareVolumeController(
           ctrl.adjust(dir, SOURCE_FOREGROUND_KEY)
           true
         }
-        KeyEvent.ACTION_UP -> true
+        KeyEvent.ACTION_UP -> {
+          if (ctrl.downConsumedKeyCode == event.keyCode) {
+            ctrl.downConsumedKeyCode = 0
+            true
+          } else {
+            false
+          }
+        }
         else -> false
       }
     }
