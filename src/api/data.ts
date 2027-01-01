@@ -22,6 +22,7 @@ import {
 } from '@/store/libraries';
 import { chainedPages } from '@/lib/chainedPages';
 import { byArtistSortName } from '@/lib/librarySort';
+import { shouldBypassLocalCoverForHires } from '@/lib/coverSize';
 import { hashKey } from '@/lib/localLibrary';
 import { canEditTracks, indicesToRemove, missingFrom, needsFetch, presentIn, withHidden } from '@/lib/playlistMembership';
 import { bump } from '@/lib/perfLog';
@@ -283,8 +284,11 @@ export function coverArtUrl(id: string | undefined, _size?: number, serverKey?: 
   // If the album art is downloaded (album/artist on disk), use it even
   // when in server mode: it works offline and doesn't use data, just
   // like audio plays from the downloaded file.
+  const hasServer = !isOffline() && Boolean(useAuthStore.getState().auth);
   const local = Local.coverUrl(id);
-  if (local) return local;
+  if (local && !shouldBypassLocalCoverForHires(id, local, _size, !hasServer)) {
+    return local;
+  }
   // Offline: whatever is already on the phone, and nothing fetched. Handing
   // back the server's URL is what made offline mode fetch the covers of albums
   // it could not even play, one by one (#89): a URL given to the image loader

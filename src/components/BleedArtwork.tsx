@@ -22,8 +22,8 @@ export function BleedFades({ height, color, topColor }: { height: number; color:
 }
 
 /** A single artwork surface; callers choose its frame, colour and animation owner. */
-export function BleedArtwork({ uri, width, height, coverHeight = height, color, topColor, contentFit = 'contain', autoplay = true, video, onAnimatedDetected }: {
-  uri?: string; width: number; height: number; color: string;
+export function BleedArtwork({ uri, placeholderUri, width, height, coverHeight = height, color, topColor, contentFit = 'contain', autoplay = true, video, onAnimatedDetected }: {
+  uri?: string; placeholderUri?: string; width: number; height: number; color: string;
   /** The picture's own height, when the frame shows less of it: the rest is cut at the bottom. */
   coverHeight?: number; topColor?: string; contentFit?: 'contain' | 'cover';
   video?: string | null; autoplay?: boolean; onAnimatedDetected?: (uri: string, animated: boolean) => void;
@@ -31,7 +31,7 @@ export function BleedArtwork({ uri, width, height, coverHeight = height, color, 
   const motionAllowed = useArtworkAnimationAllowed();
   return (
     <View pointerEvents="none" style={{ width, height, overflow: 'hidden' }}>
-      <Cover uri={uri} size={width} contentFit={contentFit} autoplay={autoplay && motionAllowed && !video}
+      <Cover uri={uri} placeholderUri={placeholderUri} size={width} contentFit={contentFit} autoplay={autoplay && motionAllowed && !video}
         onAnimatedDetected={onAnimatedDetected} style={{ height: coverHeight, borderRadius: 0, borderWidth: 0 }} />
       {video ? <AnimatedArtworkBackground key={video} square={video} fallbackUri={uri} frame={{ width, height: coverHeight }} /> : null}
       <BleedFades height={height} color={color} topColor={topColor} />

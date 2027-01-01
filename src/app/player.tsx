@@ -14,6 +14,7 @@ import { useEffect, useLayoutEffect, useMemo, useReducer, useRef, useState } fro
 import {
   ActivityIndicator,
   AppState,
+  PixelRatio,
   Platform,
   Pressable,
   StyleSheet,
@@ -37,6 +38,7 @@ import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { scheduleOnRN } from 'react-native-worklets';
 
 import { CACHED_COVER, COVER, canGoIntoPlaylist, songCoverUrl, star, unstar, type Song } from '@/api/data';
+import { playerCoverPixelSize } from '@/lib/coverSize';
 import { episodeHeart, heartedSong, togglePodcastHeart } from '@/api/podcasts';
 import { ArtistPlayerCard } from '@/components/ArtistPlayerCard';
 import { CreditsPlayerCard, hasSongCredits } from '@/components/CreditsPlayerCard';
@@ -493,24 +495,31 @@ export default function PlayerScreen() {
   // local index by album (offline). Base64 is no longer stored per song.
   // A radio has no album, but the station may carry its own image (the server
   // holds it, so it's the same one every client shows).
+  const { width: screenW, height: screenH, landscape } = useScreenSize();
   const playerFullBleed = useSettings((s) => s.playerFullBleed);
   const motionMode = useSettings((s) => s.animatedArtworkMode);
   // Off, the player costs what it always did: the size `warmArtwork` already
   // loaded, and no edge sampling.
   const mayBleed = playerFullBleed || motionMode === 'fullBleed';
+  const playerCoverSize = playerCoverPixelSize(
+    Math.max(screenW - spacing.xl * 2, 320),
+    PixelRatio.get(),
+  );
   const coverOf = (s?: Song | null) =>
-    s ? songCoverUrl(s, mayBleed ? COVER.full : COVER.card) : undefined;
+    s ? songCoverUrl(s, playerCoverSize) : undefined;
+  const thumbCoverOf = (s?: Song | null) =>
+    s ? songCoverUrl(s, COVER.card) : undefined;
   const cover = coverOf(song);
+  const thumbCover = thumbCoverOf(song);
   // Spotify-style background: gradient from the cover's dominant color
   // (toggle in Settings → Theme). The color transitions smoothly on song
   // change: a flat color is animated and the gradient toward the background is
   // a fixed overlay (same look as animating the gradient, which can't be done).
-  const { width: screenW, height: screenH, landscape } = useScreenSize();
   const background = useSettings((s) => s.playerBackground);
   const colorBackground = background === 'color';
   const [headerHeight, setHeaderHeight] = useState(64);
-  const bottomEdge = useArtworkEdgeColor(mayBleed ? cover : undefined);
-  const topEdge = useArtworkEdgeColor(mayBleed ? cover : undefined, 'top', true);
+  const bottomEdge = useArtworkEdgeColor(mayBleed ? thumbCover : undefined);
+  const topEdge = useArtworkEdgeColor(mayBleed ? thumbCover : undefined, 'top', true);
   const motionAllowed = useArtworkAnimationAllowed();
   // An animated cover (GIF, animated WebP, APNG) can take the whole screen
   // instead of playing inside the square, with a still copy of itself next to
@@ -557,7 +566,7 @@ export default function PlayerScreen() {
   // than the fade is long, and handing them over as they come is what made the
   // background jump back to the cover you started from.
   const backdropSource = useSettledSource(
-    background === 'cover' ? cover : undefined,
+    background === 'cover' ? thumbCover : undefined,
     BACKDROP_FADE,
   );
   const backdrop = useRedrawOnReturn(backdropRef, backdropSource.shown);
@@ -568,7 +577,7 @@ export default function PlayerScreen() {
   // And under the blurred cover: it paints the frames before the picture has
   // decoded, so the screen opens on the cover's colour rather than on grey.
   const coverTint = useDominantColor(
-    colorBackground || background === 'cover' || isAnimatedCover || !!animatedVideoBackground ? cover : undefined,
+    colorBackground || background === 'cover' || isAnimatedCover || !!animatedVideoBackground ? thumbCover : undefined,
   );
   const lightMode = useThemeMode() === 'light';
   // A station with no logo: the color of its drawing.
@@ -790,7 +799,9 @@ export default function PlayerScreen() {
   });
   const prevCover = coverOf(prevSong);
   const nextCover = coverOf(nextSong);
-  useWarmArtworkEdges(mayBleed ? nextCover : undefined);
+  const prevThumbCover = thumbCoverOf(prevSong);
+  const nextThumbCover = thumbCoverOf(nextSong);
+  useWarmArtworkEdges(mayBleed ? nextThumbCover : undefined);
   /**
    * Net committed advances of the carousel: integer mirror of `-offset/W` at
    * rest. It is kept twice on purpose. `spins` is React's, because it decides
@@ -1356,10 +1367,10 @@ export default function PlayerScreen() {
             {/* The next cover, decoded before its turn as the carousel does, so
                 a skip does not go through an empty frame. */}
             {nextCover && nextCover !== cover ? (
-              <Cover uri={nextCover} size={screenW} contentFit={fitCoverArt ? 'contain' : 'cover'} transition={0} autoplay={false}
+              <Cover uri={nextCover} placeholderUri={nextThumbCover} size={screenW} contentFit={fitCoverArt ? 'contain' : 'cover'} transition={0} autoplay={false}
                 style={styles.nextBleed} />
             ) : null}
-            <BleedArtwork uri={cover} width={screenW} coverHeight={screenW} color={bottomEdge}
+            <BleedArtwork uri={cover} placeholderUri={thumbCover} width={screenW} coverHeight={screenW} color={bottomEdge}
               // On a short screen the title starts before the picture ends.
               height={coverBoxH > 0 ? Math.min(screenW, coverBoxH) : screenW}
               topColor={topEdge} contentFit={fitCoverArt ? 'contain' : 'cover'} video={animatedVideoBackground} autoplay={animatedCovers} onAnimatedDetected={onCoverLoad} />
@@ -1604,6 +1615,7 @@ export default function PlayerScreen() {
                   const rel = paneRel(k);
                   const paneSong = rel === 0 ? song : rel === 1 ? nextSong : prevSong;
                   const paneCover = rel === 0 ? cover : rel === 1 ? nextCover : prevCover;
+                  const paneThumb = rel === 0 ? thumbCover : rel === 1 ? nextThumbCover : prevThumbCover;
                   return (
                     <Animated.View key={k} style={[styles.coverPane, paneStyle]}>
                       {/* With lyrics in place the cover is hidden: the lyrics
@@ -1617,6 +1629,7 @@ export default function PlayerScreen() {
                           picture={(size) => (
                             <Cover
                               uri={paneCover}
+                              placeholderUri={paneThumb}
                               size={size}
                               style={styles.squareCover}
                               contentFit={fitCoverArt ? 'contain' : 'cover'}
@@ -1630,13 +1643,14 @@ export default function PlayerScreen() {
                           playing={isPlaying || !coverStyleMotion}
                           spinning={rel === 0 && isPlaying && motionAllowed && coverStyleMotion}
                           id={paneSong.id}
-                          tintUri={paneCover}
+                          tintUri={paneThumb}
                           progress={rel === 0 ? undefined : 0}
                         />
                       ) : paneSong && !inlineLyrics ? (
                         <>
                         <Cover
                           uri={paneCover}
+                          placeholderUri={paneThumb}
                           size={coverSize}
                           contentFit={fitCoverArt ? 'contain' : 'cover'}
                           transition={0}
@@ -1730,7 +1744,7 @@ export default function PlayerScreen() {
               (fullBleed && !landscape)) &&
             cover ? (
               <Cover
-                uri={cover}
+                uri={thumbCover ?? cover}
                 size={MINI_COVER}
                 contentFit={fitCoverArt ? 'contain' : 'cover'}
                 transition={0}
