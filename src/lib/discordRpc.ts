@@ -269,3 +269,55 @@ export function planCoverLookup(input: {
   }
   return { needsPublicSearch: true, attempts: artSearchAttempts(input.artist, input.album) };
 }
+
+/**
+ * Position to stamp once the cover lookup returns.
+ *
+ * The lookup takes about two seconds. If this is still the same song and the
+ * player has moved, use that fresher position. A brand-new track whose store
+ * position is still 0, or still the previous song's held reading, stays on the
+ * position the planner already decided (usually 0).
+ */
+export function positionAfterCoverLookup(input: {
+  songId: string;
+  decidedPosMs: number;
+  liveSongId?: string | null;
+  livePosSec: number;
+  heldPosMs?: number | null;
+}): number {
+  if (input.liveSongId !== input.songId) return input.decidedPosMs;
+  if (!Number.isFinite(input.livePosSec) || input.livePosSec <= 0) return input.decidedPosMs;
+  const liveMs = input.livePosSec * 1000;
+  if (input.heldPosMs != null && Math.abs(liveMs - input.heldPosMs) <= 50) return input.decidedPosMs;
+  return liveMs;
+}
+
+const JAPANESE_SCRIPT = /[\u3040-\u30ff\u3400-\u9fff]/;
+
+export function containsJapaneseScript(text: string): boolean {
+  return JAPANESE_SCRIPT.test(text);
+}
+
+/** iTunes Search API. `country=JP` is added for names written in Japanese. */
+export function itunesSearchUrl(term: string, country?: string): string {
+  const countryQs = country ? `&country=${encodeURIComponent(country)}` : '';
+  return `https://itunes.apple.com/search?entity=album&limit=10${countryQs}&term=${encodeURIComponent(term)}`;
+}
+
+/**
+ * Jellyfin item id for a track image when the album image is missing.
+ * An http cover is already a URL, not an id. The album id itself is not a
+ * second try.
+ */
+export function trackImageId(song: {
+  id?: string | null;
+  albumId?: string | null;
+  coverArt?: string | null;
+}): string | undefined {
+  const albumId = song.albumId?.trim() || undefined;
+  const cover = song.coverArt?.trim();
+  if (cover && !/^https?:/i.test(cover) && cover !== albumId) return cover;
+  const id = song.id?.trim();
+  if (id && id !== albumId) return id;
+  return undefined;
+}

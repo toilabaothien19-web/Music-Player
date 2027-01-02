@@ -20,8 +20,12 @@ import { tg } from '@/i18n';
 import {
   albumArtMatches,
   artSearchAttempts,
+  containsJapaneseScript,
   isPrivateArtUrl,
+  itunesSearchUrl,
   planDiscordTimestamps,
+  positionAfterCoverLookup,
+  trackImageId,
   type ArtQuery,
   type DiscordClockState,
 } from '@/lib/discordRpc';
@@ -134,11 +138,8 @@ interface CatalogHit {
   image?: string;
 }
 
-async function itunesHits(query: ArtQuery, signal: AbortSignal): Promise<CatalogHit[]> {
-  const res = await fetch(
-    `https://itunes.apple.com/search?entity=album&limit=10&term=${encodeURIComponent(query.term)}`,
-    { signal },
-  );
+async function itunesHits(query: ArtQuery, signal: AbortSignal, country?: string): Promise<CatalogHit[]> {
+  const res = await fetch(itunesSearchUrl(query.term, country), { signal });
   // Too many questions in a minute is answered 403: asked again another time.
   if (!res.ok) throw new Error(`itunes ${res.status}`);
   const json = (await res.json()) as {
@@ -167,19 +168,47 @@ async function deezerHits(query: ArtQuery, signal: AbortSignal): Promise<Catalog
   }));
 }
 
-/** iTunes first, then Deezer. Each catalogue sees the raw name, then the stripped one. */
+/** iTunes first (the JP store when the name is Japanese), then Deezer. */
 async function catalogArt(artist: string, album: string): Promise<string | undefined> {
   const attempts = artSearchAttempts(artist, album);
   if (attempts.length === 0) return undefined;
-  const sources = [itunesHits, deezerHits];
-  for (const source of sources) {
-    for (const query of attempts) {
-      const hits = await withDeadline(ART_MS, (signal) => source(query, signal));
+  const japanese = containsJapaneseScript(`${artist} ${album}`);
+  for (const query of attempts) {
+    if (japanese) {
+      try {
+        const hits = await withDeadline(ART_MS, (signal) => itunesHits(query, signal, 'JP'));
+        const hit = hits.find((row) => albumArtMatches(query, row) && !!row.image && !isPrivateArtUrl(row.image));
+        if (hit?.image) return hit.image;
+      } catch {
+        // The JP store can refuse; the default store still gets a turn.
+      }
+    }
+    try {
+      const hits = await withDeadline(ART_MS, (signal) => itunesHits(query, signal));
       const hit = hits.find((row) => albumArtMatches(query, row) && !!row.image && !isPrivateArtUrl(row.image));
       if (hit?.image) return hit.image;
+    } catch {
+      // Deezer is the next catalogue.
+    }
+    try {
+      const hits = await withDeadline(ART_MS, (signal) => deezerHits(query, signal));
+      const hit = hits.find((row) => albumArtMatches(query, row) && !!row.image && !isPrivateArtUrl(row.image));
+      if (hit?.image) return hit.image;
+    } catch {
+      // This attempt missed. The stripped name, if any, is next.
     }
   }
   return undefined;
+}
+
+/** True only for a confirmed missing image. A timeout or a 405 keeps the URL. */
+async function artConfirmedMissing(url: string): Promise<boolean> {
+  try {
+    const res = await withDeadline(ART_MS, (signal) => fetch(url, { method: 'HEAD', signal }));
+    return res.status === 404 || res.status === 410;
+  } catch {
+    return false;
+  }
 }
 
 const artCache = new Map<string, { url: string | null; at: number }>();
@@ -225,6 +254,15 @@ async function coverFor(song: Song): Promise<string | undefined> {
   if (a && song.albumId && !song.podcastChannelId) {
     const found = await getPublicAlbumArt(a, song.albumId).catch(missed);
     url = fits(found?.url ? publicServerArt(found.url) : undefined);
+    if (url && (await artConfirmedMissing(url))) url = undefined;
+    if (!url) {
+      const trackId = trackImageId(song);
+      if (trackId) {
+        const track = await getPublicAlbumArt(a, trackId).catch(missed);
+        url = fits(track?.url ? publicServerArt(track.url) : undefined);
+        if (url && (await artConfirmedMissing(url))) url = undefined;
+      }
+    }
     if (!url && found?.musicBrainzId) {
       url = fits(await coverArchiveArt(found.musicBrainzId).catch(missed));
     }
@@ -330,17 +368,27 @@ export function startDiscordPresence(): () => void {
     // read as the song already being over. The line under the title says it
     // instead, and the timestamps are cleared.
     const artist = paused ? [song.artist, tg('Paused')].filter(Boolean).join(' · ') : song.artist;
+    const songId = song.id;
     const cover = discordShowCover ? coverFor(song) : Promise.resolve(undefined);
     void cover.then((image) => {
       if (mine !== seq) return;
-      // The cover may have taken a few seconds. The bar starts when Discord
-      // actually receives it, from the position decided above — still 0 on a
-      // track change, never the previous song's leftover.
+      // The cover may have taken a few seconds. If this song is still the one
+      // playing and it has actually moved, stamp that position — not the one
+      // frozen before the lookup. A new track still at 0, or still showing the
+      // previous song's held position, keeps the planner's decision.
       const sentAt = Date.now();
+      const live = usePlayerStore.getState();
+      const posMs = positionAfterCoverLookup({
+        songId,
+        decidedPosMs: decidedPos,
+        liveSongId: currentSong(live)?.id,
+        livePosSec: live.positionSec,
+        heldPosMs: clock?.trackId === songId ? clock.heldPosMs : null,
+      });
       let start: number | undefined;
       let end: number | undefined;
       if (!decidedPaused && durationMs > 0) {
-        start = Math.round(sentAt - decidedPos / decidedSpeed);
+        start = Math.round(sentAt - posMs / decidedSpeed);
         end = Math.round(start + durationMs / decidedSpeed);
         if (!(end > start)) {
           start = undefined;
