@@ -28,3 +28,39 @@ test('a server URL change reloads through Audiophile Core instead of expo-audio'
   assert.equal(serverUrlReloadPlan(false, true, 112).kind, 'expo-handoff');
   assert.equal(serverUrlReloadPlan(false, false, 112).kind, 'expo-hard');
 });
+
+test('player.ts keeps handoff/crossfade/bgRetry off Rust and passes reload positions directly', async () => {
+  const fs = await import('node:fs');
+  const path = await import('node:path');
+  const root = path.resolve(import.meta.dirname, '..');
+  const player = fs.readFileSync(path.join(root, 'src/store/player.ts'), 'utf8');
+  const silenceFn = player.slice(
+    player.indexOf('function silenceDefaultPlayer'),
+    player.indexOf('function stopAudiophileNow'),
+  );
+  assert.match(silenceFn, /cancelHandoff\(\)/);
+  assert.match(silenceFn, /cutCrossfade\(\)/);
+  assert.match(silenceFn, /stopBgRetry\(\)/);
+  assert.match(silenceFn, /for \(const p of players\)/);
+
+  const hardReloadFn = player.slice(
+    player.indexOf('function hardReload('),
+    player.indexOf('function handoffToNewSource('),
+  );
+  assert.match(hardReloadFn, /loadIndex\(index, autoplay, useAudioCore \? sec : undefined\)/);
+  assert.match(hardReloadFn, /if \(!audiophileActive && sec > 0\) seekActive\(sec\)/);
+
+  const reloadFn = player.slice(
+    player.indexOf('async function reloadCurrent('),
+    player.indexOf('const RESUME_WATCH_MS'),
+  );
+  assert.match(reloadFn, /loadIndex\(index, autoplay, useAudioCore \? resumePos : undefined\)/);
+  assert.match(reloadFn, /if \(resumePos > 0 && !audiophileActive\)/);
+
+  assert.match(player, /if \(bgWaiting\) \{\s*stopBgRetry\(\);\s*if \(!audiophileActive\)/);
+
+  const discord = fs.readFileSync(path.join(root, 'src/lib/discordPresence.ts'), 'utf8');
+  assert.match(discord, /const ART_PROBE_MS = 2500;/);
+  assert.match(discord, /withDeadline\(ART_PROBE_MS/);
+  assert.match(discord, /\|track:\$\{trackId\}/);
+});

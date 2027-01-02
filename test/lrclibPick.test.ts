@@ -41,4 +41,17 @@ test('a TV-size opening is not accepted for the full song', () => {
   const truncated = { syncedLyrics: '[00:10.00] only\n[01:05.00] this', plainLyrics: 'only this' };
   assert.equal(isTvSizeCandidate(truncated, 240), true);
   assert.equal(pickLyrics([truncated, full], 240), full.syncedLyrics);
+  // duration: 0 is missing metadata, not a 0-second TV cut.
+  const zeroDurFull = {
+    duration: 0,
+    syncedLyrics: '[00:12.00] Full\n[03:50.00] end',
+    plainLyrics: 'Full',
+  };
+  assert.equal(isTvSizeCandidate(zeroDurFull, 240), false);
+  const zeroDurCut = {
+    duration: 0,
+    syncedLyrics: '[00:05.00] TV\n[01:10.00] cut',
+    plainLyrics: 'TV cut',
+  };
+  assert.equal(isTvSizeCandidate(zeroDurCut, 240), true);
 });

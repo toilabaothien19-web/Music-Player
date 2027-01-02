@@ -878,4 +878,51 @@ test('PR C unifies volume mode/dB across HUD, pill, SignalPathSheet, and usb-exc
   assert.equal(vi['URB err'], 'lỗi URB');
 });
 
+test('PR #34-36 audit preserves all 4 mandatory safety invariants', () => {
+  // 1. OneUiKeepAliveManager keeps USAGE_MEDIA
+  const keepAlive = readRepoFile(
+    'modules/audiophile-core/android/src/main/java/expo/modules/audiophilecore/OneUiKeepAliveManager.kt',
+  );
+  assert.match(keepAlive, /AudioAttributes\.USAGE_MEDIA/);
+
+  // 2. fixed_100 never sends SET_CUR(VOLUME) = 0.0 dB
+  const usbRs = readRepoFile('modules/audiophile-core/rust/audio-core/src/sink/usb_exclusive.rs');
+  assert.match(
+    usbRs,
+    /fn set_hardware_volume_db\(&mut self, db: f32\) -> Result<\(\), String> \{\s*if self\.config\.volume_control_mode == "fixed_100" \{\s*return Ok\(\(\)\);\s*\}/,
+  );
+  const engineRs = readRepoFile('modules/audiophile-core/rust/audio-core/src/engine.rs');
+  assert.match(engineRs, /should_reapply_hw_vol_after_reopen\(is_usb_exclusive, resolved_vol_mode\)/);
+
+  // 3. Confirm loud volume never blocks volume-down or hardware keys
+  assert.equal(
+    shouldConfirmLoudVolume({
+      enabled: true,
+      nextDb: -15,
+      prevDb: -5,
+      source: 'slider',
+      fixedVolume: false,
+    }),
+    false,
+  );
+  assert.equal(
+    shouldConfirmLoudVolume({
+      enabled: true,
+      nextDb: -2,
+      prevDb: -5,
+      source: 'hardware_key',
+      fixedVolume: false,
+    }),
+    false,
+  );
+
+  // 4. Bit-Perfect / Raw DSD bypass SafeHeadroom and DSP completely
+  const dspRs = readRepoFile('modules/audiophile-core/rust/audio-core/src/dsp.rs');
+  assert.match(dspRs, /!bit_perfect && !raw_dsd && \(peq_on \|\| replay_gain_active \|\| other_dsp\)/);
+  assert.match(
+    dspRs,
+    /if self\.config\.bit_perfect \{\s*if self\.relay\.active\(\)/,
+  );
+});
+
 

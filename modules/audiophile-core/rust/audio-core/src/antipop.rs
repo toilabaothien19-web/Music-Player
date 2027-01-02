@@ -122,6 +122,17 @@ impl RelayDip {
         }
     }
 
+    /// Starts directly at zero and fades back up after a filter rebuild/topology swap,
+    /// avoiding a full-volume step discontinuity on sample 0 before the dip.
+    pub fn start_after_reset(sample_rate: u32) -> Self {
+        Self {
+            stage: RelayStage::Silence,
+            pos: 0,
+            fade_frames: fade_frames(sample_rate, RELAY_FADE_MS),
+            silence_frames: fade_frames(sample_rate, RELAY_SILENCE_MS),
+        }
+    }
+
     pub fn active(self) -> bool {
         self.stage != RelayStage::Idle
     }

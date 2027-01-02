@@ -118,6 +118,9 @@ function publicServerArt(found: string): string | undefined {
 /** The song waits for its cover to go up, so nobody is waited for longer. */
 const ART_MS = 8000;
 
+/** HEAD existence probes fail fast so slow servers cannot stall presence updates. */
+const ART_PROBE_MS = 2500;
+
 /** A miss is remembered briefly so a skip through the library does not re-ask. A hit stays. */
 const ART_MISS_TTL_MS = 5 * 60 * 1000;
 
@@ -204,7 +207,7 @@ async function catalogArt(artist: string, album: string): Promise<string | undef
 /** True only for a confirmed missing image. A timeout or a 405 keeps the URL. */
 async function artConfirmedMissing(url: string): Promise<boolean> {
   try {
-    const res = await withDeadline(ART_MS, (signal) => fetch(url, { method: 'HEAD', signal }));
+    const res = await withDeadline(ART_PROBE_MS, (signal) => fetch(url, { method: 'HEAD', signal }));
     return res.status === 404 || res.status === 410;
   } catch {
     return false;
@@ -236,14 +239,30 @@ async function coverFor(song: Song): Promise<string | undefined> {
   const key = song.albumId
     ? `${a?.serverUrl ?? ''}|${song.albumId}`
     : `${song.artist ?? ''}|${song.album ?? ''}`;
+  const trackId = !song.podcastChannelId ? trackImageId(song) : undefined;
+  const trackKey = trackId ? `${a?.serverUrl ?? ''}|track:${trackId}` : undefined;
   const cached = artCache.get(key);
+  let albumMissFresh = false;
   if (cached) {
     if (cached.url) return cached.url;
-    if (Date.now() - cached.at < ART_MISS_TTL_MS) return undefined;
-    artCache.delete(key);
+    if (Date.now() - cached.at < ART_MISS_TTL_MS) albumMissFresh = true;
+    else artCache.delete(key);
   }
+  if (trackKey) {
+    const cachedTrack = artCache.get(trackKey);
+    if (cachedTrack) {
+      if (cachedTrack.url) return cachedTrack.url;
+      if (Date.now() - cachedTrack.at < ART_MISS_TTL_MS) {
+        if (albumMissFresh) return undefined;
+      } else {
+        artCache.delete(trackKey);
+      }
+    }
+  }
+  if (albumMissFresh && !trackKey) return undefined;
   if (isManualOffline()) return undefined;
   let url: string | undefined;
+  let fromTrackFallback = false;
   let failed = false;
   const missed = () => {
     failed = true;
@@ -251,26 +270,41 @@ async function coverFor(song: Song): Promise<string | undefined> {
   };
   const artist = song.albumArtists?.[0]?.name ?? song.artist ?? '';
   const album = song.album ?? '';
+  let albumMusicBrainzId: string | undefined;
+  let checkedAlbum = false;
   if (a && song.albumId && !song.podcastChannelId) {
-    const found = await getPublicAlbumArt(a, song.albumId).catch(missed);
-    url = fits(found?.url ? publicServerArt(found.url) : undefined);
-    if (url && (await artConfirmedMissing(url))) url = undefined;
-    if (!url) {
-      const trackId = trackImageId(song);
-      if (trackId) {
-        const track = await getPublicAlbumArt(a, trackId).catch(missed);
-        url = fits(track?.url ? publicServerArt(track.url) : undefined);
-        if (url && (await artConfirmedMissing(url))) url = undefined;
-      }
+    if (!albumMissFresh) {
+      checkedAlbum = true;
+      const found = await getPublicAlbumArt(a, song.albumId).catch(missed);
+      albumMusicBrainzId = found?.musicBrainzId;
+      url = fits(found?.url ? publicServerArt(found.url) : undefined);
+      if (url && (await artConfirmedMissing(url))) url = undefined;
     }
-    if (!url && found?.musicBrainzId) {
-      url = fits(await coverArchiveArt(found.musicBrainzId).catch(missed));
+    if (!url && trackId) {
+      const track = await getPublicAlbumArt(a, trackId).catch(missed);
+      url = fits(track?.url ? publicServerArt(track.url) : undefined);
+      if (url && (await artConfirmedMissing(url))) url = undefined;
+      if (url) fromTrackFallback = true;
+    }
+    if (!url && albumMusicBrainzId) {
+      url = fits(await coverArchiveArt(albumMusicBrainzId).catch(missed));
     }
   }
   if (!url && !song.podcastChannelId && artist && album) {
     url = fits(await catalogArt(artist, album).catch(missed));
   }
-  rememberArt(key, url, failed);
+  if (fromTrackFallback && trackKey) {
+    rememberArt(trackKey, url, failed);
+    // Mark album-level art as missing without poisoning the shared albumId cache with a track cover.
+    if (checkedAlbum) rememberArt(key, undefined, failed);
+    return url;
+  }
+  if (!url && trackKey) {
+    rememberArt(trackKey, undefined, failed);
+  }
+  if (!albumMissFresh || url) {
+    rememberArt(key, url, failed);
+  }
   return url;
 }
 
@@ -346,6 +380,9 @@ export function startDiscordPresence(): () => void {
       prev: clock,
     });
     if (!plan.send) {
+      if (plan.flushAtMs == null && clock && clock.heldPosMs != null && plan.next.heldPosMs == null) {
+        clock = plan.next;
+      }
       if (plan.flushAtMs != null && !flushTimer) {
         flushTimer = setTimeout(() => {
           flushTimer = null;
