@@ -1648,6 +1648,9 @@ impl AudioEngine {
                 let mut awaiting_seek_barrier = false;
                 let mut is_http_stream = initial_is_http;
                 let mut needs_http_prebuffer = is_http_stream;
+                // `open` already zeroed the sink counter. Starting here (not at
+                // whatever a previous track counted) stops the 350 ms HTTP
+                // prebuffer from inheriting a fake underrun.
                 let mut last_seen_underruns: u64 = 0;
                 let mut underrun_pending = false;
 
@@ -2371,6 +2374,8 @@ impl AudioEngine {
                                 match sink.open(&pcm_cfg) {
                                     Ok(n) => {
                                         negotiated = n;
+                                        last_seen_underruns = 0;
+                                        underrun_pending = false;
                                         dsd_to_pcm = Some(DsdToPcmDecoder::new(
                                             current_fmt.dsd_sample_rate,
                                             current_fmt.channels as usize,
@@ -2692,6 +2697,7 @@ impl AudioEngine {
                                 };
                                 if let Ok(n) = sink.open(&new_cfg) {
                                     negotiated = n;
+                                    last_seen_underruns = 0;
                                 }
                             }
                             current_fmt = new_format.clone();
@@ -2867,7 +2873,6 @@ impl AudioEngine {
                                     underrun_pending,
                                 )
                             {
-                                underrun_pending = false;
                                 let target_frames = ring_frames_for_ms(
                                     HTTP_REBUFFER_TARGET_MS,
                                     current_fmt.sample_rate,
@@ -2885,6 +2890,12 @@ impl AudioEngine {
                                     seen_seek_gen,
                                     &pb_decoder_finished,
                                 );
+                                // Underruns that landed during the wait are already
+                                // handled. Do not treat them as a fresh stall or the
+                                // rebuffer loops (1 → 7) for the rest of the track.
+                                let after_wait = sink.telemetry();
+                                last_seen_underruns = after_wait.underruns;
+                                underrun_pending = false;
                                 continue;
                             }
                             thread::sleep(Duration::from_millis(2));
