@@ -523,6 +523,8 @@ pub fn should_force_dsd_to_pcm(
 }
 
 const HTTP_MIN_RING_SLOTS: usize = 128;
+const HTTP_LAN_INITIAL_PREBUFFER_MS: u64 = 100;
+const HTTP_LAN_INITIAL_PREBUFFER_TIMEOUT: Duration = Duration::from_millis(600);
 const HTTP_INITIAL_PREBUFFER_MS: u64 = 350;
 const HTTP_INITIAL_PREBUFFER_TIMEOUT: Duration = Duration::from_millis(1200);
 const HTTP_REBUFFER_TARGET_MS: u64 = 250;
@@ -537,6 +539,57 @@ pub fn is_http_stream_uri(uri: &str) -> bool {
         || trimmed
             .get(..8)
             .is_some_and(|p| p.eq_ignore_ascii_case("https://"))
+}
+
+/// Returns `true` when `uri` is an HTTP/HTTPS URL targeting a local/LAN host.
+pub fn is_lan_http_uri(uri: &str) -> bool {
+    if !is_http_stream_uri(uri) {
+        return false;
+    }
+    let trimmed = uri.trim_start();
+    let Some((_, rest)) = trimmed.split_once("://") else {
+        return false;
+    };
+    let authority_end = rest.find(&['/', '?', '#'][..]).unwrap_or(rest.len());
+    let authority = &rest[..authority_end];
+    let host_port = authority.rsplit('@').next().unwrap_or(authority);
+    let raw_host = if let Some(after_open) = host_port.strip_prefix('[') {
+        let Some((ipv6_host, _)) = after_open.split_once(']') else {
+            return false;
+        };
+        ipv6_host.split('%').next().unwrap_or(ipv6_host)
+    } else if let Some((h, _port)) = host_port.split_once(':') {
+        h
+    } else {
+        host_port
+    };
+    let host = raw_host.trim_end_matches('.').to_ascii_lowercase();
+    if host.is_empty() {
+        return false;
+    }
+    if host == "localhost" || host.ends_with(".local") {
+        return true;
+    }
+    if let Ok(ip) = host.parse::<std::net::Ipv4Addr>() {
+        return ip.is_loopback() || ip.is_private();
+    }
+    if let Ok(ip) = host.parse::<std::net::Ipv6Addr>() {
+        if let Some(v4) = ip.to_ipv4_mapped() {
+            return v4.is_loopback() || v4.is_private();
+        }
+        let seg0 = ip.segments()[0];
+        return ip.is_loopback() || (seg0 & 0xfe00) == 0xfc00 || (seg0 & 0xffc0) == 0xfe80;
+    }
+    false
+}
+
+/// Selects the initial prebuffer duration and timeout for LAN vs WAN HTTP streams.
+pub fn http_initial_prebuffer_policy(uri: &str) -> (u64, Duration) {
+    if is_lan_http_uri(uri) {
+        (HTTP_LAN_INITIAL_PREBUFFER_MS, HTTP_LAN_INITIAL_PREBUFFER_TIMEOUT)
+    } else {
+        (HTTP_INITIAL_PREBUFFER_MS, HTTP_INITIAL_PREBUFFER_TIMEOUT)
+    }
 }
 
 /// Computes the lock-free chunk ring capacity, enforcing at least 128 slots for HTTP streams.
@@ -1372,6 +1425,7 @@ impl AudioEngine {
             push_log(&mut g, format!("Play requested seq={play_seq}: {uri}"));
         }
 
+        let open_started = Instant::now();
         let track = match OpenTrack::open(uri, &headers) {
             Ok(t) => t,
             Err(err) => {
@@ -1389,6 +1443,7 @@ impl AudioEngine {
                 return Err(err);
             }
         };
+        let open_ms = open_started.elapsed().as_millis();
         if superseded(&seq_cell, play_seq) {
             return Err(superseded_error());
         }
@@ -1397,8 +1452,8 @@ impl AudioEngine {
             push_log(
                 &mut g,
                 format!(
-                    "Stream opened: {} {} Hz {}-bit {}ch",
-                    info.codec_name, info.sample_rate, info.bit_depth, info.channels
+                    "Stream opened: {} {} Hz {}-bit {}ch (opened in {} ms)",
+                    info.codec_name, info.sample_rate, info.bit_depth, info.channels, open_ms
                 ),
             );
         }
@@ -2020,8 +2075,10 @@ impl AudioEngine {
 
                     if needs_http_prebuffer && !awaiting_seek_barrier {
                         needs_http_prebuffer = false;
+                        let (prebuf_ms, prebuf_timeout) =
+                            http_initial_prebuffer_policy(&current_fmt.uri);
                         let target_frames = ring_frames_for_ms(
-                            HTTP_INITIAL_PREBUFFER_MS,
+                            prebuf_ms,
                             current_fmt.sample_rate,
                             current_fmt.kind == SourceKind::Dsd,
                             current_fmt.dsd_sample_rate,
@@ -2030,7 +2087,7 @@ impl AudioEngine {
                             is_http_stream,
                             &ring_frames_arc,
                             target_frames,
-                            HTTP_INITIAL_PREBUFFER_TIMEOUT,
+                            prebuf_timeout,
                             &pb_stop,
                             &pb_paused,
                             &pb_seek_gen,
@@ -4597,5 +4654,51 @@ mod play_seq_tests {
         assert!(!should_reapply_hw_vol_after_reopen(true, "fixed_100"));
         assert!(!should_reapply_hw_vol_after_reopen(true, "digital"));
         assert!(!should_reapply_hw_vol_after_reopen(false, "hardware_dac"));
+    }
+
+    #[test]
+    fn lan_http_uri_detection_and_prebuffer_policy() {
+        for lan_uri in [
+            "http://localhost:8096/Audio/1/stream",
+            "http://127.0.0.1:8096/Audio/1/stream",
+            "http://10.0.0.5:8096/track.flac",
+            "http://172.16.0.1:8096/track.flac",
+            "http://172.31.255.10:8096/track.flac",
+            "http://192.168.1.106:8096/Audio/1/stream?static=true",
+            "http://user:pass@192.168.1.106:8096/Audio/1/stream",
+            "http://nas.local:8096/Audio/1/stream",
+            "http://[::1]:8096/Audio/1/stream",
+            "http://[fc00::1]:8096/Audio/1/stream",
+            "http://[fd12:3456::1]:8096/Audio/1/stream",
+            "http://[fe80::1%eth0]:8096/Audio/1/stream",
+            "https://[::ffff:192.168.1.106]:8443/stream",
+        ] {
+            assert!(is_lan_http_uri(lan_uri), "expected LAN URI: {lan_uri}");
+            assert_eq!(
+                http_initial_prebuffer_policy(lan_uri),
+                (100, Duration::from_millis(600)),
+                "unexpected LAN policy for {lan_uri}"
+            );
+        }
+
+        for wan_or_local_file in [
+            "https://jellyfin.toilafadex.stream/Audio/1/stream?static=true",
+            "http://172.15.0.1:8096/track.flac",
+            "http://172.32.0.1:8096/track.flac",
+            "https://192.168.1.106.evil.com/track.flac",
+            "https://localhost.example.com/track.flac",
+            "file:///storage/emulated/0/Music/a.flac",
+            "/data/cache/song.flac",
+        ] {
+            assert!(
+                !is_lan_http_uri(wan_or_local_file),
+                "expected non-LAN URI: {wan_or_local_file}"
+            );
+            assert_eq!(
+                http_initial_prebuffer_policy(wan_or_local_file),
+                (350, Duration::from_millis(1200)),
+                "unexpected WAN policy for {wan_or_local_file}"
+            );
+        }
     }
 }

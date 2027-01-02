@@ -5,11 +5,11 @@
 //! - Lock-free `rtrb` ring buffer backing for decoupled network/disk I/O
 //! - Gapless track preloading (`prepare_next`) that signals whether sample rate or format changed
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fs::File;
-use std::io::{BufReader, Read, Seek, SeekFrom};
+use std::io::{Read, Seek, SeekFrom};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread;
 
 use rtrb::{Consumer, Producer, RingBuffer};
@@ -24,7 +24,7 @@ use symphonia::core::units::Time;
 
 use crate::dsd::{DsdContainer, DsdReader};
 
-const HEAD_CACHE_MAX: usize = 256 * 1024;
+const HEAD_CACHE_MAX: usize = 1024 * 1024;
 const HTTP_CONNECT_TIMEOUT_SECS: u64 = 12;
 const HTTP_READ_TIMEOUT_SECS: u64 = 15;
 const HTTP_MAX_REDIRECTS: u32 = 8;
@@ -200,7 +200,207 @@ fn classify_ureq_error(err: ureq::Error) -> PlaybackError {
 }
 
 const HTTP_READ_BUFFER_BYTES: usize = 512 * 1024;
+const HTTP_FORWARD_DRAIN_MAX: u64 = 512 * 1024;
+const HTTP_READAHEAD_CHUNK_BYTES: usize = 64 * 1024;
+const HTTP_READAHEAD_MAX_BYTES: usize = 2 * 1024 * 1024;
 const HTTP_READ_RETRY_DELAYS_MS: [u64; 3] = [150, 400, 900];
+
+/// Process-wide HTTP/HTTPS keep-alive & TLS session pool shared across tracks.
+fn shared_http_agent() -> ureq::Agent {
+    static AGENT: OnceLock<ureq::Agent> = OnceLock::new();
+    AGENT
+        .get_or_init(|| {
+            ureq::AgentBuilder::new()
+                .timeout_connect(std::time::Duration::from_secs(HTTP_CONNECT_TIMEOUT_SECS))
+                .timeout_read(std::time::Duration::from_secs(HTTP_READ_TIMEOUT_SECS))
+                .redirects(HTTP_MAX_REDIRECTS)
+                .build()
+        })
+        .clone()
+}
+
+struct ReadAheadState {
+    chunks: VecDeque<Vec<u8>>,
+    buffered_bytes: usize,
+    eof: bool,
+    err: Option<std::io::Error>,
+    cancelled: bool,
+}
+
+struct AliveGuard(Arc<AtomicBool>);
+
+impl Drop for AliveGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
+/// Byte-bounded background reader decoupling HTTP/HTTPS/TLS jitter from the decoder thread.
+struct BackgroundHttpReader {
+    shared: Arc<(Mutex<ReadAheadState>, Condvar)>,
+    current: Vec<u8>,
+    current_off: usize,
+    eof: bool,
+    #[cfg(test)]
+    alive: Arc<AtomicBool>,
+}
+
+impl BackgroundHttpReader {
+    fn spawn(mut reader: Box<dyn Read + Send + 'static>) -> Self {
+        let shared = Arc::new((
+            Mutex::new(ReadAheadState {
+                chunks: VecDeque::new(),
+                buffered_bytes: 0,
+                eof: false,
+                err: None,
+                cancelled: false,
+            }),
+            Condvar::new(),
+        ));
+        let alive = Arc::new(AtomicBool::new(true));
+        let shared_bg = Arc::clone(&shared);
+        let alive_bg = Arc::clone(&alive);
+
+        let worker = move || {
+            let _guard = AliveGuard(alive_bg);
+            let (lock, cv) = &*shared_bg;
+            loop {
+                {
+                    let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    while st.buffered_bytes >= HTTP_READAHEAD_MAX_BYTES && !st.cancelled {
+                        st = cv.wait(st).unwrap_or_else(|e| e.into_inner());
+                    }
+                    if st.cancelled {
+                        break;
+                    }
+                }
+                let mut buf = vec![0u8; HTTP_READAHEAD_CHUNK_BYTES];
+                match reader.read(&mut buf) {
+                    Ok(0) => {
+                        let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+                        st.eof = true;
+                        cv.notify_all();
+                        break;
+                    }
+                    Ok(n) => {
+                        buf.truncate(n);
+                        let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+                        if st.cancelled {
+                            break;
+                        }
+                        st.buffered_bytes += n;
+                        st.chunks.push_back(buf);
+                        cv.notify_all();
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {
+                        continue;
+                    }
+                    Err(e) => {
+                        let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+                        if !st.cancelled {
+                            st.err = Some(e);
+                            cv.notify_all();
+                        }
+                        break;
+                    }
+                }
+            }
+        };
+
+        let spawned = thread::Builder::new()
+            .name("audio-http-ra".into())
+            .spawn(worker);
+        if let Err(err) = spawned {
+            // Fall back to marking EOF with an error rather than panicking or blocking.
+            let (lock, cv) = &*shared;
+            let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+            st.err = Some(std::io::Error::new(
+                std::io::ErrorKind::Other,
+                format!("Failed to spawn HTTP read-ahead thread: {err}"),
+            ));
+            st.eof = true;
+            alive.store(false, Ordering::Release);
+            cv.notify_all();
+        }
+
+        Self {
+            shared,
+            current: Vec::new(),
+            current_off: 0,
+            eof: false,
+            #[cfg(test)]
+            alive,
+        }
+    }
+}
+
+impl Read for BackgroundHttpReader {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        if self.current_off < self.current.len() {
+            let avail = self.current.len() - self.current_off;
+            let n = buf.len().min(avail);
+            buf[..n].copy_from_slice(&self.current[self.current_off..self.current_off + n]);
+            self.current_off += n;
+            if self.current_off >= self.current.len() {
+                self.current.clear();
+                self.current_off = 0;
+            }
+            return Ok(n);
+        }
+        if self.eof {
+            return Ok(0);
+        }
+        let chunk = {
+            let (lock, cv) = &*self.shared;
+            let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+            while st.chunks.is_empty() && !st.eof && st.err.is_none() && !st.cancelled {
+                st = cv.wait(st).unwrap_or_else(|e| e.into_inner());
+            }
+            if let Some(c) = st.chunks.pop_front() {
+                st.buffered_bytes = st.buffered_bytes.saturating_sub(c.len());
+                cv.notify_one();
+                Ok(Some(c))
+            } else if let Some(err) = st.err.take() {
+                Err(err)
+            } else {
+                Ok(None)
+            }
+        };
+        match chunk {
+            Ok(Some(c)) => {
+                let n = buf.len().min(c.len());
+                buf[..n].copy_from_slice(&c[..n]);
+                if n < c.len() {
+                    self.current = c;
+                    self.current_off = n;
+                }
+                Ok(n)
+            }
+            Ok(None) => {
+                self.eof = true;
+                Ok(0)
+            }
+            Err(e) => {
+                self.eof = true;
+                Err(e)
+            }
+        }
+    }
+}
+
+impl Drop for BackgroundHttpReader {
+    fn drop(&mut self) {
+        let (lock, cv) = &*self.shared;
+        let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+        st.cancelled = true;
+        st.chunks.clear();
+        st.buffered_bytes = 0;
+        cv.notify_all();
+    }
+}
 
 fn is_retryable_read_error(kind: std::io::ErrorKind) -> bool {
     matches!(
@@ -227,7 +427,7 @@ pub struct HttpMediaSource {
     len: Option<u64>,
     accept_ranges: bool,
     head_cache: Vec<u8>,
-    body: Option<BufReader<Box<dyn Read + Send + Sync + 'static>>>,
+    body: Option<BackgroundHttpReader>,
     retry_delays_ms: [u64; 3],
 }
 
@@ -254,12 +454,13 @@ impl HttpMediaSource {
         self.retry_delays_ms = delays;
     }
 
+    #[cfg(test)]
+    fn bg_reader_alive(&self) -> Option<Arc<AtomicBool>> {
+        self.body.as_ref().map(|b| Arc::clone(&b.alive))
+    }
+
     pub fn open(url: String, headers: HashMap<String, String>) -> Result<Self, PlaybackError> {
-        let agent = ureq::AgentBuilder::new()
-            .timeout_connect(std::time::Duration::from_secs(HTTP_CONNECT_TIMEOUT_SECS))
-            .timeout_read(std::time::Duration::from_secs(HTTP_READ_TIMEOUT_SECS))
-            .redirects(HTTP_MAX_REDIRECTS)
-            .build();
+        let agent = shared_http_agent();
 
         let mut source = Self {
             url,
@@ -292,7 +493,7 @@ impl HttpMediaSource {
 
         source.len = len;
         source.accept_ranges = accept_ranges;
-        source.body = Some(BufReader::with_capacity(HTTP_READ_BUFFER_BYTES, resp.into_reader()));
+        source.body = Some(BackgroundHttpReader::spawn(resp.into_reader()));
         Ok(source)
     }
 
@@ -324,7 +525,7 @@ impl HttpMediaSource {
         if status == 206 {
             self.accept_ranges = true;
         }
-        self.body = Some(BufReader::with_capacity(HTTP_READ_BUFFER_BYTES, resp.into_reader()));
+        self.body = Some(BackgroundHttpReader::spawn(resp.into_reader()));
         self.pos = offset;
         self.stream_pos = offset;
         Ok(())
@@ -452,9 +653,13 @@ impl Seek for HttpMediaSource {
         if target == self.pos {
             return Ok(target);
         }
-        if target > self.pos && !self.accept_ranges && (target - self.pos) <= 64 * 1024 {
+        if target > self.pos
+            && self.body.is_some()
+            && (target - self.pos) <= HTTP_FORWARD_DRAIN_MAX
+            && (self.pos == self.stream_pos || self.stream_pos <= self.head_cache.len() as u64)
+        {
             let mut remaining = (target - self.pos) as usize;
-            let mut scratch = [0u8; 4096];
+            let mut scratch = [0u8; 16 * 1024];
             while remaining > 0 {
                 let want = remaining.min(scratch.len());
                 let n = self.read(&mut scratch[..want])?;
@@ -636,7 +841,10 @@ impl OpenTrack {
                     enable_gapless: true,
                     ..Default::default()
                 },
-                &MetadataOptions::default(),
+                &MetadataOptions {
+                    limit_visual_bytes: symphonia::core::meta::Limit::Maximum(0),
+                    ..Default::default()
+                },
             )
             .map_err(|e| {
                 if matches!(ext.as_deref(), Some("ape") | Some("wv")) {
@@ -1500,7 +1708,7 @@ mod tests {
     fn http_source_reads_206_partial_content_and_seeks() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
-        let payload: Vec<u8> = (0..320_000usize).map(|i| ((i * 7) % 256) as u8).collect();
+        let payload: Vec<u8> = (0..1_200_000usize).map(|i| ((i * 7) % 256) as u8).collect();
         let payload_srv = payload.clone();
 
         let srv = thread::spawn(move || {
@@ -1548,8 +1756,8 @@ mod tests {
         assert!(src.is_seekable());
         assert_eq!(src.byte_len(), Some(payload.len() as u64));
 
-        // Seek past HEAD_CACHE_MAX (256 KiB) forces Range GET 206.
-        let seek_pos = 300_000usize;
+        // Seek past HTTP_FORWARD_DRAIN_MAX (512 KiB) forces Range GET 206.
+        let seek_pos = 900_000usize;
         assert_eq!(src.seek(SeekFrom::Start(seek_pos as u64)).unwrap(), seek_pos as u64);
         let mut tail = vec![0u8; 1024];
         src.read_exact(&mut tail).unwrap();
@@ -1755,5 +1963,194 @@ mod tests {
     #[test]
     fn http_read_buffer_is_512kb() {
         assert_eq!(HTTP_READ_BUFFER_BYTES, 512 * 1024);
+        assert_eq!(HEAD_CACHE_MAX, 1024 * 1024);
+        assert!(HTTP_READAHEAD_MAX_BYTES >= 1536 * 1024);
+    }
+
+    #[test]
+    fn http_source_forward_drains_within_512kb_and_reopens_past_512kb() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let payload: Vec<u8> = (0..1_300_000usize).map(|i| ((i * 31) % 253) as u8).collect();
+        let payload_srv = payload.clone();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_srv = hits.clone();
+
+        let srv = thread::spawn(move || {
+            let mut workers = Vec::new();
+            for _ in 0..2 {
+                let Ok((mut stream, _)) = listener.accept() else { break };
+                hits_srv.fetch_add(1, Ordering::SeqCst);
+                let data = payload_srv.clone();
+                workers.push(thread::spawn(move || {
+                    let req = read_http_request(&mut stream);
+                    let start = req
+                        .lines()
+                        .find(|l| l.to_ascii_lowercase().starts_with("range:"))
+                        .and_then(|l| l.split('=').nth(1))
+                        .and_then(|r| r.split('-').next())
+                        .and_then(|n| n.trim().parse::<usize>().ok());
+
+                    if let Some(s) = start {
+                        let slice = &data[s..];
+                        let header = format!(
+                            "HTTP/1.1 206 Partial Content\r\nAccept-Ranges: bytes\r\nContent-Range: bytes {s}-{}/{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            data.len() - 1,
+                            data.len(),
+                            slice.len()
+                        );
+                        let _ = stream.write_all(header.as_bytes());
+                        let _ = stream.write_all(slice);
+                    } else {
+                        let header = format!(
+                            "HTTP/1.1 200 OK\r\nAccept-Ranges: bytes\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            data.len()
+                        );
+                        let _ = stream.write_all(header.as_bytes());
+                        let _ = stream.write_all(&data);
+                    }
+                    let _ = stream.flush();
+                }));
+            }
+            for w in workers {
+                let _ = w.join();
+            }
+        });
+
+        let url = format!("http://{addr}/drain.flac");
+        let mut src = HttpMediaSource::open(url, HashMap::new()).expect("open");
+        assert!(src.is_seekable());
+
+        // Forward seek of 300_000 bytes (<= 512 KiB) must drain in-place with ZERO Range reconnect.
+        let p1 = 300_000usize;
+        assert_eq!(src.seek(SeekFrom::Start(p1 as u64)).unwrap(), p1 as u64);
+        let mut chunk1 = vec![0u8; 4096];
+        src.read_exact(&mut chunk1).unwrap();
+        assert_eq!(&chunk1[..], &payload[p1..p1 + 4096]);
+        assert_eq!(hits.load(Ordering::SeqCst), 1, "expected forward-drain without Range request");
+
+        // Forward seek past 512 KiB from current pos must reopen via Range 206.
+        let p2 = p1 + 4096 + 700_000;
+        assert_eq!(src.seek(SeekFrom::Start(p2 as u64)).unwrap(), p2 as u64);
+        let mut chunk2 = vec![0u8; 4096];
+        src.read_exact(&mut chunk2).unwrap();
+        assert_eq!(&chunk2[..], &payload[p2..p2 + 4096]);
+        assert_eq!(hits.load(Ordering::SeqCst), 2, "expected reopen_from past 512 KiB");
+
+        drop(src);
+        let _ = srv.join();
+    }
+
+    #[test]
+    fn http_background_readahead_reads_seeks_and_drops_cleanly() {
+        // Part 1: sequential read across many chunks through EOF + backward/forward seek accuracy.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let payload: Vec<u8> = (0..1_200_000usize).map(|i| ((i * 19 + 5) % 251) as u8).collect();
+        let payload_srv = payload.clone();
+        let srv = thread::spawn(move || {
+            let mut workers = Vec::new();
+            for _ in 0..2 {
+                let Ok((mut stream, _)) = listener.accept() else { break };
+                let data = payload_srv.clone();
+                workers.push(thread::spawn(move || {
+                    let req = read_http_request(&mut stream);
+                    let start = req
+                        .lines()
+                        .find(|l| l.to_ascii_lowercase().starts_with("range:"))
+                        .and_then(|l| l.split('=').nth(1))
+                        .and_then(|r| r.split('-').next())
+                        .and_then(|n| n.trim().parse::<usize>().ok());
+                    if let Some(s) = start {
+                        let slice = &data[s..];
+                        let header = format!(
+                            "HTTP/1.1 206 Partial Content\r\nAccept-Ranges: bytes\r\nContent-Range: bytes {s}-{}/{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            data.len() - 1,
+                            data.len(),
+                            slice.len()
+                        );
+                        let _ = stream.write_all(header.as_bytes());
+                        let _ = stream.write_all(slice);
+                    } else {
+                        let header = format!(
+                            "HTTP/1.1 200 OK\r\nAccept-Ranges: bytes\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            data.len()
+                        );
+                        let _ = stream.write_all(header.as_bytes());
+                        let _ = stream.write_all(&data);
+                    }
+                    let _ = stream.flush();
+                }));
+            }
+            for w in workers {
+                let _ = w.join();
+            }
+        });
+
+        let url = format!("http://{addr}/readahead.flac");
+        let mut src = HttpMediaSource::open(url, HashMap::new()).expect("open");
+        let mut all = Vec::new();
+        src.read_to_end(&mut all).expect("read to EOF");
+        assert_eq!(all, payload);
+
+        // Backward seek into 1 MiB head_cache served accurately.
+        assert_eq!(src.seek(SeekFrom::Start(400_000)).unwrap(), 400_000);
+        let mut mid = vec![0u8; 2048];
+        src.read_exact(&mut mid).unwrap();
+        assert_eq!(&mid[..], &payload[400_000..402_048]);
+
+        // Forward seek past head_cache / 512 KiB window fetches exact Range bytes.
+        assert_eq!(src.seek(SeekFrom::Start(1_100_000)).unwrap(), 1_100_000);
+        let mut near_end = vec![0u8; 2048];
+        src.read_exact(&mut near_end).unwrap();
+        assert_eq!(&near_end[..], &payload[1_100_000..1_102_048]);
+        drop(src);
+        let _ = srv.join();
+
+        // Part 2: drop mid-stream returns immediately and terminates background thread cleanly.
+        let drop_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let drop_addr = drop_listener.local_addr().unwrap();
+        let drop_srv = thread::spawn(move || {
+            if let Ok((mut stream, _)) = drop_listener.accept() {
+                let _ = read_http_request(&mut stream);
+                let total = 4 * 1024 * 1024usize;
+                let header = format!(
+                    "HTTP/1.1 200 OK\r\nAccept-Ranges: bytes\r\nContent-Length: {total}\r\nConnection: close\r\n\r\n"
+                );
+                let _ = stream.write_all(header.as_bytes());
+                let chunk = vec![0x5Au8; 32 * 1024];
+                let mut sent = 0usize;
+                while sent < total {
+                    let n = chunk.len().min(total - sent);
+                    if stream.write_all(&chunk[..n]).is_err() {
+                        break;
+                    }
+                    sent += n;
+                    thread::sleep(std::time::Duration::from_millis(2));
+                }
+            }
+        });
+
+        let mut drop_src =
+            HttpMediaSource::open(format!("http://{drop_addr}/big.flac"), HashMap::new())
+                .expect("open big stream");
+        let mut prefix = vec![0u8; 16 * 1024];
+        drop_src.read_exact(&mut prefix).expect("read prefix");
+        let alive = drop_src.bg_reader_alive().expect("background reader active");
+        let t0 = std::time::Instant::now();
+        drop(drop_src);
+        assert!(
+            t0.elapsed() < std::time::Duration::from_millis(200),
+            "drop must return immediately without blocking"
+        );
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while alive.load(Ordering::Acquire) && std::time::Instant::now() < deadline {
+            thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(
+            !alive.load(Ordering::Acquire),
+            "background read-ahead thread must terminate cleanly after drop"
+        );
+        let _ = drop_srv.join();
     }
 }
