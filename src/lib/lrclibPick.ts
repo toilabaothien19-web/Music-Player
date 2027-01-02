@@ -36,7 +36,7 @@ export function isTvSizeCandidate(candidate: LrclibResult, songDurationSec?: num
     return false;
   }
   const cand = candidate.duration;
-  if (cand != null && Number.isFinite(cand)) {
+  if (cand != null && Number.isFinite(cand) && cand > 0) {
     if (Math.abs(cand - songDurationSec) <= SAME_SEC) return false;
     if (cand > songDurationSec) return false;
     return songDurationSec - cand > 20 && cand < songDurationSec * 0.72;

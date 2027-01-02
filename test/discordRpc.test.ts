@@ -285,3 +285,69 @@ test('Japanese names search the JP iTunes store and a missing album image falls 
   );
   assert.equal(trackImageId({ id: 'album', albumId: 'album', coverArt: 'album' }), undefined);
 });
+
+test('brief forward stale Rust ticks right after a track change stay held at 0', () => {
+  const first = planDiscordTimestamps({
+    nowMs: 10_000,
+    trackId: 'track-b',
+    positionMs: 95_000,
+    durationMs: 200_000,
+    paused: false,
+    prev: {
+      trackId: 'track-a',
+      startMs: -85_000,
+      paused: false,
+      timed: true,
+      sentAtMs: 9_500,
+      heldPosMs: null,
+    },
+  });
+  assert.equal(first.send, true);
+  assert.equal(first.effectivePosMs, 0);
+  assert.equal(first.next.heldPosMs, 95_000);
+
+  // Rust emits +250ms and +500ms stale ticks from track-a right after transition.
+  const tick1 = planDiscordTimestamps({
+    nowMs: 10_250,
+    trackId: 'track-b',
+    positionMs: 95_250,
+    durationMs: 200_000,
+    paused: false,
+    prev: first.next,
+  });
+  assert.equal(tick1.send, false);
+  assert.equal(tick1.effectivePosMs, 0);
+
+  const tick2 = planDiscordTimestamps({
+    nowMs: 10_500,
+    trackId: 'track-b',
+    positionMs: 95_500,
+    durationMs: 200_000,
+    paused: false,
+    prev: first.next,
+  });
+  assert.equal(tick2.send, false);
+  assert.equal(tick2.effectivePosMs, 0);
+
+  assert.equal(
+    positionAfterCoverLookup({
+      songId: 'track-b',
+      decidedPosMs: 0,
+      liveSongId: 'track-b',
+      livePosSec: 95.5,
+      heldPosMs: 95_000,
+    }),
+    0,
+  );
+
+  // Genuine reset to 0 releases the hold.
+  const reset = planDiscordTimestamps({
+    nowMs: 10_800,
+    trackId: 'track-b',
+    positionMs: 0,
+    durationMs: 200_000,
+    paused: false,
+    prev: first.next,
+  });
+  assert.equal(reset.next.heldPosMs, null);
+});

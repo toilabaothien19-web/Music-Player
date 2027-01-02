@@ -460,6 +460,13 @@ pub fn resolve_volume_mapping_mode(
     }
 }
 
+/// Only re-apply hardware volume after a rate-change/fallback `sink.open()` when
+/// USB Exclusive is actively using the DAC's hardware attenuator (`hardware_dac`).
+/// Never writes `SET_CUR(VOLUME)` in `fixed_100`, `digital`, or non-USB routes.
+pub fn should_reapply_hw_vol_after_reopen(is_usb_exclusive: bool, resolved_vol_mode: &str) -> bool {
+    is_usb_exclusive && resolved_vol_mode == "hardware_dac"
+}
+
 /// Applies runtime digital attenuation fallback when USB Exclusive has to fall back from
 /// `auto` / `dac_hardware` to `digital` (e.g. `SET_CUR` failed mid-stream) while digital
 /// gain is still at `0 dB` and the requested hardware volume is attenuated.
@@ -2376,6 +2383,9 @@ impl AudioEngine {
                                         negotiated = n;
                                         last_seen_underruns = 0;
                                         underrun_pending = false;
+                                        if should_reapply_hw_vol_after_reopen(is_usb_exclusive, resolved_vol_mode) {
+                                            let _ = sink.set_hardware_volume_db(cur_hw_vol_db);
+                                        }
                                         dsd_to_pcm = Some(DsdToPcmDecoder::new(
                                             current_fmt.dsd_sample_rate,
                                             current_fmt.channels as usize,
@@ -2684,6 +2694,7 @@ impl AudioEngine {
                             if requires_clock_reconfig
                                 || (force_dsd_pcm && (negotiated.is_raw_dsd || negotiated.is_dop))
                             {
+                                sink.flush();
                                 let new_cfg = StreamConfig {
                                     sample_rate: new_format.sample_rate,
                                     bit_depth: if new_format.kind == SourceKind::Dsd {
@@ -2698,6 +2709,10 @@ impl AudioEngine {
                                 if let Ok(n) = sink.open(&new_cfg) {
                                     negotiated = n;
                                     last_seen_underruns = 0;
+                                    if should_reapply_hw_vol_after_reopen(is_usb_exclusive, resolved_vol_mode) {
+                                        let _ = sink.set_hardware_volume_db(cur_hw_vol_db);
+                                    }
+                                    needs_http_prebuffer = is_http_stream_uri(&new_format.uri);
                                 }
                             }
                             current_fmt = new_format.clone();
@@ -4574,5 +4589,13 @@ mod play_seq_tests {
         }
         let sp_non_usb: serde_json::Value = serde_json::from_str(&eng.signal_path_json()).unwrap();
         assert_eq!(sp_non_usb["volumeMappingMode"], "digital");
+    }
+
+    #[test]
+    fn reopen_hw_vol_policy_reapplies_only_in_hardware_dac_mode() {
+        assert!(should_reapply_hw_vol_after_reopen(true, "hardware_dac"));
+        assert!(!should_reapply_hw_vol_after_reopen(true, "fixed_100"));
+        assert!(!should_reapply_hw_vol_after_reopen(true, "digital"));
+        assert!(!should_reapply_hw_vol_after_reopen(false, "hardware_dac"));
     }
 }

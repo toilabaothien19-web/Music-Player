@@ -18,6 +18,27 @@ export const DISCORD_DRIFT_MS = 2500;
  */
 export const DISCORD_RESYNC_GAP_MS = 1600;
 
+/**
+ * After a track change, Rust's 250 ms emitter may deliver one last stale tick
+ * slightly past the previous song's position before resetting to 0.
+ */
+export const DISCORD_HELD_DRIFT_MS = 1500;
+const DISCORD_HOLD_WINDOW_MS = 5000;
+
+function isHeldStalePosition(
+  storedPos: number,
+  heldPosMs: number | null,
+  elapsedSinceSentMs: number,
+): boolean {
+  if (heldPosMs == null || heldPosMs <= 0) return false;
+  if (storedPos === heldPosMs) return true;
+  return (
+    elapsedSinceSentMs < DISCORD_HOLD_WINDOW_MS &&
+    storedPos >= heldPosMs - 50 &&
+    storedPos <= heldPosMs + DISCORD_HELD_DRIFT_MS
+  );
+}
+
 export interface DiscordClockState {
   trackId: string | null;
   /** `timestamps.start` last handed to Discord, when one was sent. */
@@ -85,11 +106,20 @@ export function planDiscordTimestamps(input: DiscordClockInput): DiscordClockRes
   const storedPos = Number.isFinite(input.positionMs) ? Math.max(0, input.positionMs) : 0;
 
   // A new id does not own the position still in the store. Keep ignoring that
-  // exact reading until the player publishes a new one for this track.
-  const holding = trackChanged || (!!prev && prev.heldPosMs != null && storedPos === prev.heldPosMs);
+  // stale reading (including a brief forward tick from Rust's emitter) until
+  // the player resets or moves clearly away from it.
+  const holding =
+    trackChanged ||
+    (!!prev && isHeldStalePosition(storedPos, prev.heldPosMs, input.nowMs - prev.sentAtMs));
   let effectivePosMs = holding ? 0 : storedPos;
   if (durationMs > 0 && effectivePosMs > durationMs) effectivePosMs = 0;
-  const heldPosMs = holding ? (trackChanged ? storedPos : prev?.heldPosMs ?? storedPos) : null;
+  const heldPosMs = holding
+    ? trackChanged
+      ? storedPos > 0
+        ? storedPos
+        : null
+      : prev?.heldPosMs ?? (storedPos > 0 ? storedPos : null)
+    : null;
 
   const pauseChanged = !!prev && prev.paused !== input.paused;
   let drifted = false;
@@ -115,7 +145,11 @@ export function planDiscordTimestamps(input: DiscordClockInput): DiscordClockRes
   };
 
   if (!need) {
-    return { send: false, effectivePosMs, next: prev as DiscordClockState };
+    const nextState =
+      !holding && prev && prev.heldPosMs != null
+        ? { ...prev, heldPosMs: null }
+        : (prev as DiscordClockState);
+    return { send: false, effectivePosMs, next: nextState };
   }
 
   // Track changes and pause/resume must not wait: the bar would keep the old
@@ -288,7 +322,14 @@ export function positionAfterCoverLookup(input: {
   if (input.liveSongId !== input.songId) return input.decidedPosMs;
   if (!Number.isFinite(input.livePosSec) || input.livePosSec <= 0) return input.decidedPosMs;
   const liveMs = input.livePosSec * 1000;
-  if (input.heldPosMs != null && Math.abs(liveMs - input.heldPosMs) <= 50) return input.decidedPosMs;
+  if (
+    input.heldPosMs != null &&
+    input.heldPosMs > 0 &&
+    liveMs >= input.heldPosMs - 50 &&
+    liveMs <= input.heldPosMs + DISCORD_HELD_DRIFT_MS
+  ) {
+    return input.decidedPosMs;
+  }
   return liveMs;
 }
 

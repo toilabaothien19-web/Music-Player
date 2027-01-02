@@ -1288,6 +1288,35 @@ impl UsbExclusiveSink {
         Ok(())
     }
 
+    fn has_playback_mute_control(&self) -> bool {
+        let active_tl = self.active_alt.as_ref().map(|a| a.terminal_link);
+        self.descriptor
+            .playback_mute_feature_unit(active_tl)
+            .map(|fu| fu.has_mute)
+            .unwrap_or(false)
+    }
+
+    /// Retries `SET_CUR(MUTE = 0)` up to 3 times on transient errors.
+    /// Clears `self.muted` only once the unmute actually succeeds (or the device
+    /// has no mute control / is detached), so a single `EBUSY` never sticks the DAC muted.
+    fn unmute_with_retry(&mut self) -> bool {
+        if self.detached || self.usb_dead || !self.has_playback_mute_control() {
+            self.muted = false;
+            return true;
+        }
+        let is_mock = matches!(self.transport, UsbTransport::Mock(_));
+        for attempt in 0..3 {
+            if self.try_set_mute(false) {
+                self.muted = false;
+                return true;
+            }
+            if !is_mock && attempt < 2 {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        }
+        false
+    }
+
     fn submit_feedback_urbs(&mut self, alt: &AudioStreamingAltSetting) {
         let Some(fb_ep) = &alt.feedback_endpoint else {
             return;
@@ -2137,7 +2166,11 @@ impl AudioSink for UsbExclusiveSink {
         // Mute whenever the Feature Unit can. Volume SET_CUR is not part of a
         // clock change: fixed_100 must never be written 0 dB, and the DAC knob
         // is left alone until the engine applies the level after open.
+        let was_muted = self.muted;
         let muted_for_clock = self.try_set_mute(true);
+        if muted_for_clock {
+            self.muted = true;
+        }
 
         // UAC2 locks ClockSource while a streaming AltSetting is selected, so
         // SET_CUR during a rate change (48 kHz → 44.1 kHz) returns EBUSY.
@@ -2150,32 +2183,36 @@ impl AudioSink for UsbExclusiveSink {
             let actual = match self.set_sample_rate(&alt, requested_clock_rate) {
                 Ok(r) => r,
                 Err(e) => {
-                    if muted_for_clock {
+                    if muted_for_clock && !was_muted {
                         let _ = self.try_set_mute(false);
                     }
+                    self.muted = was_muted;
                     return Err(e);
                 }
             };
             if let Err(e) = self.set_interface(alt.interface_num, alt.alt_setting) {
-                if muted_for_clock {
+                if muted_for_clock && !was_muted {
                     let _ = self.try_set_mute(false);
                 }
+                self.muted = was_muted;
                 return Err(e);
             }
             actual
         } else {
             if let Err(e) = self.set_interface(alt.interface_num, alt.alt_setting) {
-                if muted_for_clock {
+                if muted_for_clock && !was_muted {
                     let _ = self.try_set_mute(false);
                 }
+                self.muted = was_muted;
                 return Err(e);
             }
             match self.set_sample_rate(&alt, requested_clock_rate) {
                 Ok(r) => r,
                 Err(e) => {
-                    if muted_for_clock {
+                    if muted_for_clock && !was_muted {
                         let _ = self.try_set_mute(false);
                     }
+                    self.muted = was_muted;
                     return Err(e);
                 }
             }
@@ -2261,19 +2298,35 @@ impl AudioSink for UsbExclusiveSink {
         if total_frames == 0 {
             return Ok(0);
         }
-        // First real PCM after a muted open or pause. One silence URB while
-        // MUTE is still on, then unmute, then the caller's samples — untouched.
+        // First real PCM after a muted open or pause. Queue enough silence URBs
+        // while MUTE is still on so the pipe stays active past SILENCE_INTO_MUTE_MS,
+        // then unmute with retry, then queue the caller's samples untouched.
         if self.muted {
+            let is_mock = matches!(self.transport, UsbTransport::Mock(_));
             if !alt.is_raw_dsd {
-                let _ = self.submit_one_pcm_urb_unblocking(false);
-                if !matches!(self.transport, UsbTransport::Mock(_)) {
+                let silence_urbs = if is_mock {
+                    1
+                } else {
+                    (((crate::antipop::SILENCE_INTO_MUTE_MS as f64 + 8.0)
+                        / self.out_urb_duration_ms.max(1.0))
+                    .ceil() as usize)
+                        .clamp(1, 4)
+                };
+                for _ in 0..silence_urbs {
+                    if !self.submit_one_pcm_urb_unblocking(false) {
+                        break;
+                    }
+                }
+                if !is_mock {
                     std::thread::sleep(std::time::Duration::from_millis(
                         crate::antipop::SILENCE_INTO_MUTE_MS,
                     ));
                 }
             }
-            let _ = self.set_mute(false);
-            self.muted = false;
+            let _ = self.unmute_with_retry();
+            if !is_mock {
+                self.reap_completed_urbs();
+            }
         }
         // Music has not been queued yet, so this must not see `stream_started`.
         self.note_entry_underrun();
@@ -2397,8 +2450,7 @@ impl AudioSink for UsbExclusiveSink {
         // Raw DSD is not padded with a PCM silence URB. Unmute only once a
         // real DSD frame is in hand, so open()'s mute survives the prebuffer.
         if self.muted {
-            let _ = self.set_mute(false);
-            self.muted = false;
+            let _ = self.unmute_with_retry();
         }
         self.reap_completed_urbs();
         self.note_entry_underrun();
@@ -2690,6 +2742,9 @@ impl AudioSink for UsbExclusiveSink {
                     urb.signr = 0;
                     urb.usercontext = slot_idx as *mut c_void;
 
+                    if self.muted {
+                        let _ = self.unmute_with_retry();
+                    }
                     if self.submit_out_urb(slot_idx).is_ok() {
                         self.feedback_tracker = next_tracker;
                         self.pending_dsd_read_off += total_urb_words * word_bytes;
@@ -2776,6 +2831,9 @@ impl AudioSink for UsbExclusiveSink {
                 urb.signr = 0;
                 urb.usercontext = slot_idx as *mut c_void;
 
+                if self.muted {
+                    let _ = self.unmute_with_retry();
+                }
                 if self.submit_out_urb(slot_idx).is_ok() {
                     self.feedback_tracker = next_tracker;
                     self.pending_read_off += total_urb_frames * ch;
@@ -4087,6 +4145,8 @@ mod tests {
     struct SafetyAuditState {
         events: Vec<String>,
         stall_mute: bool,
+        unmute_fail_remaining: usize,
+        fail_set_iface: bool,
         stall_vol_ch: Option<u8>,
         stall_all_vol: bool,
         stall_get_cur: bool,
@@ -4106,6 +4166,10 @@ mod tests {
                 USBDEVFS_IOCTL | USBDEVFS_CLAIMINTERFACE => Ok(0),
                 USBDEVFS_SETINTERFACE => {
                     let si = unsafe { &*(arg as *const UsbDevFsSetInterface) };
+                    if st.fail_set_iface {
+                        st.events.push(format!("set_iface_err:{}:{}", si.interface, si.altsetting));
+                        return Err((Some(libc::EPIPE), "EPIPE".to_string()));
+                    }
                     st.events.push(format!("set_iface:{}:{}", si.interface, si.altsetting));
                     Ok(0)
                 }
@@ -4118,6 +4182,11 @@ mod tests {
                         if st.stall_mute {
                             st.events.push(format!("mute_stall:{v}"));
                             return Err((Some(libc::EPIPE), "STALL".to_string()));
+                        }
+                        if v == 0 && st.unmute_fail_remaining > 0 {
+                            st.unmute_fail_remaining -= 1;
+                            st.events.push("mute_ebusy:0".to_string());
+                            return Err((Some(libc::EBUSY), "EBUSY".to_string()));
                         }
                         st.events.push(format!("mute:{v}"));
                         return Ok(1);
@@ -4845,5 +4914,105 @@ mod tests {
                 "reuse must not send SET_CUR volume: {again:?}"
             );
         }
+    }
+
+    #[test]
+    fn unmute_with_retry_recovers_from_transient_ebusy_and_never_sticks_muted() {
+        let raw = build_uac1_per_ch_vol_descriptor();
+        let state = std::sync::Arc::new(std::sync::Mutex::new(SafetyAuditState::default()));
+        let mut sink = UsbExclusiveSink::with_mock_transport(
+            &raw,
+            "RetryUnmute".to_string(),
+            UsbExclusiveConfig {
+                volume_control_mode: "fixed_100".to_string(),
+                smooth_volume_handoff: false,
+                ..UsbExclusiveConfig::default()
+            },
+            Box::new(SafetyAuditTransport { state: state.clone() }),
+        )
+        .expect("sink");
+        sink.open(&StreamConfig {
+            sample_rate: 48_000,
+            bit_depth: 24,
+            channels: 2,
+            is_dsd: false,
+            bit_perfect: true,
+        })
+        .expect("open");
+        assert!(sink.muted);
+
+        // 2 transient EBUSY failures succeed on 3rd attempt within a single write.
+        state.lock().unwrap().events.clear();
+        state.lock().unwrap().unmute_fail_remaining = 2;
+        let pcm = vec![0x1000_0000i32; 4096 * 2];
+        sink.write_pcm_i32(&pcm, 24).expect("write with transient ebusy");
+        assert!(!sink.muted, "3rd unmute attempt must clear muted flag");
+        let events = state.lock().unwrap().events.clone();
+        assert_eq!(events.iter().filter(|e| *e == "mute_ebusy:0").count(), 2);
+        assert!(events.iter().any(|e| e == "mute:0"));
+        assert!(!events.iter().any(|e| e.starts_with("vol:")));
+
+        // Pause -> 3 consecutive EBUSY failures leave self.muted = true so next write retries.
+        sink.pause();
+        assert!(sink.muted);
+        state.lock().unwrap().events.clear();
+        state.lock().unwrap().unmute_fail_remaining = 3;
+        sink.write_pcm_i32(&pcm, 24).expect("write while all 3 unmute retries fail");
+        assert!(sink.muted, "failed unmute must keep muted = true for retry");
+        assert_eq!(
+            state.lock().unwrap().events.iter().filter(|e| *e == "mute_ebusy:0").count(),
+            3
+        );
+
+        // Next write succeeds immediately once EBUSY clears.
+        state.lock().unwrap().events.clear();
+        sink.write_pcm_i32(&pcm, 24).expect("write recovers mute");
+        assert!(!sink.muted, "subsequent write must retry and clear muted");
+        assert!(state.lock().unwrap().events.iter().any(|e| e == "mute:0"));
+        assert!(!state.lock().unwrap().events.iter().any(|e| e.starts_with("vol:")));
+    }
+
+    #[test]
+    fn open_error_after_pause_preserves_muted_and_does_not_unmute() {
+        let raw = build_uac1_per_ch_vol_descriptor();
+        let state = std::sync::Arc::new(std::sync::Mutex::new(SafetyAuditState::default()));
+        let mut sink = UsbExclusiveSink::with_mock_transport(
+            &raw,
+            "OpenErrMute".to_string(),
+            UsbExclusiveConfig {
+                volume_control_mode: "fixed_100".to_string(),
+                smooth_volume_handoff: false,
+                ..UsbExclusiveConfig::default()
+            },
+            Box::new(SafetyAuditTransport { state: state.clone() }),
+        )
+        .expect("sink");
+        sink.open(&StreamConfig {
+            sample_rate: 48_000,
+            bit_depth: 24,
+            channels: 2,
+            is_dsd: false,
+            bit_perfect: true,
+        })
+        .expect("initial open");
+        sink.pause();
+        assert!(sink.muted);
+
+        state.lock().unwrap().events.clear();
+        state.lock().unwrap().fail_set_iface = true;
+        // Force a real altsetting change (not reuse) so set_interface fails.
+        sink.active_rate = 0;
+        let err = sink.open(&StreamConfig {
+            sample_rate: 48_000,
+            bit_depth: 24,
+            channels: 2,
+            is_dsd: false,
+            bit_perfect: true,
+        });
+        assert!(err.is_err());
+        assert!(sink.muted, "failed reopen while paused must keep muted = true");
+        let events = state.lock().unwrap().events.clone();
+        assert!(!events.iter().any(|e| e == "mute:0"), "must not unmute paused DAC on open error: {events:?}");
+        assert!(!events.iter().any(|e| e.starts_with("vol:")), "fixed_100 must never send vol SET_CUR: {events:?}");
     }
 }

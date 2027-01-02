@@ -3028,17 +3028,21 @@ function audiophileEventIsCurrent(playSeq: number | undefined): boolean {
 /** Pause and drop the queued expo-audio item before Rust takes the output. */
 function silenceDefaultPlayer(): void {
   queuedNext = null;
-  const p = activePlayer();
-  if (!p) return;
-  try {
-    p.pause();
-  } catch {
-    // ignore
-  }
-  try {
-    p.clearNextSource();
-  } catch {
-    // ignore
+  cancelHandoff();
+  cutCrossfade();
+  stopBgRetry();
+  for (const p of players) {
+    if (!p) continue;
+    try {
+      p.pause();
+    } catch {
+      // ignore
+    }
+    try {
+      p.clearNextSource();
+    } catch {
+      // ignore
+    }
   }
 }
 
@@ -3487,8 +3491,9 @@ function cancelHandoff() {
  *  position (classic behavior; handoff fallback and the path for paused case). */
 function hardReload(index: number, sec: number, autoplay: boolean) {
   void (async () => {
-    await loadIndex(index, autoplay);
-    if (sec > 0) seekActive(sec);
+    const useAudioCore = audiophileActive || shouldUseAudiophileEngine();
+    await loadIndex(index, autoplay, useAudioCore ? sec : undefined);
+    if (!audiophileActive && sec > 0) seekActive(sec);
   })();
 }
 
@@ -4176,14 +4181,15 @@ async function reloadCurrent(atSec: number, autoplay: boolean): Promise<boolean>
   // so the URL and token are the current ones, not the request that just died
   // and not the primary server's when the song belongs to another.
   if (song._serverKey) useAuthStore.getState().resolveAuthFor(song._serverKey);
-  if (!(await loadIndex(index, autoplay))) return false;
+  const useAudioCore = audiophileActive || shouldUseAudiophileEngine();
+  if (!(await loadIndex(index, autoplay, useAudioCore ? resumePos : undefined))) return false;
   // `loadIndex` starts the song at zero, which is right for everything else
   // that calls it: what failed here was in the middle of one. And only if it is
   // still the same song, since anything the person did while this loaded owns
   // the player now.
   const now = usePlayerStore.getState();
   if (now.queue[now.index]?.id !== song.id) return true;
-  if (resumePos > 0) {
+  if (resumePos > 0 && !audiophileActive) {
     seekActive(resumePos);
     usePlayerStore.setState({ positionSec: resumePos });
   }
@@ -5019,8 +5025,10 @@ function attachAppState() {
     // the toast the background never showed.
     if (bgWaiting) {
       stopBgRetry();
-      usePlayerStore.setState({ isPlaying: false, isBuffering: false });
-      useToast.getState().show(tg("Couldn't play the song"));
+      if (!audiophileActive) {
+        usePlayerStore.setState({ isPlaying: false, isBuffering: false });
+        useToast.getState().show(tg("Couldn't play the song"));
+      }
     }
   });
 }
