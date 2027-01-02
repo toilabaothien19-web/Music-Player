@@ -478,13 +478,15 @@ fn sim1_bit_perfect_bit_exact_pcm_and_dop() {
             bit_perfect: true,
         };
         sink.open(&stream_cfg).unwrap();
+        // Open queues one silence URB ahead of the song. The song itself stays bit-exact.
+        let silence_prefix = state.lock().unwrap().completed_out_bytes.len();
         let written = sink.write_pcm_i32(&pcm, neg_bits).unwrap();
         assert_eq!(written, pcm.len() / 2);
 
         let emitted: Vec<i32> = state
             .lock()
             .unwrap()
-            .completed_out_bytes
+            .completed_out_bytes[silence_prefix..]
             .chunks_exact(4)
             .map(|b| i32::from_le_bytes([b[0], b[1], b[2], b[3]]))
             .collect();
@@ -587,6 +589,7 @@ fn sim2_usb_exclusive_iso_packing_and_uac2_feedback() {
             bit_perfect: true,
         })
         .unwrap();
+        let silence_prefix = state.lock().unwrap().completed_out_bytes.len();
 
         let min_pkt_bytes = ((rate as usize) / 8_000).max(1) * bpf;
         let max_pkt_bytes = (((rate as usize) + 7_999) / 8_000 + 1) * bpf;
@@ -616,8 +619,7 @@ fn sim2_usb_exclusive_iso_packing_and_uac2_feedback() {
             assert_eq!(len as usize % bpf, 0, "unaligned packet size at {rate}Hz");
         }
         // Verify zero L/R channel swap and exact sample continuity.
-        let emitted: Vec<i32> = st
-            .completed_out_bytes
+        let emitted: Vec<i32> = st.completed_out_bytes[silence_prefix..]
             .chunks_exact(4)
             .map(|b| i32::from_le_bytes([b[0], b[1], b[2], b[3]]))
             .collect();
@@ -691,12 +693,6 @@ fn sim3_usb_ebusy_recovery_hot_unplug_and_sink_dead_object() {
     // 3B: Sustained EBUSY (7x) triggers 1-shot soft recovery and succeeds with urb_errors == 0.
     {
         let state = Arc::new(Mutex::new(MockUsbState::default()));
-        {
-            let mut st = state.lock().unwrap();
-            for _ in 0..7 {
-                st.pending_submit_errnos.push_back(libc::EBUSY);
-            }
-        }
         let mut sink = UsbExclusiveSink::with_mock_transport(
             &desc,
             "MockDAC".into(),
@@ -712,7 +708,15 @@ fn sim3_usb_ebusy_recovery_hot_unplug_and_sink_dead_object() {
             bit_perfect: true,
         })
         .unwrap();
-        state.lock().unwrap().ops.clear();
+        // After open: the opening silence URB must not eat the EBUSY streak.
+        {
+            let mut st = state.lock().unwrap();
+            st.pending_submit_errnos.clear();
+            for _ in 0..7 {
+                st.pending_submit_errnos.push_back(libc::EBUSY);
+            }
+            st.ops.clear();
+        }
         assert_eq!(sink.write_pcm_i32(&chunk, 32).unwrap(), 4096);
         assert_eq!(sink.telemetry().urb_errors, 0);
         let ops = state.lock().unwrap().ops.clone();

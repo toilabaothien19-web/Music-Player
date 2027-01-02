@@ -9,6 +9,8 @@
 
 use std::f64::consts::PI;
 
+use crate::antipop::RelayDip;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FilterType {
     Peaking,
@@ -195,6 +197,130 @@ fn strip_prefix_ci<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
     }
 }
 
+/// 44.1 and 48 kHz are where RBJ shelves and peaks collapse before 20 kHz.
+fn use_matched_biquad(sample_rate: f64, kind: FilterType) -> bool {
+    let rate = sample_rate.round() as u32;
+    matches!(rate, 44_100 | 48_000)
+        && matches!(kind, FilterType::Peaking | FilterType::LowShelf | FilterType::HighShelf)
+}
+
+fn coeffs_stable(b0: f64, b1: f64, b2: f64, a1: f64, a2: f64) -> bool {
+    [b0, b1, b2, a1, a2].iter().all(|c| c.is_finite())
+        && a2.abs() < 1.0
+        && a1.abs() < 1.0 + a2
+}
+
+/// Orfanidis peaking (prescribed bandwidth, de-cramped toward Nyquist).
+/// `None` means the RBJ cookbook is the safe fallback.
+fn orfanidis_peaking(fs: f64, f0: f64, q: f64, gain_db: f64) -> Option<(f64, f64, f64, f64, f64)> {
+    let g = 10.0_f64.powf(gain_db / 20.0);
+    let g0 = 1.0;
+    let gb = 10.0_f64.powf(gain_db / 40.0);
+    if !g.is_finite() || (g - 1.0).abs() < 1e-8 {
+        return None;
+    }
+    let w0 = 2.0 * PI * f0 / fs;
+    if !(w0.is_finite() && w0 > 0.0 && w0 < PI * 0.98) {
+        return None;
+    }
+    let dw = (w0 / q.max(0.05)).clamp(1e-6, PI * 0.98);
+    let num = gb * gb - g0 * g0;
+    let den = g * g - gb * gb;
+    if num == 0.0 || den == 0.0 || num.signum() != den.signum() {
+        return None;
+    }
+    let half = (dw * 0.5).clamp(1e-8, PI * 0.49);
+    let beta = (num / den).sqrt() * half.tan();
+    if !beta.is_finite() || beta <= 0.0 {
+        return None;
+    }
+    let den_b = 1.0 + beta;
+    let (b0, b1, b2, a1, a2) = (
+        (g0 + g * beta) / den_b,
+        (-2.0 * g0 * w0.cos()) / den_b,
+        (g0 - g * beta) / den_b,
+        (-2.0 * w0.cos()) / den_b,
+        (1.0 - beta) / den_b,
+    );
+    if coeffs_stable(b0, b1, b2, a1, a2) {
+        Some((b0, b1, b2, a1, a2))
+    } else {
+        None
+    }
+}
+
+/// Shelf with the Nyquist gain set to the analog shelf's extreme, via the
+/// Orfanidis coefficient identities. Falls back when the pole would leave
+/// the unit circle.
+fn matched_shelf(low: bool, fs: f64, f0: f64, q: f64, gain_db: f64) -> Option<(f64, f64, f64, f64, f64)> {
+    let g = 10.0_f64.powf(gain_db / 20.0);
+    if !g.is_finite() || (g - 1.0).abs() < 1e-8 {
+        return None;
+    }
+    let w0 = 2.0 * PI * f0 / fs;
+    if !(w0.is_finite() && w0 > 0.0 && w0 < PI * 0.98) {
+        return None;
+    }
+    let g0 = if low { g } else { 1.0 };
+    let g1 = if low { 1.0 } else { g };
+    let omega = (w0 * 0.5).tan();
+    if !omega.is_finite() || omega <= 0.0 {
+        return None;
+    }
+    let w2 = omega * omega;
+    let a = (omega / q.max(0.05)).clamp(1e-8, 1e6);
+    let b = a * (g0 * g1).sqrt();
+    let den = 1.0 + w2 + a;
+    if !den.is_finite() || den.abs() < 1e-18 {
+        return None;
+    }
+    let (b0, b1, b2, a1, a2) = (
+        (g1 + g0 * w2 + b) / den,
+        (-2.0 * (g1 - g0 * w2)) / den,
+        (g1 + g0 * w2 - b) / den,
+        (-2.0 * (1.0 - w2)) / den,
+        (1.0 + w2 - a) / den,
+    );
+    if coeffs_stable(b0, b1, b2, a1, a2) {
+        Some((b0, b1, b2, a1, a2))
+    } else {
+        None
+    }
+}
+
+fn matched_biquad(
+    kind: FilterType,
+    fs: f64,
+    f0: f64,
+    q: f64,
+    gain_db: f64,
+) -> Option<(f64, f64, f64, f64, f64)> {
+    match kind {
+        FilterType::Peaking => orfanidis_peaking(fs, f0, q, gain_db),
+        FilterType::LowShelf => matched_shelf(true, fs, f0, q, gain_db),
+        FilterType::HighShelf => matched_shelf(false, fs, f0, q, gain_db),
+        _ => None,
+    }
+}
+
+/// Magnitude in dB of `H(e^jw) = (b0 + b1 z^-1 + b2 z^-2) / (1 + a1 z^-1 + a2 z^-2)`.
+pub fn biquad_magnitude_db(b0: f64, b1: f64, b2: f64, a1: f64, a2: f64, omega: f64) -> f64 {
+    let c1 = omega.cos();
+    let s1 = omega.sin();
+    let c2 = (2.0 * omega).cos();
+    let s2 = (2.0 * omega).sin();
+    let nr = b0 + b1 * c1 + b2 * c2;
+    let ni = -(b1 * s1 + b2 * s2);
+    let dr = 1.0 + a1 * c1 + a2 * c2;
+    let di = -(a1 * s1 + a2 * s2);
+    let mag = ((nr * nr + ni * ni) / (dr * dr + di * di)).sqrt();
+    if mag > 0.0 && mag.is_finite() {
+        20.0 * mag.log10()
+    } else {
+        -120.0
+    }
+}
+
 /// 64-bit float Direct Form II Transposed Biquad IIR filter (RBJ Audio EQ Cookbook).
 #[derive(Debug, Clone)]
 pub struct BiquadFilter {
@@ -220,6 +346,20 @@ impl BiquadFilter {
         let q = finite_or(spec.q, 0.7071).clamp(0.05, 50.0);
         let gain_db = finite_or(spec.gain_db, 0.0).clamp(-30.0, 30.0);
         let a = 10.0_f64.powf(gain_db / 40.0);
+        let ch_count = channels.max(1);
+        if use_matched_biquad(sr, spec.filter_type) {
+            if let Some((b0, b1, b2, a1, a2)) = matched_biquad(spec.filter_type, sr, fc, q, gain_db) {
+                return Self {
+                    b0,
+                    b1,
+                    b2,
+                    a1,
+                    a2,
+                    z1: vec![0.0; ch_count],
+                    z2: vec![0.0; ch_count],
+                };
+            }
+        }
         let w0 = 2.0 * PI * fc / sr;
         let cos_w0 = w0.cos();
         let sin_w0 = w0.sin();
@@ -298,7 +438,6 @@ impl BiquadFilter {
             ),
         };
 
-        let ch_count = channels.max(1);
         if !a0.is_finite() || a0.abs() < 1e-12 {
             return Self {
                 b0: 1.0,
@@ -351,6 +490,115 @@ impl BiquadFilter {
 #[inline]
 pub fn db_to_linear(db: f64) -> f64 {
     10.0_f64.powf(db / 20.0)
+}
+
+/// Inter-sample ceiling. Only engaged while a DSP stage can actually raise level.
+pub const SAFE_HEADROOM_CEILING_DB: f64 = -0.1;
+pub const SAFE_HEADROOM_WINDOW: usize = 512;
+
+pub fn safe_headroom_enabled(
+    bit_perfect: bool,
+    raw_dsd: bool,
+    peq_on: bool,
+    replay_gain_active: bool,
+    other_dsp: bool,
+) -> bool {
+    !bit_perfect && !raw_dsd && (peq_on || replay_gain_active || other_dsp)
+}
+
+/// Look-ahead peak guard. While the window stays under the ceiling and the
+/// gain is already unity, samples are not multiplied or rounded.
+#[derive(Debug, Clone)]
+pub struct SafeHeadroom {
+    ceiling: f64,
+    gain: f64,
+}
+
+impl Default for SafeHeadroom {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl SafeHeadroom {
+    pub fn new() -> Self {
+        Self {
+            ceiling: db_to_linear(SAFE_HEADROOM_CEILING_DB),
+            gain: 1.0,
+        }
+    }
+
+    pub fn gain(&self) -> f64 {
+        self.gain
+    }
+
+    /// `true` when `samples` was left bit-for-bit alone.
+    pub fn process(&mut self, samples: &mut [f64], channels: usize) -> bool {
+        let ch = channels.max(1);
+        let frames = samples.len() / ch;
+        if frames == 0 {
+            return true;
+        }
+        let ceiling = self.ceiling;
+        let window_peak = |samples: &[f64], from: usize| -> f64 {
+            let end = (from + SAFE_HEADROOM_WINDOW).min(frames);
+            let mut peak = 0.0_f64;
+            for frame in from..end {
+                for c in 0..ch {
+                    let v = samples[frame * ch + c];
+                    let a = if v.is_finite() { v.abs() } else { ceiling };
+                    if a > peak {
+                        peak = a;
+                    }
+                }
+            }
+            peak
+        };
+        let whole = window_peak(samples, 0);
+        let mut global = whole;
+        let mut at = SAFE_HEADROOM_WINDOW;
+        while at < frames {
+            global = global.max(window_peak(samples, at));
+            at += SAFE_HEADROOM_WINDOW;
+        }
+        let idle_target = if global <= ceiling { 1.0 } else { ceiling / global };
+        if self.gain == 1.0 && idle_target == 1.0 {
+            return true;
+        }
+        for i in 0..frames {
+            let peak = window_peak(samples, i);
+            let target = if peak <= ceiling || peak <= f64::EPSILON {
+                1.0
+            } else {
+                ceiling / peak
+            };
+            let coeff = if target < self.gain { 0.45 } else { 0.08 };
+            self.gain += (target - self.gain) * coeff;
+            if !self.gain.is_finite() || self.gain < 0.0 {
+                self.gain = 0.0;
+            }
+            let over = (0..ch).any(|c| {
+                let v = samples[i * ch + c];
+                v.is_finite() && v.abs() * self.gain > ceiling
+            });
+            let applied = if over && whole > 0.0 {
+                self.gain.min(ceiling / whole.max(ceiling))
+            } else {
+                self.gain
+            };
+            if (applied - 1.0).abs() > 1e-15 {
+                for c in 0..ch {
+                    let idx = i * ch + c;
+                    let v = samples[idx];
+                    samples[idx] = if v.is_finite() { v * applied } else { 0.0 };
+                }
+            }
+        }
+        if (self.gain - 1.0).abs() < 1e-12 {
+            self.gain = 1.0;
+        }
+        false
+    }
 }
 
 pub const REPLAY_GAIN_MIN_DB: f64 = -18.0;
@@ -1250,6 +1498,8 @@ pub struct DspPipeline {
     smoothed_duck_gain: f64,
     reset_fade_pos: usize,
     reset_fade_total: usize,
+    relay: RelayDip,
+    safe_headroom: SafeHeadroom,
 }
 
 const RESET_FADE_MS: f64 = 9.0;
@@ -1309,6 +1559,8 @@ impl DspPipeline {
             gain_right: 1.0,
             reset_fade_pos: 0,
             reset_fade_total: 0,
+            relay: RelayDip::idle(),
+            safe_headroom: SafeHeadroom::new(),
         };
         p.rebuild(true);
         p
@@ -1320,10 +1572,15 @@ impl DspPipeline {
         }
         let filters_changed = self.config.peq_enabled != config.peq_enabled
             || self.config.peq_filters != config.peq_filters;
+        let topology_changed = filters_changed
+            || self.config.bit_perfect != config.bit_perfect
+            || self.config.crossfeed_enabled != config.crossfeed_enabled
+            || self.config.convolver_enabled != config.convolver_enabled;
+        let was_processing = !self.config.bit_perfect;
         self.config = config;
         self.rebuild(filters_changed);
-        if filters_changed && !self.config.bit_perfect {
-            self.arm_reset_fade();
+        if topology_changed && (was_processing || !self.config.bit_perfect) {
+            self.relay = RelayDip::start(self.sample_rate.round().max(1.0) as u32);
         }
     }
 
@@ -1343,6 +1600,7 @@ impl DspPipeline {
         (self.smoothed_digital_gain - 1.0).abs() >= 1e-6
             || (self.smoothed_duck_gain - 1.0).abs() >= 1e-6
             || self.reset_fade_pos < self.reset_fade_total
+            || self.relay.active()
     }
 
     pub fn set_format(&mut self, sample_rate: u32, channels: usize) {
@@ -1514,6 +1772,8 @@ impl DspPipeline {
         }
         self.skip_silence.reset();
         self.speed_proc.reset();
+        self.relay = RelayDip::idle();
+        self.safe_headroom = SafeHeadroom::new();
         if !self.config.bit_perfect
             || self.config.digital_volume_db < -0.05
             || self.config.duck_gain_db < -0.05
@@ -1549,6 +1809,17 @@ impl DspPipeline {
         defer_tpdf_dither: bool,
     ) {
         if self.config.bit_perfect {
+            if self.relay.active() {
+                let ch = self.channels.max(1);
+                for frame in samples.chunks_exact_mut(ch) {
+                    let g = self.relay.next_gain();
+                    if (g - 1.0).abs() > 1e-15 {
+                        for s in frame.iter_mut() {
+                            *s *= g;
+                        }
+                    }
+                }
+            }
             return;
         }
         let ch_count = self.channels;
@@ -1569,7 +1840,7 @@ impl DspPipeline {
             };
             let dig_gain = self.step_smoothed_digital_gain(dig_alpha);
             let duck_gain = self.step_smoothed_duck_gain(dig_alpha);
-            let frame_gain = base_gain * dig_gain * duck_gain * ramp;
+            let frame_gain = base_gain * dig_gain * duck_gain * ramp * self.relay.next_gain();
             for (ch, s) in frame.iter_mut().enumerate() {
                 let mut v = *s * frame_gain;
                 if self.config.peq_enabled {
@@ -1626,6 +1897,18 @@ impl DspPipeline {
                     frame[0] = soft_limit_f64(v);
                 }
             }
+        }
+        if safe_headroom_enabled(
+            false,
+            false,
+            self.config.peq_enabled,
+            (self.rg_linear - 1.0).abs() > 1e-6 || (self.preamp_linear - 1.0).abs() > 1e-6,
+            self.config.crossfeed_enabled
+                || self.convolver.is_some()
+                || (self.digital_vol_linear - 1.0).abs() > 1e-4
+                || (self.duck_gain_linear - 1.0).abs() > 1e-4,
+        ) {
+            self.safe_headroom.process(samples, ch_count);
         }
     }
 
@@ -1691,7 +1974,7 @@ impl DspPipeline {
             };
             let dig_gain = self.step_smoothed_digital_gain(alpha);
             let duck_gain = self.step_smoothed_duck_gain(alpha);
-            let gain = dig_gain * duck_gain * ramp;
+            let gain = dig_gain * duck_gain * ramp * self.relay.next_gain();
             for s in frame.iter_mut() {
                 *s = (*s * gain).clamp(-1.0, 1.0);
             }
@@ -2435,5 +2718,145 @@ mod tests {
         let mut buf2 = vec![1.0f64; 16 * 2];
         dsp_duck.apply_digital_volume_only(&mut buf2);
         assert!(buf2[0].abs() < 0.001, "duck reset fade should start at 0, got {}", buf2[0]);
+    }
+
+    #[test]
+    fn safe_headroom_is_bit_exact_under_the_ceiling_and_holds_peaks() {
+        assert!(!safe_headroom_enabled(true, false, true, true, true));
+        assert!(!safe_headroom_enabled(false, true, true, true, true));
+        assert!(safe_headroom_enabled(false, false, true, false, false));
+        assert!(!safe_headroom_enabled(false, false, false, false, false));
+
+        let mut guard = SafeHeadroom::new();
+        let mut quiet = vec![0.25_f64, -0.5, 0.1, -0.2];
+        let before = quiet.clone();
+        assert!(guard.process(&mut quiet, 2));
+        assert_eq!(quiet, before);
+        assert_eq!(guard.gain(), 1.0);
+
+        let mut hot = vec![0.0_f64; 512 * 2];
+        for s in hot.iter_mut().skip(400 * 2) {
+            *s = 2.0;
+        }
+        assert!(!guard.process(&mut hot, 2));
+        let peak = hot.iter().fold(0.0_f64, |m, s| m.max(s.abs()));
+        let ceiling = db_to_linear(SAFE_HEADROOM_CEILING_DB);
+        assert!(peak <= ceiling + 1e-6, "peak {peak} ceiling {ceiling}");
+        assert!(hot.iter().take(32).all(|s| s.abs() < 0.2));
+    }
+
+    #[test]
+    fn matched_biquad_holds_the_highs_at_44k_and_48k_and_stays_stable() {
+        fn rbj_peaking(fs: f64, f0: f64, q: f64, gain_db: f64) -> (f64, f64, f64, f64, f64) {
+            let a = 10.0_f64.powf(gain_db / 40.0);
+            let w0 = 2.0 * PI * f0 / fs;
+            let alpha = w0.sin() / (2.0 * q);
+            let b0 = 1.0 + alpha * a;
+            let b1 = -2.0 * w0.cos();
+            let b2 = 1.0 - alpha * a;
+            let a0 = 1.0 + alpha / a;
+            let a1 = -2.0 * w0.cos();
+            let a2 = 1.0 - alpha / a;
+            let inv = 1.0 / a0;
+            (b0 * inv, b1 * inv, b2 * inv, a1 * inv, a2 * inv)
+        }
+        for &rate in &[44_100.0_f64, 48_000.0] {
+            for &fc in &[1_000.0, 10_000.0, 16_000.0] {
+                for &gain in &[6.0, -6.0, 0.1] {
+                    for kind in [FilterType::Peaking, FilterType::LowShelf, FilterType::HighShelf] {
+                        match matched_biquad(kind, rate, fc, 0.7, gain) {
+                            Some((b0, b1, b2, a1, a2)) => {
+                                assert!(
+                                    coeffs_stable(b0, b1, b2, a1, a2),
+                                    "{kind:?} {rate} {fc} {gain}"
+                                );
+                            }
+                            None => {
+                                let bq = BiquadFilter::from_spec(
+                                    &PeqFilterSpec {
+                                        enabled: true,
+                                        filter_type: kind,
+                                        freq_hz: fc,
+                                        gain_db: gain,
+                                        q: 0.7,
+                                    },
+                                    rate,
+                                    1,
+                                );
+                                assert!(
+                                    bq.b0.is_finite()
+                                        && bq.b1.is_finite()
+                                        && bq.b2.is_finite()
+                                        && bq.a1.is_finite()
+                                        && bq.a2.is_finite(),
+                                    "RBJ fallback must stay finite"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+            let (b0, b1, b2, a1, a2) = orfanidis_peaking(rate, 16_000.0, 0.707, 6.0).unwrap();
+            let omega = 2.0 * PI * 16_000.0 / rate;
+            let matched_db = biquad_magnitude_db(b0, b1, b2, a1, a2, omega);
+            let (rb0, rb1, rb2, ra1, ra2) = rbj_peaking(rate, 16_000.0, 0.707, 6.0);
+            let rbj_db = biquad_magnitude_db(rb0, rb1, rb2, ra1, ra2, omega);
+            assert!(
+                (matched_db - 6.0).abs() < (rbj_db - 6.0).abs() || (matched_db - 6.0).abs() < 1.0,
+                "matched {matched_db} rbj {rbj_db} at {rate}"
+            );
+            let (hb0, hb1, hb2, ha1, ha2) = matched_shelf(false, rate, 8_000.0, 0.7, 6.0).unwrap();
+            let nyquist = biquad_magnitude_db(hb0, hb1, hb2, ha1, ha2, PI * 0.999);
+            assert!(
+                (nyquist - 6.0).abs() < 1.5,
+                "high shelf at nyquist is {nyquist} dB, rate {rate}"
+            );
+        }
+        assert!(orfanidis_peaking(44_100.0, 1_000.0, 0.7, f64::NAN).is_none());
+        assert!(matched_biquad(FilterType::Peaking, 44_100.0, 1_000.0, 0.7, 0.0).is_none());
+        let edge = BiquadFilter::from_spec(
+            &PeqFilterSpec {
+                enabled: true,
+                filter_type: FilterType::HighShelf,
+                freq_hz: 20_000.0,
+                gain_db: 30.0,
+                q: 0.05,
+            },
+            44_100.0,
+            2,
+        );
+        assert!(edge.b0.is_finite() && edge.a1.is_finite() && edge.a2.is_finite());
+    }
+
+    #[test]
+    fn hot_dsp_toggle_arms_a_relay_dip_instead_of_a_step() {
+        let mut dsp = DspPipeline::new(
+            DspConfig {
+                bit_perfect: false,
+                peq_enabled: false,
+                ..DspConfig::default()
+            },
+            48_000,
+            2,
+        );
+        assert!(!dsp.has_pending_gain_or_seek_ramp());
+        dsp.update_config(DspConfig {
+            bit_perfect: false,
+            peq_enabled: true,
+            peq_filters: vec![PeqFilterSpec {
+                enabled: true,
+                filter_type: FilterType::Peaking,
+                freq_hz: 1000.0,
+                q: 1.0,
+                gain_db: 3.0,
+            }],
+            ..DspConfig::default()
+        });
+        assert!(dsp.relay.active());
+        assert!(dsp.has_pending_gain_or_seek_ramp());
+        let mut buf = vec![0.5_f64; 8];
+        dsp.process_interleaved_f64(&mut buf);
+        assert!(buf[0].abs() > 0.2, "relay must not step to silence, got {}", buf[0]);
+        assert!(buf[0].abs() < 0.8, "relay must not jump, got {}", buf[0]);
     }
 }

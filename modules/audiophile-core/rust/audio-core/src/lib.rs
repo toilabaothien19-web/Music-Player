@@ -1,6 +1,7 @@
 //! `audio_core`: Audiophile Rust playback engine combining UAPP-style direct `usbdevfs`
 //! UAC1/UAC2 Bit-Perfect USB Audio and Salt Player-style multi-output + 64-bit DSP.
 
+pub mod antipop;
 pub mod cue;
 pub mod decoder;
 pub mod dsd;

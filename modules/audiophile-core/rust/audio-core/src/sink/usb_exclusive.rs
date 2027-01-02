@@ -9,7 +9,9 @@
 //!   Isochronous OUT EP, and Asynchronous Feedback IN EP.
 //! - Maintains an overlapping Isochronous OUT ring (UAC2 ~96–128 ms, UAC1 8–12 × 8) plus feedback IN URBs.
 //! - Hardware Volume (dB → UAC 8.8 signed fixed-point) and Mute via Feature Unit.
-//! - Immediate `USBDEVFS_DISCARDURB` on pause/detach for pop-free safe teardown.
+//! - Skip/stop fades the unsent tail and queues one silence URB before DISCARDURB.
+//! - A clock or altsetting change mutes, waits for the PLL, then opens on silence.
+//!   That path never sends a volume `SET_CUR` (`fixed_100` stays untouched).
 
 use std::ffi::c_void;
 
@@ -1869,6 +1871,141 @@ impl UsbExclusiveSink {
     }
 }
 
+impl UsbExclusiveSink {
+    /// Fade whatever PCM has not been queued yet, then one silence URB if a
+    /// slot is already free. Never blocks and never takes the soft-recovery
+    /// path (that path may send a volume `SET_CUR`).
+    fn queue_antipop_tail(&mut self) {
+        if self.detached || self.usb_dead || self.out_urbs.is_empty() {
+            return;
+        }
+        if self.active_is_dsd || self.active_alt.as_ref().is_some_and(|a| a.is_raw_dsd) {
+            return;
+        }
+        let ch = self
+            .active_alt
+            .as_ref()
+            .map(|a| a.channels.max(1) as usize)
+            .unwrap_or(2);
+        let rate = self.active_rate.max(1);
+        if self.pending_read_off < self.pending_pcm.len() {
+            let tail = &mut self.pending_pcm[self.pending_read_off..];
+            crate::antipop::fade_interleaved_tail(
+                tail,
+                ch,
+                crate::antipop::fade_frames(rate, crate::antipop::ANTI_POP_FADE_MS),
+            );
+        }
+        let _ = self.submit_one_pcm_urb_unblocking(true);
+    }
+
+    /// One full OUT URB. `from_pending` copies the faded tail in front and
+    /// fills the rest with zeros; otherwise the URB is silence.
+    /// Returns false when the next slot is already in flight.
+    fn submit_one_pcm_urb_unblocking(&mut self, from_pending: bool) -> bool {
+        if self.detached || self.usb_dead || self.out_urbs.is_empty() {
+            return false;
+        }
+        let Some(alt) = self.active_alt.clone() else {
+            return false;
+        };
+        if alt.is_raw_dsd {
+            return false;
+        }
+        let Some(out_ep) = alt.out_endpoint.clone() else {
+            return false;
+        };
+        let ch = alt.channels.max(1) as usize;
+        let subslot = alt.subslot_size.max(2);
+        let n_pkts = self.packets_per_urb.max(1);
+        let max_pkt = (out_ep.max_packet_size as usize).max(1);
+        let bpf = (ch * subslot as usize).max(1);
+        let max_frames = (max_pkt / bpf).max(1);
+        let slot_idx = self.next_urb_idx % self.out_urbs.len();
+        if self.out_urbs.get(slot_idx).map(|s| s.in_flight).unwrap_or(true) {
+            return false;
+        }
+        let buf_cap_frames = self.out_urbs[slot_idx].data_buf.len() / bpf;
+        let Some((pkt_frames, total_frames, next_tracker)) = plan_pcm_urb_packets(
+            self.feedback_tracker.as_ref(),
+            n_pkts,
+            max_frames,
+            buf_cap_frames,
+            buf_cap_frames,
+        ) else {
+            return false;
+        };
+        if total_frames == 0 {
+            return false;
+        }
+        let mut pcm = vec![0i32; total_frames * ch];
+        if from_pending {
+            let avail = self.pending_pcm.len().saturating_sub(self.pending_read_off) / ch;
+            let copy_frames = avail.min(total_frames);
+            if copy_frames > 0 {
+                let src = self.pending_read_off;
+                let n = copy_frames * ch;
+                pcm[..n].copy_from_slice(&self.pending_pcm[src..src + n]);
+                self.pending_read_off += n;
+            }
+        }
+        let (pkt_sizes, buf_off) = pack_planned_pcm_urb(
+            &pcm,
+            0,
+            &pkt_frames,
+            ch,
+            subslot,
+            &mut self.out_urbs[slot_idx].data_buf,
+        );
+        if buf_off == 0 {
+            return false;
+        }
+        {
+            let slot = &mut self.out_urbs[slot_idx];
+            let data_ptr = slot.data_buf.as_mut_ptr() as *mut c_void;
+            {
+                let descs = slot.descs_mut();
+                for p in 0..n_pkts {
+                    descs[p].length = pkt_sizes.get(p).copied().unwrap_or(0) as u32;
+                    descs[p].actual_length = 0;
+                    descs[p].status = 0;
+                }
+            }
+            let urb = slot.urb_mut();
+            urb.urb_type = USBDEVFS_URB_TYPE_ISO;
+            urb.endpoint = out_ep.address;
+            urb.status = 0;
+            urb.flags = USBDEVFS_URB_ISO_ASAP;
+            urb.buffer = data_ptr;
+            urb.buffer_length = buf_off as i32;
+            urb.actual_length = 0;
+            urb.start_frame = 0;
+            urb.number_of_packets = n_pkts as i32;
+            urb.error_count = 0;
+            urb.signr = 0;
+            urb.usercontext = slot_idx as *mut c_void;
+        }
+        let urb_ptr = self.out_urbs[slot_idx].urb_arg();
+        match self.ioctl_raw_with_errno(USBDEVFS_SUBMITURB, urb_ptr) {
+            Ok(_) => {
+                self.feedback_tracker = next_tracker;
+                // A mock ioctl does not complete URBs. Leaving the slot in flight
+                // makes Drop wait out the discard timeout on every test open.
+                if !matches!(self.transport, UsbTransport::Mock(_)) {
+                    self.out_urbs[slot_idx].in_flight = true;
+                    if !self.stream_started {
+                        self.stream_started = true;
+                        self.stream_started_instant = Some(std::time::Instant::now());
+                    }
+                    self.next_urb_idx = self.next_urb_idx.wrapping_add(1);
+                }
+                true
+            }
+            Err(_) => false,
+        }
+    }
+}
+
 impl AudioSink for UsbExclusiveSink {
     fn name(&self) -> &str {
         "USB Exclusive (UAPP)"
@@ -1999,9 +2136,10 @@ impl AudioSink for UsbExclusiveSink {
             return Ok(negotiated_from(self, cfg, &alt, negotiated_rate));
         }
 
-        if self.config.smooth_volume_handoff {
-            let _ = self.set_mute(true);
-        }
+        // Mute whenever the Feature Unit can. Volume SET_CUR is not part of a
+        // clock change: fixed_100 must never be written 0 dB, and the DAC knob
+        // is left alone until the engine applies the level after open.
+        let muted_for_clock = self.try_set_mute(true);
 
         // UAC2 locks ClockSource while a streaming AltSetting is selected, so
         // SET_CUR during a rate change (48 kHz → 44.1 kHz) returns EBUSY.
@@ -2014,31 +2152,31 @@ impl AudioSink for UsbExclusiveSink {
             let actual = match self.set_sample_rate(&alt, requested_clock_rate) {
                 Ok(r) => r,
                 Err(e) => {
-                    if self.config.smooth_volume_handoff {
-                        let _ = self.set_mute(false);
+                    if muted_for_clock {
+                        let _ = self.try_set_mute(false);
                     }
                     return Err(e);
                 }
             };
             if let Err(e) = self.set_interface(alt.interface_num, alt.alt_setting) {
-                if self.config.smooth_volume_handoff {
-                    let _ = self.set_mute(false);
+                if muted_for_clock {
+                    let _ = self.try_set_mute(false);
                 }
                 return Err(e);
             }
             actual
         } else {
             if let Err(e) = self.set_interface(alt.interface_num, alt.alt_setting) {
-                if self.config.smooth_volume_handoff {
-                    let _ = self.set_mute(false);
+                if muted_for_clock {
+                    let _ = self.try_set_mute(false);
                 }
                 return Err(e);
             }
             match self.set_sample_rate(&alt, requested_clock_rate) {
                 Ok(r) => r,
                 Err(e) => {
-                    if self.config.smooth_volume_handoff {
-                        let _ = self.set_mute(false);
+                    if muted_for_clock {
+                        let _ = self.try_set_mute(false);
                     }
                     return Err(e);
                 }
@@ -2055,6 +2193,10 @@ impl AudioSink for UsbExclusiveSink {
         };
         if self.config.delayed_usb_link {
             std::thread::sleep(std::time::Duration::from_millis(120));
+        } else if !matches!(self.transport, UsbTransport::Mock(_)) {
+            // ESS-class PLLs (QX13 / ES9027SPRO) need ~25 ms after the clock moves.
+            // Mock transports skip the wait; the step order is what the tests lock.
+            std::thread::sleep(std::time::Duration::from_millis(crate::antipop::PLL_SETTLE_MS));
         }
 
         self.feedback_tracker = Some(FeedbackTracker::new(actual_clock_rate, packets_per_sec));
@@ -2088,14 +2230,12 @@ impl AudioSink for UsbExclusiveSink {
         self.next_urb_idx = 0;
 
         self.query_playback_volume_range();
-        if self.config.volume_control_mode != "fixed_100"
-            && !self.hw_volume_failed
-            && !(self.config.volume_control_mode == "digital" && self.volume_db >= -0.05)
-        {
-            let _ = self.set_hardware_volume_db(self.volume_db);
+        // Opening silence while still muted, then unmute. No volume SET_CUR.
+        if !cfg.is_dsd && !alt.is_raw_dsd {
+            let _ = self.submit_one_pcm_urb_unblocking(false);
         }
-        if self.config.smooth_volume_handoff {
-            let _ = self.set_mute(false);
+        if muted_for_clock {
+            let _ = self.try_set_mute(false);
         }
         self.muted = false;
         self.submit_feedback_urbs(&alt);
@@ -2857,6 +2997,7 @@ impl AudioSink for UsbExclusiveSink {
     }
 
     fn pause(&mut self) {
+        self.queue_antipop_tail();
         let _ = self.set_mute(true);
         self.muted = true;
         self.stream_started = false;
@@ -2867,6 +3008,7 @@ impl AudioSink for UsbExclusiveSink {
     }
 
     fn close(&mut self) {
+        self.queue_antipop_tail();
         let _ = self.set_mute(true);
         self.muted = true;
         self.clear_pending_buffers();
@@ -3382,19 +3524,22 @@ mod tests {
         })
         .expect("open");
 
-        // Write only 10 frames (smaller than 1 full UAC1 URB of 8 pkts * 48 frames = 384 frames).
+        // Open queues one silence URB. A short residual must not emit another.
+        let opened = state.lock().unwrap().submitted_urbs;
+        assert!(opened >= 1, "open should queue an opening silence URB");
         let short_chunk = vec![0x1234_5600i32; 10 * 2];
         let accepted = sink.write_pcm_i32(&short_chunk, 24).expect("write");
         assert_eq!(accepted, 10);
-        assert_eq!(state.lock().unwrap().submitted_urbs, 0);
+        assert_eq!(state.lock().unwrap().submitted_urbs, opened);
 
         sink.flush();
         let st = state.lock().unwrap();
-        assert_eq!(st.submitted_urbs, 1);
-        let urb_bytes = &st.submitted_bytes[0];
+        assert_eq!(st.submitted_urbs, opened + 1);
+        let urb_bytes = st.submitted_bytes.last().expect("flush urb");
         // Residual tail beyond the 10 real frames (10 * 2 * 3 = 60 bytes) is zero-padded.
         assert!(urb_bytes.len() > 60);
         assert!(urb_bytes[60..].iter().all(|&b| b == 0));
+        assert!(urb_bytes[..60].iter().any(|&b| b != 0), "flush URB must carry the residual");
     }
 
     #[test]
@@ -4597,5 +4742,67 @@ mod tests {
         sink.flush();
         assert_eq!(sink.telemetry().iso_in_flight, 0);
         assert_eq!(sink.telemetry().buffer_waterline_ms, 0);
+    }
+
+    #[test]
+    fn alt_change_mutes_without_volume_and_opens_on_silence() {
+        let raw = build_uac1_per_ch_vol_descriptor();
+        for mode in ["fixed_100", "dac_hardware"] {
+            let state = std::sync::Arc::new(std::sync::Mutex::new(SafetyAuditState::default()));
+            let mut sink = UsbExclusiveSink::with_mock_transport(
+                &raw,
+                "AntiPop".to_string(),
+                UsbExclusiveConfig {
+                    volume_control_mode: mode.to_string(),
+                    smooth_volume_handoff: false,
+                    ..UsbExclusiveConfig::default()
+                },
+                Box::new(SafetyAuditTransport { state: state.clone() }),
+            )
+            .expect("sink");
+            sink.open(&StreamConfig {
+                sample_rate: 48_000,
+                bit_depth: 24,
+                channels: 2,
+                is_dsd: false,
+                bit_perfect: true,
+            })
+            .expect("open");
+            let events = state.lock().unwrap().events.clone();
+            let mute_on = events.iter().position(|e| e == "mute:1").expect(&format!("{mode} mute on {events:?}"));
+            let iface = events
+                .iter()
+                .position(|e| e.starts_with("set_iface:"))
+                .expect("set_iface");
+            let mute_off = events.iter().rposition(|e| e == "mute:0").expect("mute off");
+            assert!(mute_on < iface, "{mode} mute must precede altsetting: {events:?}");
+            assert!(
+                events[iface..mute_off].iter().any(|e| e == "submit_urb"),
+                "{mode} silence URB must be queued before unmute: {events:?}"
+            );
+            assert!(
+                !events.iter().any(|e| e.starts_with("vol:")),
+                "{mode} clock change must not send SET_CUR volume: {events:?}"
+            );
+
+            state.lock().unwrap().events.clear();
+            sink.open(&StreamConfig {
+                sample_rate: 48_000,
+                bit_depth: 24,
+                channels: 2,
+                is_dsd: false,
+                bit_perfect: true,
+            })
+            .expect("reuse");
+            let again = state.lock().unwrap().events.clone();
+            assert!(
+                !again.iter().any(|e| e.starts_with("set_iface:")),
+                "same stream must not bounce the altsetting: {again:?}"
+            );
+            assert!(
+                !again.iter().any(|e| e.starts_with("vol:")),
+                "reuse must not send SET_CUR volume: {again:?}"
+            );
+        }
     }
 }

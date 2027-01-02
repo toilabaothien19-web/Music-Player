@@ -16,7 +16,7 @@ import * as FileSystem from 'expo-file-system/legacy';
 import { type Song, type SongLyrics } from '@/api/subsonic';
 import { hashKey, readTags } from './localLibrary';
 import { parseLrc } from './lrc';
-import { lyricsOf, pickLyrics, type LrclibResult } from './lrclibPick';
+import { isTvSizeCandidate, lyricsOf, pickLyrics, type LrclibResult } from './lrclibPick';
 import { isValidLyrics, lyricsPriorityScore, pickBestLyrics } from './lyricsQuality';
 import { parseTtml } from './ttml';
 import { withDeadline } from '@/api/deadline';
@@ -254,8 +254,12 @@ async function fetchLrclib(song: Song): Promise<string | null> {
       if (found) {
         // Not looked for further: a search would find another version's words.
         if (found.instrumental) return null;
-        const text = lyricsOf(found);
-        if (text) return text;
+        // A TV-size get is the wrong file for a full song. Search can still
+        // find the recording that actually matches the length.
+        if (!isTvSizeCandidate(found, song.duration)) {
+          const text = lyricsOf(found);
+          if (text) return text;
+        }
       }
     }
     const params = new URLSearchParams({ artist_name: song.artist, track_name: song.title });

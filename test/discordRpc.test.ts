@@ -4,9 +4,13 @@ import { test } from 'node:test';
 import {
   albumArtMatches,
   artSearchAttempts,
+  containsJapaneseScript,
   isPrivateArtUrl,
+  itunesSearchUrl,
   planCoverLookup,
   planDiscordTimestamps,
+  positionAfterCoverLookup,
+  trackImageId,
   type DiscordClockState,
 } from '@/lib/discordRpc';
 
@@ -221,4 +225,63 @@ test('edition and feat. suffixes are removed once, not stacked into duplicate qu
   assert.equal(attempts[1]!.album, 'Kid A');
   const feat = artSearchAttempts('Adele (feat. Someone)', '21');
   assert.equal(feat.some((q) => q.artist === 'Adele'), true);
+});
+
+test('cover lookup uses a fresher position but not a held leftover or a new track at zero', () => {
+  assert.equal(
+    positionAfterCoverLookup({
+      songId: 'song',
+      decidedPosMs: 0,
+      liveSongId: 'song',
+      livePosSec: 2.4,
+      heldPosMs: null,
+    }),
+    2400,
+  );
+  assert.equal(
+    positionAfterCoverLookup({
+      songId: 'song',
+      decidedPosMs: 0,
+      liveSongId: 'song',
+      livePosSec: 0,
+      heldPosMs: 95_000,
+    }),
+    0,
+  );
+  assert.equal(
+    positionAfterCoverLookup({
+      songId: 'song',
+      decidedPosMs: 0,
+      liveSongId: 'song',
+      livePosSec: 95,
+      heldPosMs: 95_000,
+    }),
+    0,
+  );
+  assert.equal(
+    positionAfterCoverLookup({
+      songId: 'song',
+      decidedPosMs: 1_000,
+      liveSongId: 'other',
+      livePosSec: 40,
+    }),
+    1_000,
+  );
+});
+
+test('Japanese names search the JP iTunes store and a missing album image falls back to the track id', () => {
+  assert.equal(containsJapaneseScript('宇多田ヒカル'), true);
+  assert.equal(containsJapaneseScript('Hikaru Utada'), false);
+  const jp = itunesSearchUrl('宇多田ヒカル First Love', 'JP');
+  assert.match(jp, /country=JP/);
+  assert.match(jp, /term=/);
+  const plain = itunesSearchUrl('Radiohead Kid A');
+  assert.equal(plain.includes('country='), false);
+
+  assert.equal(trackImageId({ id: 'track', albumId: 'album', coverArt: 'cover-item' }), 'cover-item');
+  assert.equal(
+    trackImageId({ id: 'track', albumId: 'album', coverArt: 'https://cdn.example.com/a.jpg' }),
+    'track',
+  );
+  assert.equal(trackImageId({ id: 'album', albumId: 'album', coverArt: 'album' }), undefined);
 });

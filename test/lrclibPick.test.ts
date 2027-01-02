@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 
-import { pickLyrics } from '@/lib/lrclibPick';
+import { isTvSizeCandidate, pickLyrics } from '@/lib/lrclibPick';
 
 const live = { duration: 300, syncedLyrics: '[00:20.00] Hello\n[00:25.00] there', plainLyrics: '' };
 const studio = { duration: 201, syncedLyrics: '[00:10.00] Hello', plainLyrics: 'Hello' };
@@ -18,4 +18,27 @@ test('from another version, only the words', () => {
 
 test('without a length, the first with lyrics', () => {
   assert.equal(pickLyrics([{}, live, studio]), live.syncedLyrics);
+});
+
+test('a TV-size opening is not accepted for the full song', () => {
+  const full = {
+    duration: 240,
+    syncedLyrics: '[00:12.00] Full\n[03:50.00] end',
+    plainLyrics: 'Full',
+  };
+  const tv = {
+    duration: 89,
+    syncedLyrics: '[00:05.00] TV\n[01:25.00] cut',
+    plainLyrics: 'TV cut',
+  };
+  assert.equal(isTvSizeCandidate(tv, 240), true);
+  assert.equal(isTvSizeCandidate(full, 240), false);
+  assert.equal(isTvSizeCandidate(live, 200), false);
+  assert.equal(isTvSizeCandidate(studio, 200), false);
+  assert.equal(pickLyrics([tv, full], 240), full.syncedLyrics);
+  assert.equal(pickLyrics([tv], 240), null);
+  // No duration on the file, but the last stamp dies in the first third.
+  const truncated = { syncedLyrics: '[00:10.00] only\n[01:05.00] this', plainLyrics: 'only this' };
+  assert.equal(isTvSizeCandidate(truncated, 240), true);
+  assert.equal(pickLyrics([truncated, full], 240), full.syncedLyrics);
 });
