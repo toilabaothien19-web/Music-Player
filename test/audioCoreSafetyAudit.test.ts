@@ -894,13 +894,13 @@ test('PR #34-36 audit preserves all 4 mandatory safety invariants', () => {
   const engineRs = readRepoFile('modules/audiophile-core/rust/audio-core/src/engine.rs');
   assert.match(engineRs, /should_reapply_hw_vol_after_reopen\(is_usb_exclusive, resolved_vol_mode\)/);
 
-  // 3. Confirm loud volume never blocks volume-down or hardware keys
+  // 3. Confirm loud volume never blocks volume-down or fixed/hardware keys
   assert.equal(
     shouldConfirmLoudVolume({
       enabled: true,
+      thresholdPct: 80,
+      currentDb: -5,
       nextDb: -15,
-      prevDb: -5,
-      source: 'slider',
       fixedVolume: false,
     }),
     false,
@@ -908,12 +908,23 @@ test('PR #34-36 audit preserves all 4 mandatory safety invariants', () => {
   assert.equal(
     shouldConfirmLoudVolume({
       enabled: true,
+      thresholdPct: 80,
+      currentDb: -20,
       nextDb: -2,
-      prevDb: -5,
-      source: 'hardware_key',
-      fixedVolume: false,
+      fixedVolume: true,
     }),
     false,
+  );
+  const audiophileStore = readRepoFile('src/store/audiophile.ts');
+  const sliderReq = audiophileStore.slice(
+    audiophileStore.indexOf('requestSliderVolumeDb: (db) => {'),
+    audiophileStore.indexOf('confirmPendingLoudVolume: () => {'),
+  );
+  assert.match(sliderReq, /shouldConfirmLoudVolume\(/);
+  assert.equal(
+    audiophileStore.match(/shouldConfirmLoudVolume\(/g)?.length ?? 0,
+    1,
+    'shouldConfirmLoudVolume must only gate slider drags, never hardware keys',
   );
 
   // 4. Bit-Perfect / Raw DSD bypass SafeHeadroom and DSP completely
