@@ -9,8 +9,9 @@
 //!   Isochronous OUT EP, and Asynchronous Feedback IN EP.
 //! - Maintains an overlapping Isochronous OUT ring (UAC2 ~96–128 ms, UAC1 8–12 × 8) plus feedback IN URBs.
 //! - Hardware Volume (dB → UAC 8.8 signed fixed-point) and Mute via Feature Unit.
-//! - Skip/stop fades the unsent tail and queues one silence URB before DISCARDURB.
-//! - A clock or altsetting change mutes, waits for the PLL, then opens on silence.
+//! - Skip/stop mutes first and lets the ESS soft-mute settle before DISCARDURB.
+//! - A clock or altsetting change mutes, waits for the PLL, and stays muted
+//!   until the first real PCM write (one silence URB, then unmute).
 //!   That path never sends a volume `SET_CUR` (`fixed_100` stays untouched).
 
 use std::ffi::c_void;
@@ -1872,31 +1873,28 @@ impl UsbExclusiveSink {
 }
 
 impl UsbExclusiveSink {
-    /// Fade whatever PCM has not been queued yet, then one silence URB if a
-    /// slot is already free. Never blocks and never takes the soft-recovery
-    /// path (that path may send a volume `SET_CUR`).
-    fn queue_antipop_tail(&mut self) {
-        if self.detached || self.usb_dead || self.out_urbs.is_empty() {
-            return;
+    /// Mute, let an in-flight URB keep running long enough for the ESS soft-mute
+    /// to reach zero, then drop pending PCM and cancel URBs.
+    ///
+    /// Does not select alt 0. `pause` must leave the streaming alt up so a
+    /// same-clock resume (and gapless reuse) does not relock the PLL. `close`
+    /// idles the interface after this returns.
+    fn begin_muted_cut(&mut self) {
+        let _ = self.set_mute(true);
+        self.muted = true;
+        let urbs_flying = self.out_urbs.iter().any(|u| u.in_flight);
+        if !self.detached
+            && !self.usb_dead
+            && !matches!(self.transport, UsbTransport::Mock(_))
+            && urbs_flying
+        {
+            std::thread::sleep(std::time::Duration::from_millis(crate::antipop::MUTE_SETTLE_MS));
         }
-        if self.active_is_dsd || self.active_alt.as_ref().is_some_and(|a| a.is_raw_dsd) {
-            return;
-        }
-        let ch = self
-            .active_alt
-            .as_ref()
-            .map(|a| a.channels.max(1) as usize)
-            .unwrap_or(2);
-        let rate = self.active_rate.max(1);
-        if self.pending_read_off < self.pending_pcm.len() {
-            let tail = &mut self.pending_pcm[self.pending_read_off..];
-            crate::antipop::fade_interleaved_tail(
-                tail,
-                ch,
-                crate::antipop::fade_frames(rate, crate::antipop::ANTI_POP_FADE_MS),
-            );
-        }
-        let _ = self.submit_one_pcm_urb_unblocking(true);
+        self.stream_started = false;
+        self.stream_started_instant = None;
+        self.last_feedback_instant = None;
+        self.clear_pending_buffers();
+        self.discard_all_urbs();
     }
 
     /// One full OUT URB. `from_pending` copies the faded tail in front and
@@ -1993,10 +1991,9 @@ impl UsbExclusiveSink {
                 // makes Drop wait out the discard timeout on every test open.
                 if !matches!(self.transport, UsbTransport::Mock(_)) {
                     self.out_urbs[slot_idx].in_flight = true;
-                    if !self.stream_started {
-                        self.stream_started = true;
-                        self.stream_started_instant = Some(std::time::Instant::now());
-                    }
+                    // Silence is not music. `stream_started` is armed only by a
+                    // real PCM/DSD URB, or the HTTP prebuffer drains this URB
+                    // and the next write is charged a fake underrun.
                     self.next_urb_idx = self.next_urb_idx.wrapping_add(1);
                 }
                 true
@@ -2126,6 +2123,7 @@ impl AudioSink for UsbExclusiveSink {
             self.next_urb_idx = 0;
             self.stream_started = false;
             self.stream_started_instant = None;
+            self.underruns = 0;
             self.last_feedback_instant = None;
             self.active_rate = negotiated_rate;
             self.active_clock_rate = tracker_rate;
@@ -2194,7 +2192,7 @@ impl AudioSink for UsbExclusiveSink {
         if self.config.delayed_usb_link {
             std::thread::sleep(std::time::Duration::from_millis(120));
         } else if !matches!(self.transport, UsbTransport::Mock(_)) {
-            // ESS-class PLLs (QX13 / ES9027SPRO) need ~25 ms after the clock moves.
+            // ESS-class PLLs (QX13 / ES9027SPRO) need ~45 ms after the clock moves.
             // Mock transports skip the wait; the step order is what the tests lock.
             std::thread::sleep(std::time::Duration::from_millis(crate::antipop::PLL_SETTLE_MS));
         }
@@ -2230,14 +2228,14 @@ impl AudioSink for UsbExclusiveSink {
         self.next_urb_idx = 0;
 
         self.query_playback_volume_range();
-        // Opening silence while still muted, then unmute. No volume SET_CUR.
-        if !cfg.is_dsd && !alt.is_raw_dsd {
-            let _ = self.submit_one_pcm_urb_unblocking(false);
-        }
+        // Stay muted across the engine's HTTP prebuffer (350 ms). A silence
+        // URB here would drain before any music exists, unmute the DAC into
+        // an empty pipe, and the next write would be charged a fake underrun.
+        // No volume SET_CUR on this path (`fixed_100` stays untouched).
+        self.underruns = 0;
         if muted_for_clock {
-            let _ = self.try_set_mute(false);
+            self.muted = true;
         }
-        self.muted = false;
         self.submit_feedback_urbs(&alt);
 
         Ok(negotiated_from(self, cfg, &alt, negotiated_rate))
@@ -2250,12 +2248,7 @@ impl AudioSink for UsbExclusiveSink {
         if self.out_urbs.is_empty() {
             return Err("USB sink not opened".to_string());
         }
-        if self.muted {
-            let _ = self.set_mute(false);
-            self.muted = false;
-        }
         self.reap_completed_urbs();
-        self.note_entry_underrun();
 
         let alt = match &self.active_alt {
             Some(a) => a.clone(),
@@ -2268,6 +2261,22 @@ impl AudioSink for UsbExclusiveSink {
         if total_frames == 0 {
             return Ok(0);
         }
+        // First real PCM after a muted open or pause. One silence URB while
+        // MUTE is still on, then unmute, then the caller's samples — untouched.
+        if self.muted {
+            if !alt.is_raw_dsd {
+                let _ = self.submit_one_pcm_urb_unblocking(false);
+                if !matches!(self.transport, UsbTransport::Mock(_)) {
+                    std::thread::sleep(std::time::Duration::from_millis(
+                        crate::antipop::SILENCE_INTO_MUTE_MS,
+                    ));
+                }
+            }
+            let _ = self.set_mute(false);
+            self.muted = false;
+        }
+        // Music has not been queued yet, so this must not see `stream_started`.
+        self.note_entry_underrun();
         if !self.fb_urbs.is_empty() && !self.fb_urbs.iter().any(|u| u.in_flight) {
             self.submit_feedback_urbs(&alt);
         }
@@ -2382,15 +2391,17 @@ impl AudioSink for UsbExclusiveSink {
         if self.out_urbs.is_empty() {
             return Err("USB sink not opened".to_string());
         }
+        if interleaved_msb.is_empty() {
+            return Ok(0);
+        }
+        // Raw DSD is not padded with a PCM silence URB. Unmute only once a
+        // real DSD frame is in hand, so open()'s mute survives the prebuffer.
         if self.muted {
             let _ = self.set_mute(false);
             self.muted = false;
         }
         self.reap_completed_urbs();
         self.note_entry_underrun();
-        if interleaved_msb.is_empty() {
-            return Ok(0);
-        }
         if !self.fb_urbs.is_empty() && !self.fb_urbs.iter().any(|u| u.in_flight) {
             self.submit_feedback_urbs(&alt);
         }
@@ -2997,22 +3008,14 @@ impl AudioSink for UsbExclusiveSink {
     }
 
     fn pause(&mut self) {
-        self.queue_antipop_tail();
-        let _ = self.set_mute(true);
-        self.muted = true;
-        self.stream_started = false;
-        self.clear_pending_buffers();
-        self.discard_all_urbs();
-        self.stream_started_instant = None;
-        self.last_feedback_instant = None;
+        // Mute, then (on a real DAC with a URB in flight) wait MUTE_SETTLE_MS
+        // before DISCARDURB. Do not drop the streaming alt: resume and
+        // same-clock reuse must not relock the PLL. `close` idles alt 0.
+        self.begin_muted_cut();
     }
 
     fn close(&mut self) {
-        self.queue_antipop_tail();
-        let _ = self.set_mute(true);
-        self.muted = true;
-        self.clear_pending_buffers();
-        self.discard_all_urbs();
+        self.begin_muted_cut();
         if let Some(alt) = self.active_alt.take() {
             if !self.detached {
                 if let Some((in_if, _)) = alt.implicit_feedback_interface {
@@ -3024,9 +3027,6 @@ impl AudioSink for UsbExclusiveSink {
             }
         }
         self.implicit_fb_ready = false;
-        self.stream_started = false;
-        self.stream_started_instant = None;
-        self.last_feedback_instant = None;
     }
 
     fn telemetry(&self) -> SinkTelemetry {
@@ -3524,17 +3524,25 @@ mod tests {
         })
         .expect("open");
 
-        // Open queues one silence URB. A short residual must not emit another.
+        // Open stays muted and must not submit. The first write queues one
+        // silence URB; a short residual stays pending until flush.
         let opened = state.lock().unwrap().submitted_urbs;
-        assert!(opened >= 1, "open should queue an opening silence URB");
+        assert_eq!(opened, 0, "open must not submit a URB while the DAC stays muted");
+        assert!(sink.muted);
         let short_chunk = vec![0x1234_5600i32; 10 * 2];
         let accepted = sink.write_pcm_i32(&short_chunk, 24).expect("write");
         assert_eq!(accepted, 10);
-        assert_eq!(state.lock().unwrap().submitted_urbs, opened);
+        assert_eq!(
+            state.lock().unwrap().submitted_urbs,
+            opened + 1,
+            "first write queues the opening silence URB and holds the residual"
+        );
+        assert_eq!(sink.underruns, 0);
+        assert!(!sink.muted);
 
         sink.flush();
         let st = state.lock().unwrap();
-        assert_eq!(st.submitted_urbs, opened + 1);
+        assert_eq!(st.submitted_urbs, opened + 2);
         let urb_bytes = st.submitted_bytes.last().expect("flush urb");
         // Residual tail beyond the 10 real frames (10 * 2 * 3 = 60 bytes) is zero-padded.
         assert!(urb_bytes.len() > 60);
@@ -4768,22 +4776,55 @@ mod tests {
                 bit_perfect: true,
             })
             .expect("open");
+            assert!(sink.muted, "{mode} must stay muted through open");
+            assert_eq!(sink.underruns, 0, "{mode} open must not count an underrun");
             let events = state.lock().unwrap().events.clone();
             let mute_on = events.iter().position(|e| e == "mute:1").expect(&format!("{mode} mute on {events:?}"));
             let iface = events
                 .iter()
                 .position(|e| e.starts_with("set_iface:"))
                 .expect("set_iface");
-            let mute_off = events.iter().rposition(|e| e == "mute:0").expect("mute off");
             assert!(mute_on < iface, "{mode} mute must precede altsetting: {events:?}");
             assert!(
-                events[iface..mute_off].iter().any(|e| e == "submit_urb"),
-                "{mode} silence URB must be queued before unmute: {events:?}"
+                !events.iter().any(|e| e == "mute:0"),
+                "{mode} open must not unmute: {events:?}"
+            );
+            assert!(
+                !events.iter().any(|e| e == "submit_urb"),
+                "{mode} open must not submit a URB: {events:?}"
             );
             assert!(
                 !events.iter().any(|e| e.starts_with("vol:")),
                 "{mode} clock change must not send SET_CUR volume: {events:?}"
             );
+
+            state.lock().unwrap().events.clear();
+            let pcm = vec![0x1234_5600i32; 4096 * 2];
+            sink.write_pcm_i32(&pcm, 24).expect("first pcm");
+            let played = state.lock().unwrap().events.clone();
+            let silence = played
+                .iter()
+                .position(|e| e == "submit_urb")
+                .expect(&format!("{mode} silence URB: {played:?}"));
+            let mute_off = played
+                .iter()
+                .position(|e| e == "mute:0")
+                .expect(&format!("{mode} unmute: {played:?}"));
+            let music = played
+                .iter()
+                .rposition(|e| e == "submit_urb")
+                .expect("music URB");
+            assert!(
+                silence < mute_off && mute_off < music,
+                "{mode} order must be silence URB, then unmute, then music: {played:?}"
+            );
+            assert!(
+                !played.iter().any(|e| e.starts_with("vol:")),
+                "{mode} first write must not send SET_CUR volume: {played:?}"
+            );
+            assert_eq!(sink.underruns, 0, "{mode} silence URB must not count as an underrun");
+            assert!(!sink.muted);
+            assert!(sink.stream_started, "{mode} real PCM must arm stream_started");
 
             state.lock().unwrap().events.clear();
             sink.open(&StreamConfig {

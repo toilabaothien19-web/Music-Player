@@ -6,7 +6,15 @@
 /// Short enough that a skip does not feel late, long enough to hide a step.
 pub const ANTI_POP_FADE_MS: f64 = 6.0;
 /// ESS-class PLLs (QX13 / ES9027SPRO) need a moment after the clock moves.
-pub const PLL_SETTLE_MS: u64 = 25;
+/// 45 ms, not 25: the XMOS/ESS lock is not done at 25 ms and a too-short
+/// settle is what still clicks on a sample-rate change.
+pub const PLL_SETTLE_MS: u64 = 45;
+/// How long an in-flight isochronous URB must keep running after MUTE=1 so
+/// the ESS soft-mute can reach true zero before DISCARDURB cuts the pipe.
+pub const MUTE_SETTLE_MS: u64 = 20;
+/// Opening silence is submitted while the DAC is still muted. Give that URB
+/// time to sit in the pipe before MUTE=0, or the first music sample pops.
+pub const SILENCE_INTO_MUTE_MS: u64 = 15;
 pub const RELAY_FADE_MS: f64 = 5.0;
 pub const RELAY_SILENCE_MS: f64 = 2.0;
 
@@ -20,9 +28,10 @@ pub enum ClockChangeStep {
     ChangeAlt,
     /// Wait [`PLL_SETTLE_MS`] for the DAC clock to lock.
     SettlePll,
-    /// One isochronous URB of zeros before audio, so the op-amp starts at 0.
+    /// One isochronous URB of zeros. Not submitted inside `open` — the first
+    /// real PCM write does it, after the HTTP prebuffer, while mute is still on.
     SilenceUrb,
-    /// `SET_CUR(MUTE = 0)`.
+    /// `SET_CUR(MUTE = 0)`. Deferred to that same first PCM write.
     MuteOff,
 }
 
@@ -176,7 +185,9 @@ mod tests {
         assert!(!without.contains(&ClockChangeStep::MuteOn));
         assert!(!without.contains(&ClockChangeStep::MuteOff));
         assert!(without.contains(&ClockChangeStep::SilenceUrb));
-        assert_eq!(PLL_SETTLE_MS, 25);
+        assert_eq!(PLL_SETTLE_MS, 45);
+        assert_eq!(MUTE_SETTLE_MS, 20);
+        assert_eq!(SILENCE_INTO_MUTE_MS, 15);
         // 5–8 ms, not a long ramp and not a single sample.
         let frames = fade_frames(48_000, ANTI_POP_FADE_MS);
         assert!((240..=384).contains(&frames), "frames={frames}");

@@ -129,6 +129,17 @@ impl Default for MockUsbState {
     }
 }
 
+fn first_out_urb_bytes(ops: &[UsbOp]) -> usize {
+    ops.iter()
+        .find_map(|op| match op {
+            UsbOp::SubmitOut { pkt_lengths, .. } => {
+                Some(pkt_lengths.iter().map(|n| *n as usize).sum())
+            }
+            _ => None,
+        })
+        .unwrap_or(0)
+}
+
 struct MockUsbTransport {
     state: Arc<Mutex<MockUsbState>>,
 }
@@ -478,14 +489,20 @@ fn sim1_bit_perfect_bit_exact_pcm_and_dop() {
             bit_perfect: true,
         };
         sink.open(&stream_cfg).unwrap();
-        // Open queues one silence URB ahead of the song. The song itself stays bit-exact.
-        let silence_prefix = state.lock().unwrap().completed_out_bytes.len();
+        // Open stays muted and submits nothing. The first write queues one
+        // silence URB (not part of the song) before the bit-exact PCM.
+        assert_eq!(sink.telemetry().underruns, 0);
         let written = sink.write_pcm_i32(&pcm, neg_bits).unwrap();
         assert_eq!(written, pcm.len() / 2);
+        assert_eq!(
+            sink.telemetry().underruns,
+            0,
+            "opening silence must not count as an underrun"
+        );
 
-        let emitted: Vec<i32> = state
-            .lock()
-            .unwrap()
+        let st = state.lock().unwrap();
+        let silence_prefix = first_out_urb_bytes(&st.ops);
+        let emitted: Vec<i32> = st
             .completed_out_bytes[silence_prefix..]
             .chunks_exact(4)
             .map(|b| i32::from_le_bytes([b[0], b[1], b[2], b[3]]))
@@ -496,6 +513,7 @@ fn sim1_bit_perfect_bit_exact_pcm_and_dop() {
             &pcm[..emitted.len()],
             "USB packed PCM diverged from input at {rate}Hz"
         );
+        drop(st);
         sink.mark_detached();
     }
 
@@ -589,7 +607,6 @@ fn sim2_usb_exclusive_iso_packing_and_uac2_feedback() {
             bit_perfect: true,
         })
         .unwrap();
-        let silence_prefix = state.lock().unwrap().completed_out_bytes.len();
 
         let min_pkt_bytes = ((rate as usize) / 8_000).max(1) * bpf;
         let max_pkt_bytes = (((rate as usize) + 7_999) / 8_000 + 1) * bpf;
@@ -618,7 +635,8 @@ fn sim2_usb_exclusive_iso_packing_and_uac2_feedback() {
             );
             assert_eq!(len as usize % bpf, 0, "unaligned packet size at {rate}Hz");
         }
-        // Verify zero L/R channel swap and exact sample continuity.
+        // The first OUT URB is the opening silence queued by the first write.
+        let silence_prefix = first_out_urb_bytes(&st.ops);
         let emitted: Vec<i32> = st.completed_out_bytes[silence_prefix..]
             .chunks_exact(4)
             .map(|b| i32::from_le_bytes([b[0], b[1], b[2], b[3]]))
@@ -708,11 +726,13 @@ fn sim3_usb_ebusy_recovery_hot_unplug_and_sink_dead_object() {
             bit_perfect: true,
         })
         .unwrap();
-        // After open: the opening silence URB must not eat the EBUSY streak.
+        // The first write's silence URB has no soft-recovery and consumes one
+        // EBUSY. The music path still needs 7 failures (initial + 6 retries)
+        // before the one-shot alt bounce.
         {
             let mut st = state.lock().unwrap();
             st.pending_submit_errnos.clear();
-            for _ in 0..7 {
+            for _ in 0..8 {
                 st.pending_submit_errnos.push_back(libc::EBUSY);
             }
             st.ops.clear();
